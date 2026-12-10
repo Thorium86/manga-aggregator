@@ -1,0 +1,4540 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Ban,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  Clock,
+  ExternalLink,
+  GitMerge,
+  ImageOff,
+  Layers,
+  LayoutGrid,
+  List,
+  Loader2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ScanSearch,
+  Search,
+  SlidersHorizontal,
+  Split,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  ArtistCatalogEntry,
+  ArtistCatalogResponse,
+  ArtistSearchScope,
+  ArtistSeriesGroup,
+  CanonicalMetadata,
+  CatalogSourceName,
+  ChapterGroupingOverrides,
+} from '../core/types';
+import {
+  buildSeriesCanonicalMetadata,
+  groupEntriesIntoSeries,
+  parseChapterDescriptor,
+} from '../modules/aggregators/ChapterResolver';
+import { buildMangaDotDraftFromMetadata } from '../modules/publishers/MangaDotTagMapper';
+import {
+  isSafeHttpUrl,
+  type AcquisitionSegmentDraft,
+  type ArtistHistoryEntry,
+  type CatalogBatchItemState,
+  type CatalogBatchState,
+  type CatalogUploadRecord,
+  type PipelineChapterDraft,
+  type PipelineJobState,
+  type ResolveResponse,
+} from '../types/api';
+import { inferScanlator } from '../modules/parsers/ScanlatorInferrer';
+import {
+  auditCatalogEntryMissingInfo,
+  auditSeriesMissingInfo,
+  auditWorkbenchMissingInfo,
+  MISSING_INFO_KIND_LABELS,
+  type MissingInfoKind,
+  type MissingInfoReport,
+} from '../modules/pipeline/MissingInfoAuditor';
+import {
+  createDefaultSelectiveSourceConfig,
+  mergeDiscoveredChapters,
+  mergeDraftWithRegenerated,
+  type SelectiveSourceConfig,
+} from '../modules/pipeline/SelectiveRegenerator';
+import { CatalogBatchUploadPanel } from './CatalogBatchUploadPanel';
+import {
+  MangaDotUploadWorkbench,
+  type WorkbenchEditSnapshot,
+} from './MangaDotUploadWorkbench';
+import { MetadataSourcesPanel } from './MetadataSourcesPanel';
+import {
+  SelectiveSourceRegenPanel,
+  type SelectiveRegenResultPayload,
+} from './SelectiveSourceRegenPanel';
+
+const ARTIST_HISTORY_KEY = 'manga-metadata-hub:artist-history:v1';
+const CATALOG_UPLOADS_KEY = 'manga-metadata-hub:catalog-uploads:v1';
+const CATALOG_EXCLUDED_KEY = 'manga-metadata-hub:catalog-excluded:v1';
+
+const ARTIST_PRESETS: Array<{ label: string; query: string; scope: ArtistSearchScope }> = [
+  { label: 'Minamoto', query: 'Minamoto', scope: 'artist' },
+  { label: 'みな本', query: 'みな本', scope: 'artist' },
+  { label: 'Hatake no Oniku', query: 'Hatake no Oniku', scope: 'circle' },
+];
+
+type ViewMode = 'grouped' | 'flat';
+type DisplayLayout = 'grid' | 'list';
+type UploadStatusFilter =
+  | 'all'
+  | 'ready'
+  | 'needs-source'
+  | 'on-mangadot'
+  | 'uploaded'
+  | 'excluded';
+type LanguageFilter = 'all' | 'English' | 'Japanese' | 'Chinese' | 'Other';
+type SortMode = 'ready' | 'missing' | 'chapters' | 'newest' | 'oldest' | 'title';
+
+const MISSING_KIND_ORDER: MissingInfoKind[] = [
+  'scanlator',
+  'description',
+  'source',
+  'cover',
+  'creators',
+  'tags',
+  'title',
+];
+
+const SOURCE_ORDER: CatalogSourceName[] = [
+  'dlsite',
+  'e-hentai',
+  'mangaupdates',
+  'nhentai',
+  'mangadex',
+];
+
+function formatSourceName(source: CatalogSourceName): string {
+  switch (source) {
+    case 'dlsite':
+      return 'DLsite';
+    case 'e-hentai':
+      return 'E-Hentai';
+    case 'mangaupdates':
+      return 'MangaUpdates';
+    case 'nhentai':
+      return 'nhentai';
+    case 'mangadex':
+      return 'MangaDex';
+  }
+}
+
+function formatPrimaryIdentifier(ids: ArtistCatalogEntry['identifiers']): string | null {
+  if (ids.dlsiteId) return ids.dlsiteId;
+  if (ids.nhentaiId) return `NH#${ids.nhentaiId}`;
+  if (ids.ehGalleryId) return `EH#${ids.ehGalleryId}`;
+  if (ids.mangaUpdatesId) return `MU#${ids.mangaUpdatesId}`;
+  if (ids.mangaDexId) return `MD:${ids.mangaDexId.slice(0, 8)}`;
+  return null;
+}
+
+function normalizeTitleRecordKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function getEntryExcludeKey(entry: ArtistCatalogEntry): string {
+  if (entry.identifiers.dlsiteId) return `dl:${entry.identifiers.dlsiteId.toUpperCase()}`;
+  if (entry.identifiers.nhentaiId) return `nh:${entry.identifiers.nhentaiId}`;
+  if (entry.identifiers.ehGalleryId) return `eh:${entry.identifiers.ehGalleryId}`;
+  if (entry.identifiers.mangaUpdatesId) return `mu:${entry.identifiers.mangaUpdatesId}`;
+  if (entry.identifiers.mangaDexId) return `md:${entry.identifiers.mangaDexId}`;
+  const titleKey = normalizeTitleRecordKey(entry.displayTitle || entry.nativeTitle || '');
+  return titleKey ? `title:${titleKey}` : `id:${entry.id}`;
+}
+
+function normalizeLangCode(raw?: string): string {
+  if (!raw) return 'en';
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('jp') || lower.startsWith('ja') || lower.includes('japan')) return 'ja';
+  if (lower.startsWith('zh') || lower.includes('chin')) return 'zh';
+  if (lower.startsWith('ko') || lower.includes('kor')) return 'ko';
+  if (lower.startsWith('es') || lower.includes('span')) return 'es';
+  if (lower.startsWith('ru') || lower.includes('russ')) return 'ru';
+  return 'en';
+}
+
+interface ResolvedUploadBadge {
+  state: 'uploaded' | 'existing' | 'new' | 'unchecked';
+  mangaId?: string | number;
+  mangaUrl?: string;
+  mangaTitle?: string;
+}
+
+function resolveUploadBadge(record: CatalogUploadRecord | undefined): ResolvedUploadBadge {
+  if (!record) return { state: 'unchecked' };
+  if (record.uploadedMangaId !== undefined && record.uploadedMangaId !== null) {
+    return {
+      state: 'uploaded',
+      mangaId: record.uploadedMangaId,
+      mangaUrl: record.uploadedMangaUrl || record.mangaDotMatch?.url,
+      mangaTitle: record.mangaDotMatch?.title,
+    };
+  }
+  if (record.mangaDotMatch?.id !== undefined && record.mangaDotMatch?.id !== null) {
+    return {
+      state: 'existing',
+      mangaId: record.mangaDotMatch.id,
+      mangaUrl: record.mangaDotMatch.url,
+      mangaTitle: record.mangaDotMatch.title,
+    };
+  }
+  if (record.presenceChecked) {
+    return { state: 'new' };
+  }
+  return { state: 'unchecked' };
+}
+
+function inferChapterScanlatorForEntry(
+  entry: ArtistCatalogEntry,
+  selectedEditionTitle?: string,
+  language?: string
+) {
+  const primaryTitle =
+    selectedEditionTitle?.trim() ||
+    entry.englishTitle?.trim() ||
+    entry.displayTitle?.trim() ||
+    entry.editions.find((ed) => ed.title?.trim())?.title?.trim() ||
+    '';
+  const secondaryTitle =
+    entry.nativeTitle?.trim() && entry.nativeTitle.trim() !== primaryTitle
+      ? entry.nativeTitle.trim()
+      : entry.editions.find((ed) => ed.title?.trim() && ed.title.trim() !== primaryTitle)?.title;
+
+  return inferScanlator({
+    rawTitle: primaryTitle,
+    altTitle: secondaryTitle,
+    knownTags: entry.previewTags,
+    artists: entry.creators.artists,
+    circles: entry.creators.circle ? [entry.creators.circle] : [],
+    language: language || entry.languages[0],
+  });
+}
+
+const LANGUAGE_SORT_RANK: Record<string, number> = {
+  en: 0,
+  ja: 1,
+  zh: 2,
+  ko: 3,
+  es: 4,
+  ru: 5,
+};
+
+function inferLangFromEditionTitle(title?: string): string | undefined {
+  if (!title) return undefined;
+  if (/\[english\]|\(english\)/i.test(title)) return 'en';
+  if (/\[chinese\]|中国翻訳|漢化/i.test(title)) return 'zh';
+  if (/\[korean\]|韓国翻訳/i.test(title)) return 'ko';
+  if (/\[spanish\]/i.test(title)) return 'es';
+  if (/\[russian\]/i.test(title)) return 'ru';
+  return undefined;
+}
+
+function extractLanguageSegmentsForEntry(entry: ArtistCatalogEntry): AcquisitionSegmentDraft[] {
+  const acquirable = entry.editions.filter(
+    (ed) =>
+      (ed.source === 'nhentai' || ed.source === 'e-hentai') &&
+      Boolean(ed.url && isSafeHttpUrl(ed.url))
+  );
+  if (acquirable.length === 0) return [];
+
+  const scoreEdition = (ed: (typeof acquirable)[number]): number => {
+    let score = 0;
+    const lang = normalizeLangCode(
+      inferLangFromEditionTitle(ed.title) || ed.language || entry.languages[0]
+    );
+    if (lang === 'en') score += 40;
+    else if (lang === 'ja') score += 25;
+    else if (lang === 'zh') score += 15;
+    if (ed.source === 'nhentai') score += 8;
+    if (ed.pageCount && ed.pageCount > 0) score += 2;
+    return score;
+  };
+
+  // Group acquirable editions by normalized language code so every available language is preserved
+  const byLanguage = new Map<string, typeof acquirable>();
+  for (const ed of acquirable) {
+    const lang = normalizeLangCode(
+      inferLangFromEditionTitle(ed.title) || ed.language || entry.languages[0]
+    );
+    const list = byLanguage.get(lang) ?? [];
+    list.push(ed);
+    byLanguage.set(lang, list);
+  }
+
+  const orderedLangs = Array.from(byLanguage.keys()).sort(
+    (a, b) => (LANGUAGE_SORT_RANK[a] ?? 99) - (LANGUAGE_SORT_RANK[b] ?? 99)
+  );
+
+  const segments: AcquisitionSegmentDraft[] = [];
+  for (const lang of orderedLangs) {
+    const bucket = [...(byLanguage.get(lang) ?? [])].sort(
+      (a, b) => scoreEdition(b) - scoreEdition(a)
+    );
+    if (bucket.length === 0) continue;
+    const best = bucket[0];
+    const inferred = inferChapterScanlatorForEntry(entry, best.title, best.language || lang);
+    segments.push({
+      id: `seg-${entry.id}-${best.source}-${best.sourceId}`,
+      sourceType: best.source === 'nhentai' ? 'nhentai' : 'e-hentai',
+      sourceId: best.sourceId,
+      sourceUrl: best.url,
+      title: best.title || entry.displayTitle,
+      rawTitle: best.title,
+      coverUrl: entry.coverUrl,
+      pageCount: best.pageCount,
+      language: lang,
+      inferredScanlator: inferred.inferredName,
+      scanlatorSource: inferred.source,
+      scanlatorCandidates: inferred.candidates,
+      probeStatus: 'ready',
+    });
+  }
+
+  return segments;
+}
+
+function pickBestAcquirableSegment(entry: ArtistCatalogEntry): AcquisitionSegmentDraft | null {
+  return extractLanguageSegmentsForEntry(entry)[0] ?? null;
+}
+
+function buildInitialChaptersForEntry(entry: ArtistCatalogEntry): PipelineChapterDraft[] {
+  const desc = parseChapterDescriptor(entry.displayTitle);
+  const isCompilation = desc.chapterKind === 'compilation';
+  const chapterNumber = isCompilation
+    ? '00'
+    : desc.chapterNumberText || (desc.chapterNumber !== undefined ? String(desc.chapterNumber) : '1');
+  const chapterTitle = isCompilation ? 'COMPLETE EDITION' : entry.displayTitle;
+
+  const languageSegments = extractLanguageSegmentsForEntry(entry);
+  if (languageSegments.length > 0) {
+    return languageSegments.map((segment, idx) => {
+      const lang = segment.language || normalizeLangCode(entry.languages[0]);
+      return {
+        id:
+          languageSegments.length === 1
+            ? `ch-${entry.id}`
+            : `ch-${entry.id}-${lang}-${idx + 1}`,
+        chapterNumber,
+        volume: '',
+        title: chapterTitle,
+        language: lang,
+        scanlationGroup: segment.inferredScanlator || '',
+        scanlatorSource: segment.inferredScanlator ? segment.scanlatorSource : undefined,
+        scanlatorCandidates: segment.scanlatorCandidates ?? [],
+        segments: [segment],
+      };
+    });
+  }
+
+  const fallbackLang = normalizeLangCode(entry.languages[0]);
+  const inferred = inferChapterScanlatorForEntry(entry, undefined, fallbackLang);
+  return [
+    {
+      id: `ch-${entry.id}`,
+      chapterNumber,
+      volume: '',
+      title: chapterTitle,
+      language: fallbackLang,
+      scanlationGroup: inferred.inferredName || '',
+      scanlatorSource: inferred.inferredName ? inferred.source : undefined,
+      scanlatorCandidates: inferred.candidates,
+      segments: [],
+    },
+  ];
+}
+
+function buildInitialChaptersForSeries(series: ArtistSeriesGroup): PipelineChapterDraft[] {
+  interface CandidateRow {
+    row: PipelineChapterDraft;
+    sortOrder: number;
+    langRank: number;
+  }
+
+  const candidateRows: CandidateRow[] = [];
+
+  series.chapters.forEach((chapter, idx) => {
+    const isCompilation =
+      chapter.chapterKind === 'compilation' ||
+      chapter.chapterNumber === 0 ||
+      chapter.chapterNumberText === '00';
+
+    const num = isCompilation
+      ? '00'
+      : chapter.chapterNumberText ||
+        (chapter.chapterNumber !== undefined && chapter.chapterNumber !== null
+          ? String(chapter.chapterNumber)
+          : String(idx + 1));
+
+    const title = isCompilation
+      ? 'COMPLETE EDITION'
+      : chapter.chapterTitle || chapter.chapterLabel || chapter.entry.displayTitle;
+
+    const languageSegments = extractLanguageSegmentsForEntry(chapter.entry);
+    if (languageSegments.length > 0) {
+      languageSegments.forEach((segment, segIdx) => {
+        const lang = segment.language || normalizeLangCode(chapter.entry.languages[0]);
+        candidateRows.push({
+          sortOrder: isCompilation ? -1 : chapter.sortOrder,
+          langRank: LANGUAGE_SORT_RANK[lang] ?? 99,
+          row: {
+            id:
+              languageSegments.length === 1
+                ? `ch-${chapter.entryId}`
+                : `ch-${chapter.entryId}-${lang}-${segIdx + 1}`,
+            chapterNumber: num,
+            volume: '',
+            title,
+            language: lang,
+            scanlationGroup: segment.inferredScanlator || '',
+            scanlatorSource: segment.inferredScanlator ? segment.scanlatorSource : undefined,
+            scanlatorCandidates: segment.scanlatorCandidates ?? [],
+            segments: [segment],
+          },
+        });
+      });
+    } else {
+      const lang = normalizeLangCode(chapter.entry.languages[0]);
+      const inferred = inferChapterScanlatorForEntry(chapter.entry, undefined, lang);
+      candidateRows.push({
+        sortOrder: isCompilation ? -1 : chapter.sortOrder,
+        langRank: LANGUAGE_SORT_RANK[lang] ?? 99,
+        row: {
+          id: `ch-${chapter.entryId}`,
+          chapterNumber: num,
+          volume: '',
+          title,
+          language: lang,
+          scanlationGroup: inferred.inferredName || '',
+          scanlatorSource: inferred.inferredName ? inferred.source : undefined,
+          scanlatorCandidates: inferred.candidates,
+          segments: [],
+        },
+      });
+    }
+  });
+
+  // Sort by chapter order (00 compilation first, then 1, 2, 3...) and by language rank (EN -> JA -> ZH -> others), sourced rows before unsourced
+  candidateRows.sort((a, b) => {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    if (a.langRank !== b.langRank) return a.langRank - b.langRank;
+    return b.row.segments.length - a.row.segments.length;
+  });
+
+  // Deduplicate rows that share the same (chapterNumber, language) or exact segment key
+  const hasSourcedForNumLang = new Set<string>();
+  for (const c of candidateRows) {
+    if (c.row.segments.length > 0) {
+      hasSourcedForNumLang.add(`${c.row.chapterNumber}:${c.row.language}`);
+    }
+  }
+
+  const seenSegmentKeys = new Set<string>();
+  const seenNumLangSlot = new Set<string>();
+  const deduplicated: PipelineChapterDraft[] = [];
+
+  for (const c of candidateRows) {
+    const numLangKey = `${c.row.chapterNumber}:${c.row.language}`;
+    const seg = c.row.segments[0];
+    if (seg) {
+      const segKey = `${seg.sourceType}:${seg.sourceId.toLowerCase()}`;
+      if (seenSegmentKeys.has(segKey)) continue;
+      if (seenNumLangSlot.has(numLangKey)) continue;
+      seenSegmentKeys.add(segKey);
+      seenNumLangSlot.add(numLangKey);
+      deduplicated.push(c.row);
+    } else {
+      // Omit unsourced placeholder if a sourced row already exists for this exact (chapterNumber, language)
+      if (hasSourcedForNumLang.has(numLangKey)) continue;
+      if (seenNumLangSlot.has(numLangKey)) continue;
+      seenNumLangSlot.add(numLangKey);
+      deduplicated.push(c.row);
+    }
+  }
+
+  return deduplicated;
+}
+
+interface AcquisitionCoverage {
+  total: number;
+  sourced: number;
+  missing: number;
+  ready: boolean;
+}
+
+function getSeriesCoverage(series: ArtistSeriesGroup): AcquisitionCoverage {
+  const rows = buildInitialChaptersForSeries(series);
+  const total = rows.length;
+  const sourced = rows.filter((ch) => ch.segments.length > 0).length;
+  return {
+    total,
+    sourced,
+    missing: Math.max(0, total - sourced),
+    ready: total > 0 && sourced === total,
+  };
+}
+
+function getEntryCoverage(entry: ArtistCatalogEntry): AcquisitionCoverage {
+  const rows = buildInitialChaptersForEntry(entry);
+  const total = rows.length;
+  const sourced = rows.filter((ch) => ch.segments.length > 0).length;
+  return {
+    total,
+    sourced,
+    missing: Math.max(0, total - sourced),
+    ready: total > 0 && sourced === total,
+  };
+}
+
+function getCoverageFromSnapshot(snap: WorkbenchEditSnapshot): AcquisitionCoverage {
+  const total = snap.chapters.length;
+  const sourced = snap.chapters.filter((ch) => ch.segments.length > 0).length;
+  return {
+    total,
+    sourced,
+    missing: Math.max(0, total - sourced),
+    ready: total > 0 && sourced === total,
+  };
+}
+
+function getSeriesEditKey(seriesId: string): string {
+  return `series:${seriesId}`;
+}
+
+function getEntryEditKey(entryId: string): string {
+  return `entry:${entryId}`;
+}
+
+const EMPTY_OVERRIDES: ChapterGroupingOverrides = {
+  forcedMerges: [],
+  forcedSplits: [],
+};
+
+export interface ArtistSearchRequest {
+  query: string;
+  scope: ArtistSearchScope;
+  nonce: number;
+}
+
+interface ArtistCatalogViewProps {
+  externalRequest: ArtistSearchRequest | null;
+  uploadToken?: string;
+  onUploadTokenChange?: (token: string) => void;
+}
+
+function loadArtistHistory(): ArtistHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(ARTIST_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 10) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadUploadRecords(): Record<string, CatalogUploadRecord> {
+  try {
+    const raw = localStorage.getItem(CATALOG_UPLOADS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, CatalogUploadRecord>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadExcludedUploads(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(CATALOG_EXCLUDED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function mergePaginatedEntries(
+  existing: ArtistCatalogEntry[],
+  incoming: ArtistCatalogEntry[]
+): ArtistCatalogEntry[] {
+  const byId = new Map<string, ArtistCatalogEntry>();
+  const byCoreKey = new Map<string, ArtistCatalogEntry>();
+  const ordered: ArtistCatalogEntry[] = [];
+
+  for (const entry of existing) {
+    byId.set(entry.id, entry);
+    if (entry.coreTitleKey) byCoreKey.set(entry.coreTitleKey, entry);
+    ordered.push(entry);
+  }
+
+  for (const next of incoming) {
+    const existingMatch =
+      byId.get(next.id) || (next.coreTitleKey ? byCoreKey.get(next.coreTitleKey) : undefined);
+
+    if (!existingMatch) {
+      byId.set(next.id, next);
+      if (next.coreTitleKey) byCoreKey.set(next.coreTitleKey, next);
+      ordered.push(next);
+      continue;
+    }
+
+    const mergedEditions = [...existingMatch.editions];
+    for (const ed of next.editions) {
+      if (!mergedEditions.some((e) => e.source === ed.source && e.sourceId === ed.sourceId)) {
+        mergedEditions.push(ed);
+      }
+    }
+
+    const mergedSources = Array.from(
+      new Set<CatalogSourceName>([...existingMatch.sources, ...next.sources])
+    ).sort((a, b) => SOURCE_ORDER.indexOf(a) - SOURCE_ORDER.indexOf(b));
+
+    const mergedLanguages = Array.from(
+      new Set([...existingMatch.languages, ...next.languages])
+    );
+
+    const mergedTags = Array.from(
+      new Set([...existingMatch.previewTags, ...next.previewTags])
+    );
+
+    const existingIsCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(
+      existingMatch.displayTitle
+    );
+    const nextIsCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(next.displayTitle);
+    const preferNextTitle = existingIsCjk && !nextIsCjk;
+
+    const updated: ArtistCatalogEntry = {
+      ...existingMatch,
+      displayTitle: preferNextTitle ? next.displayTitle : existingMatch.displayTitle,
+      nativeTitle:
+        existingMatch.nativeTitle ||
+        next.nativeTitle ||
+        (preferNextTitle ? existingMatch.displayTitle : undefined),
+      englishTitle: preferNextTitle
+        ? next.englishTitle || next.displayTitle
+        : existingMatch.englishTitle || next.englishTitle,
+      titleTranslated: preferNextTitle ? next.titleTranslated : existingMatch.titleTranslated,
+      coverUrl: existingMatch.coverUrl || next.coverUrl,
+      releaseDate: existingMatch.releaseDate || next.releaseDate,
+      sources: mergedSources,
+      languages: mergedLanguages,
+      identifiers: {
+        ...next.identifiers,
+        ...existingMatch.identifiers,
+      },
+      previewTags: mergedTags,
+      editions: mergedEditions,
+    };
+
+    const idx = ordered.findIndex((item) => item.id === existingMatch.id);
+    if (idx !== -1) {
+      ordered[idx] = updated;
+    }
+    byId.set(updated.id, updated);
+    if (updated.coreTitleKey) byCoreKey.set(updated.coreTitleKey, updated);
+  }
+
+  return ordered;
+}
+
+function buildFallbackMetadata(entry: ArtistCatalogEntry): CanonicalMetadata {
+  return {
+    identifiers: {
+      ...(entry.identifiers.dlsiteId ? { dlsiteId: entry.identifiers.dlsiteId } : {}),
+      ...(entry.identifiers.ehGalleryId ? { ehGalleryId: entry.identifiers.ehGalleryId } : {}),
+      ...(entry.identifiers.ehGalleryToken
+        ? { ehGalleryToken: entry.identifiers.ehGalleryToken }
+        : {}),
+      ...(entry.identifiers.mangaUpdatesId
+        ? { mangaUpdatesId: entry.identifiers.mangaUpdatesId }
+        : {}),
+      ...(entry.identifiers.nhentaiId ? { nhentaiId: entry.identifiers.nhentaiId } : {}),
+      ...(entry.identifiers.mangaDexId ? { mangaDexId: entry.identifiers.mangaDexId } : {}),
+      ...(entry.identifiers.anilistId ? { anilistId: entry.identifiers.anilistId } : {}),
+    },
+    title: {
+      display: entry.displayTitle,
+      native: entry.nativeTitle || entry.displayTitle,
+      english: entry.englishTitle,
+      translatedFromNative: entry.titleTranslated,
+    },
+    creators: {
+      circle: entry.creators.circle,
+      artists: entry.creators.artists,
+    },
+    description: {
+      native: '',
+    },
+    releaseDate: entry.releaseDate,
+    ageRating: entry.category && /^non-h$/i.test(entry.category) ? 'All Ages' : 'R18',
+    coverUrl: entry.coverUrl,
+    taxonomies: {
+      parodies: [],
+      tags: entry.previewTags,
+      namespacedTags: entry.previewNamespacedTags,
+      nativeTags: [],
+    },
+    series: {
+      chapters: [],
+      relatedWorks: [],
+    },
+    sourceUrls: entry.editions.map((ed) => ({ source: ed.source, url: ed.url })),
+    sourcerResponses: [],
+    parseContext: {
+      rawInput: entry.resolveInput,
+      cleanTitle: entry.displayTitle,
+      artist: entry.creators.artists[0],
+      circle: entry.creators.circle,
+      workCode: entry.identifiers.dlsiteId,
+      ehGalleryId: entry.identifiers.ehGalleryId,
+      ehGalleryToken: entry.identifiers.ehGalleryToken,
+      mangaUpdatesId: entry.identifiers.mangaUpdatesId,
+      nhentaiId: entry.identifiers.nhentaiId,
+      mangaDexId: entry.identifiers.mangaDexId,
+      flags: [],
+    },
+    status: 'matched',
+    errors: [],
+  };
+}
+
+function formatDateRange(start: string | null, end: string | null): string | null {
+  if (!start && !end) return null;
+  if (!start) return end;
+  if (!end || start === end) return start;
+  const startYear = start.slice(0, 4);
+  const endYear = end.slice(0, 4);
+  if (startYear === endYear) return start;
+  return `${startYear}–${endYear}`;
+}
+
+export function ArtistCatalogView({
+  externalRequest,
+  uploadToken,
+  onUploadTokenChange,
+}: ArtistCatalogViewProps) {
+  const [queryInput, setQueryInput] = useState('Minamoto');
+  const [scope, setScope] = useState<ArtistSearchScope>('artist');
+  const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<ArtistCatalogResponse | null>(null);
+  const [artistHistory, setArtistHistory] = useState<ArtistHistoryEntry[]>(loadArtistHistory);
+
+  // MangaDot upload records, upload exclusions & batch presence scanning
+  const [uploadRecords, setUploadRecords] =
+    useState<Record<string, CatalogUploadRecord>>(loadUploadRecords);
+  const [excludedUploads, setExcludedUploads] =
+    useState<Record<string, boolean>>(loadExcludedUploads);
+  const [scanningPresence, setScanningPresence] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  // View mode, layout, filters, sort & manual grouping overrides
+  const [viewMode, setViewMode] = useState<ViewMode>('grouped');
+  const [displayLayout, setDisplayLayout] = useState<DisplayLayout>('grid');
+  const [uploadFilter, setUploadFilter] = useState<UploadStatusFilter>('all');
+  const [showMissingOnly, setShowMissingOnly] = useState(false);
+  const [missingKindFilter, setMissingKindFilter] = useState<'all' | MissingInfoKind>('all');
+  const [languageFilter, setLanguageFilter] = useState<LanguageFilter>('all');
+  const [sortMode, setSortMode] = useState<SortMode>('ready');
+  const [filterText, setFilterText] = useState('');
+  const [overrides, setOverrides] = useState<ChapterGroupingOverrides>(EMPTY_OVERRIDES);
+
+  // Slide-over MangaDot upload drawer & selection state
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'upload' | 'sources'>('upload');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null);
+  const [showChapterSplitPanel, setShowChapterSplitPanel] = useState(false);
+  const [mergeSelectMode, setMergeSelectMode] = useState(false);
+  const [selectedMergeSeriesIds, setSelectedMergeSeriesIds] = useState<string[]>([]);
+
+  // Concurrent MangaDot batch upload state (default: 8 simultaneous uploads)
+  const [batchSelectMode, setBatchSelectMode] = useState(false);
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
+  const [batchConcurrency, setBatchConcurrency] = useState<number>(8);
+  const [batchHydrateMetadata, setBatchHydrateMetadata] = useState<boolean>(true);
+  const [activeBatch, setActiveBatch] = useState<CatalogBatchState | null>(null);
+  const [startingBatch, setStartingBatch] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+
+  const [resolvedCache, setResolvedCache] = useState<Record<string, ResolveResponse>>({});
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [resolveErrors, setResolveErrors] = useState<Record<string, string>>({});
+  const [failedCovers, setFailedCovers] = useState<Record<string, boolean>>({});
+
+  // Pure in-memory session edits (preserved across entry/tab switches, cleared on page reload or new search)
+  const [sessionEdits, setSessionEdits] = useState<Record<string, WorkbenchEditSnapshot>>({});
+  const [editRevisions, setEditRevisions] = useState<Record<string, number>>({});
+  const [sourceConfigs, setSourceConfigs] = useState<Record<string, SelectiveSourceConfig>>({});
+  const [showRegenPanel, setShowRegenPanel] = useState(false);
+  const [regenNoticeByKey, setRegenNoticeByKey] = useState<Record<string, string>>({});
+
+  const lastHandledNonce = useRef<number>(0);
+
+  const getEffectiveSeriesCoverage = (series: ArtistSeriesGroup): AcquisitionCoverage => {
+    const saved = sessionEdits[getSeriesEditKey(series.id)];
+    return saved?.isDirty ? getCoverageFromSnapshot(saved) : getSeriesCoverage(series);
+  };
+
+  const getEffectiveEntryCoverage = (entry: ArtistCatalogEntry): AcquisitionCoverage => {
+    const saved = sessionEdits[getEntryEditKey(entry.id)];
+    return saved?.isDirty ? getCoverageFromSnapshot(saved) : getEntryCoverage(entry);
+  };
+
+  const getEffectiveSeriesTitle = (series: ArtistSeriesGroup): string => {
+    const saved = sessionEdits[getSeriesEditKey(series.id)];
+    return saved?.isDirty && saved.draft.title.trim() ? saved.draft.title.trim() : series.baseTitle;
+  };
+
+  const getEffectiveEntryTitle = (entry: ArtistCatalogEntry): string => {
+    const saved = sessionEdits[getEntryEditKey(entry.id)];
+    return saved?.isDirty && saved.draft.title.trim() ? saved.draft.title.trim() : entry.displayTitle;
+  };
+
+  const getEffectiveSeriesCover = (series: ArtistSeriesGroup): string | null | undefined => {
+    const saved = sessionEdits[getSeriesEditKey(series.id)];
+    if (saved?.isDirty) {
+      if (saved.localCover?.previewUrl) return saved.localCover.previewUrl;
+      if (saved.draft.coverUrl.trim()) return saved.draft.coverUrl.trim();
+    }
+    return series.coverUrl;
+  };
+
+  const getEffectiveEntryCover = (entry: ArtistCatalogEntry): string | null | undefined => {
+    const saved = sessionEdits[getEntryEditKey(entry.id)];
+    if (saved?.isDirty) {
+      if (saved.localCover?.previewUrl) return saved.localCover.previewUrl;
+      if (saved.draft.coverUrl.trim()) return saved.draft.coverUrl.trim();
+    }
+    return entry.coverUrl;
+  };
+
+  const handleSnapshotChange = (editKey: string, snapshot: WorkbenchEditSnapshot) => {
+    setSessionEdits((prev) => ({
+      ...prev,
+      [editKey]: snapshot,
+    }));
+  };
+
+  const handleResetEntryEdits = (editKey: string) => {
+    setSessionEdits((prev) => {
+      if (!(editKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[editKey];
+      return next;
+    });
+    setRegenNoticeByKey((prev) => {
+      if (!(editKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[editKey];
+      return next;
+    });
+    setEditRevisions((prev) => ({
+      ...prev,
+      [editKey]: (prev[editKey] ?? 0) + 1,
+    }));
+  };
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
+  const persistArtistHistory = (next: ArtistHistoryEntry[]) => {
+    setArtistHistory(next);
+    try {
+      localStorage.setItem(ARTIST_HISTORY_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const updateUploadRecords = (
+    updater: (prev: Record<string, CatalogUploadRecord>) => Record<string, CatalogUploadRecord>
+  ) => {
+    setUploadRecords((prev) => {
+      const next = updater(prev);
+      try {
+        localStorage.setItem(CATALOG_UPLOADS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const updateExcludedUploads = (
+    updater: (prev: Record<string, boolean>) => Record<string, boolean>
+  ) => {
+    setExcludedUploads((prev) => {
+      const next = updater(prev);
+      try {
+        localStorage.setItem(CATALOG_EXCLUDED_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const isEntryExcluded = (entry: ArtistCatalogEntry): boolean =>
+    Boolean(excludedUploads[getEntryExcludeKey(entry)]);
+
+  const isSeriesExcluded = (series: ArtistSeriesGroup): boolean =>
+    series.chapters.length > 0 && series.chapters.every((ch) => isEntryExcluded(ch.entry));
+
+  const handleToggleExcludeEntry = (entry: ArtistCatalogEntry) => {
+    const key = getEntryExcludeKey(entry);
+    const willExclude = !excludedUploads[key];
+    updateExcludedUploads((prev) => {
+      const next = { ...prev };
+      if (willExclude) {
+        next[key] = true;
+      } else {
+        delete next[key];
+      }
+      return next;
+    });
+    if (willExclude) {
+      setSelectedBatchIds((prev) => prev.filter((id) => id !== entry.id));
+    }
+  };
+
+  const handleToggleExcludeSeries = (series: ArtistSeriesGroup) => {
+    const keys = series.chapters.map((ch) => getEntryExcludeKey(ch.entry));
+    if (keys.length === 0) return;
+    const willExclude = !isSeriesExcluded(series);
+    updateExcludedUploads((prev) => {
+      const next = { ...prev };
+      for (const key of keys) {
+        if (willExclude) {
+          next[key] = true;
+        } else {
+          delete next[key];
+        }
+      }
+      return next;
+    });
+    if (willExclude) {
+      setSelectedBatchIds((prev) => prev.filter((id) => id !== series.id));
+    }
+  };
+
+  const getRecordForTitle = (title: string): CatalogUploadRecord | undefined => {
+    const key = normalizeTitleRecordKey(title);
+    return key ? uploadRecords[key] : undefined;
+  };
+
+  const seriesGroups = useMemo<ArtistSeriesGroup[]>(() => {
+    if (!catalog) return [];
+    return groupEntriesIntoSeries(catalog.entries, overrides);
+  }, [catalog, overrides]);
+
+  const hasManualOverrides =
+    overrides.forcedMerges.length > 0 || overrides.forcedSplits.length > 0;
+
+  const runArtistSearch = async (targetQuery: string, targetScope: ArtistSearchScope) => {
+    const clean = targetQuery.trim();
+    if (clean.length < 2) {
+      setSearchError('Enter at least 2 characters for an artist or circle name.');
+      return;
+    }
+
+    setQueryInput(clean);
+    setScope(targetScope);
+    setSearching(true);
+    setSearchError(null);
+    setScanError(null);
+    setUploadFilter('all');
+    setShowMissingOnly(false);
+    setMissingKindFilter('all');
+    setLanguageFilter('all');
+    setFilterText('');
+    setOverrides(EMPTY_OVERRIDES);
+    setMergeSelectMode(false);
+    setSelectedMergeSeriesIds([]);
+    setBatchSelectMode(false);
+    setSelectedBatchIds([]);
+    setBatchError(null);
+    setDrawerOpen(false);
+    setSelectedId(null);
+    setSelectedSeriesId(null);
+    setShowChapterSplitPanel(false);
+    setShowRegenPanel(false);
+    setSessionEdits({});
+    setEditRevisions({});
+    setSourceConfigs({});
+    setRegenNoticeByKey({});
+
+    try {
+      const res = await fetch('/api/artist/works', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: clean, scope: targetScope }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Artist search failed with status ${res.status}`);
+      }
+
+      const payload = data as ArtistCatalogResponse;
+      setCatalog(payload);
+      if (payload.entries.length > 0) {
+        setSelectedId(payload.entries[0].id);
+      }
+      const initialGroups = groupEntriesIntoSeries(payload.entries, EMPTY_OVERRIDES);
+      if (initialGroups.length > 0) {
+        setSelectedSeriesId(initialGroups[0].id);
+      }
+
+      const histEntry: ArtistHistoryEntry = {
+        query: clean,
+        scope: targetScope,
+        totalEntries: payload.totalEntries,
+        detectedAliases: payload.detectedAliases,
+        timestamp: new Date().toISOString(),
+      };
+      const nextHistory = [
+        histEntry,
+        ...artistHistory.filter(
+          (h) => !(h.query.toLowerCase() === clean.toLowerCase() && h.scope === targetScope)
+        ),
+      ].slice(0, 10);
+      persistArtistHistory(nextHistory);
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : 'Unable to search artist catalog.');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    if (externalRequest && externalRequest.nonce !== lastHandledNonce.current) {
+      lastHandledNonce.current = externalRequest.nonce;
+      runArtistSearch(externalRequest.query, externalRequest.scope);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalRequest]);
+
+  const handleLoadMore = async () => {
+    if (!catalog || !catalog.hasMore || loadingMore) return;
+    setLoadingMore(true);
+    setSearchError(null);
+
+    const dlsiteSummary = catalog.sourcers.find((s) => s.sourceName === 'dlsite');
+    const muSummary = catalog.sourcers.find((s) => s.sourceName === 'mangaupdates');
+    const mdSummary = catalog.sourcers.find((s) => s.sourceName === 'mangadex');
+    try {
+      const res = await fetch('/api/artist/works', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: catalog.query,
+          scope: catalog.scope,
+          isLoadMore: true,
+          dlsitePage: catalog.nextCursors.dlsitePage,
+          ehNext: catalog.nextCursors.ehNext,
+          nhPage: catalog.nextCursors.nhPage,
+          mdOffset: catalog.nextCursors.mdOffset,
+          dlsiteCreatorId: dlsiteSummary?.detectedCreatorId,
+          muAuthorId: muSummary?.detectedCreatorId,
+          mdAuthorId: mdSummary?.detectedCreatorId,
+          aliases: catalog.detectedAliases,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Pagination failed with status ${res.status}`);
+      }
+
+      const nextPage = data as ArtistCatalogResponse;
+      setCatalog((prev) => {
+        if (!prev) return nextPage;
+        const mergedEntries = mergePaginatedEntries(prev.entries, nextPage.entries);
+        const mergedAliases = Array.from(
+          new Set([...prev.detectedAliases, ...nextPage.detectedAliases])
+        );
+        const nextBySource = new Map(nextPage.sourcers.map((s) => [s.sourceName, s]));
+        const mergedSourcers = prev.sourcers.map((prevSrc) => {
+          const nextSrc = nextBySource.get(prevSrc.sourceName);
+          if (!nextSrc) {
+            return { ...prevSrc, hasMore: false };
+          }
+          nextBySource.delete(prevSrc.sourceName);
+          return {
+            ...nextSrc,
+            count: prevSrc.count + nextSrc.count,
+            durationMs: prevSrc.durationMs + nextSrc.durationMs,
+            detectedCreatorId: nextSrc.detectedCreatorId || prevSrc.detectedCreatorId,
+          };
+        });
+        for (const extraSrc of nextBySource.values()) {
+          mergedSourcers.push(extraSrc);
+        }
+        const nextSeries = groupEntriesIntoSeries(mergedEntries);
+
+        return {
+          ...prev,
+          detectedAliases: mergedAliases,
+          entries: mergedEntries,
+          totalEntries: mergedEntries.length,
+          seriesGroups: nextSeries,
+          totalSeriesGroups: nextSeries.length,
+          sourcers: mergedSourcers,
+          hasMore: nextPage.hasMore,
+          nextCursors: nextPage.nextCursors,
+          durationMs: prev.durationMs + nextPage.durationMs,
+        };
+      });
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : 'Unable to load additional pages.');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const resolveEntryDeep = async (entry: ArtistCatalogEntry, force = false) => {
+    if (!force && resolvedCache[entry.id]) return;
+    setResolvingId(entry.id);
+    setResolveErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[entry.id];
+      return copy;
+    });
+
+    try {
+      const res = await fetch('/api/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawInput: entry.resolveInput }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Metadata resolve failed (${res.status})`);
+      }
+      setResolvedCache((prev) => ({
+        ...prev,
+        [entry.id]: data as ResolveResponse,
+      }));
+    } catch (err) {
+      setResolveErrors((prev) => ({
+        ...prev,
+        [entry.id]: err instanceof Error ? err.message : 'Deep resolution failed.',
+      }));
+    } finally {
+      setResolvingId((prev) => (prev === entry.id ? null : prev));
+    }
+  };
+
+  // Batch-scan visible works against MangaDot to classify New vs On MangaDot #ID
+  const handleScanMangaDotPresence = async () => {
+    if (!catalog || scanningPresence) return;
+
+    const rawTargets =
+      viewMode === 'grouped'
+        ? seriesGroups.map((s) => ({
+            id: normalizeTitleRecordKey(s.baseTitle),
+            title: s.baseTitle,
+          }))
+        : catalog.entries.map((e) => ({
+            id: normalizeTitleRecordKey(e.displayTitle),
+            title: e.displayTitle,
+          }));
+
+    const dedupedTargets: Array<{ id: string; title: string }> = [];
+    const seen = new Set<string>();
+    for (const item of rawTargets) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      dedupedTargets.push(item);
+    }
+
+    if (dedupedTargets.length === 0) return;
+
+    setScanningPresence(true);
+    setScanError(null);
+    setScanProgress({ done: 0, total: dedupedTargets.length });
+
+    try {
+      const CHUNK_SIZE = 15;
+      let done = 0;
+
+      for (let i = 0; i < dedupedTargets.length; i += CHUNK_SIZE) {
+        const chunk = dedupedTargets.slice(i, i + CHUNK_SIZE);
+        const res = await fetch('/api/mangadot/batch-presence', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: chunk }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          matches?: Record<string, { id: string | number; title: string; url: string } | null>;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || `MangaDot presence scan failed (${res.status})`);
+        }
+
+        const matches = data.matches || {};
+        const now = new Date().toISOString();
+
+        updateUploadRecords((prev) => {
+          const next = { ...prev };
+          for (const item of chunk) {
+            const match = matches[item.id] ?? null;
+            const existing = next[item.id];
+            next[item.id] = {
+              seriesId: item.id,
+              presenceChecked: true,
+              mangaDotMatch: match,
+              uploadedMangaId: existing?.uploadedMangaId,
+              uploadedMangaUrl: existing?.uploadedMangaUrl,
+              uploadedChaptersCount: existing?.uploadedChaptersCount,
+              lastJobStatus: existing?.lastJobStatus,
+              updatedAt: now,
+            };
+          }
+          return next;
+        });
+
+        done += chunk.length;
+        setScanProgress({ done, total: dedupedTargets.length });
+      }
+    } catch (err) {
+      setScanError(
+        err instanceof Error ? err.message : 'Unable to scan MangaDot presence right now.'
+      );
+    } finally {
+      setScanningPresence(false);
+    }
+  };
+
+  const handleMergeEntryIds = (entryIdsToCombine: string[]) => {
+    if (!catalog) return;
+    const uniqueIncoming = Array.from(new Set(entryIdsToCombine));
+    if (uniqueIncoming.length < 2) return;
+
+    const incomingSet = new Set(uniqueIncoming);
+    const mergedBucket = new Set<string>(uniqueIncoming);
+    const remainingGroups: string[][] = [];
+
+    for (const existingGroup of overrides.forcedMerges) {
+      const overlaps = existingGroup.some((id) => incomingSet.has(id));
+      if (overlaps) {
+        existingGroup.forEach((id) => mergedBucket.add(id));
+      } else {
+        remainingGroups.push(existingGroup);
+      }
+    }
+
+    const combinedArray = Array.from(mergedBucket);
+    const nextOverrides: ChapterGroupingOverrides = {
+      forcedMerges: [...remainingGroups, combinedArray],
+      forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
+    };
+
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    const createdSeries = nextGroups.find((g) =>
+      g.chapters.some((ch) => mergedBucket.has(ch.entryId))
+    );
+
+    setOverrides(nextOverrides);
+    setMergeSelectMode(false);
+    setSelectedMergeSeriesIds([]);
+    if (createdSeries) {
+      setSelectedSeriesId(createdSeries.id);
+      setDrawerOpen(true);
+    }
+  };
+
+  const handleMergeSelectedRows = () => {
+    if (selectedMergeSeriesIds.length < 2) return;
+    const expandedEntryIds: string[] = [];
+    for (const sid of selectedMergeSeriesIds) {
+      const grp = seriesGroups.find((g) => g.id === sid);
+      if (grp) {
+        grp.chapters.forEach((ch) => expandedEntryIds.push(ch.entryId));
+      }
+    }
+    handleMergeEntryIds(expandedEntryIds);
+  };
+
+  const handleSplitChapter = (entryId: string) => {
+    if (!catalog) return;
+    const nextForcedMerges = overrides.forcedMerges
+      .map((group) => group.filter((id) => id !== entryId))
+      .filter((group) => group.length >= 2);
+    const nextForcedSplits = Array.from(new Set([...overrides.forcedSplits, entryId]));
+
+    const nextOverrides: ChapterGroupingOverrides = {
+      forcedMerges: nextForcedMerges,
+      forcedSplits: nextForcedSplits,
+    };
+
+    const currentSeries = seriesGroups.find((g) => g.id === selectedSeriesId);
+    const siblingEntryId = currentSeries?.chapters.find((c) => c.entryId !== entryId)?.entryId;
+
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    setOverrides(nextOverrides);
+
+    if (siblingEntryId) {
+      const parentGroup = nextGroups.find((g) =>
+        g.chapters.some((c) => c.entryId === siblingEntryId)
+      );
+      if (parentGroup) {
+        setSelectedSeriesId(parentGroup.id);
+        return;
+      }
+    }
+    const splitGroup = nextGroups.find((g) => g.chapters.some((c) => c.entryId === entryId));
+    if (splitGroup) {
+      setSelectedSeriesId(splitGroup.id);
+    }
+  };
+
+  const handleResetOverrides = () => {
+    if (!catalog) return;
+    const currentAnchorId =
+      seriesGroups.find((g) => g.id === selectedSeriesId)?.primaryChapterId || selectedId;
+
+    setOverrides(EMPTY_OVERRIDES);
+    setMergeSelectMode(false);
+    setSelectedMergeSeriesIds([]);
+
+    const autoGroups = groupEntriesIntoSeries(catalog.entries, EMPTY_OVERRIDES);
+    const matching = currentAnchorId
+      ? autoGroups.find((g) => g.chapters.some((c) => c.entryId === currentAnchorId))
+      : autoGroups[0];
+    setSelectedSeriesId(matching?.id ?? autoGroups[0]?.id ?? null);
+  };
+
+  const handleSwitchViewMode = (nextMode: ViewMode) => {
+    if (nextMode === viewMode) return;
+    setMergeSelectMode(false);
+    setSelectedMergeSeriesIds([]);
+    setBatchSelectMode(false);
+    setSelectedBatchIds([]);
+    if (nextMode === 'flat') {
+      const currentSeries = seriesGroups.find((g) => g.id === selectedSeriesId);
+      const targetFlatId = currentSeries?.primaryChapterId || selectedId;
+      if (targetFlatId) setSelectedId(targetFlatId);
+      setSortMode((prev) => (prev === 'chapters' ? 'ready' : prev));
+    } else {
+      const parentSeries = selectedId
+        ? seriesGroups.find((g) => g.chapters.some((c) => c.entryId === selectedId))
+        : seriesGroups[0];
+      if (parentSeries) {
+        setSelectedSeriesId(parentSeries.id);
+      }
+    }
+    setViewMode(nextMode);
+  };
+
+  const handleToggleBatchSelection = (id: string) => {
+    setSelectedBatchIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSelectEntry = (entry: ArtistCatalogEntry) => {
+    if (batchSelectMode) {
+      if (isEntryExcluded(entry)) return;
+      handleToggleBatchSelection(entry.id);
+      return;
+    }
+    setSelectedId(entry.id);
+    setDrawerTab('upload');
+    setShowChapterSplitPanel(false);
+    setShowRegenPanel(false);
+    setDrawerOpen(true);
+    if (!resolvedCache[entry.id]) {
+      resolveEntryDeep(entry);
+    }
+  };
+
+  const handleSelectSeries = (series: ArtistSeriesGroup) => {
+    if (mergeSelectMode) {
+      setSelectedMergeSeriesIds((prev) =>
+        prev.includes(series.id) ? prev.filter((id) => id !== series.id) : [...prev, series.id]
+      );
+      return;
+    }
+    if (batchSelectMode) {
+      if (isSeriesExcluded(series)) return;
+      handleToggleBatchSelection(series.id);
+      return;
+    }
+    setSelectedSeriesId(series.id);
+    setDrawerTab('upload');
+    setShowChapterSplitPanel(false);
+    setShowRegenPanel(false);
+    setDrawerOpen(true);
+  };
+
+  const selectedEntry = useMemo(() => {
+    if (!catalog || !selectedId) return null;
+    return catalog.entries.find((e) => e.id === selectedId) ?? null;
+  }, [catalog, selectedId]);
+
+  const selectedSeries = useMemo(() => {
+    if (seriesGroups.length === 0) return null;
+    return seriesGroups.find((g) => g.id === selectedSeriesId) ?? seriesGroups[0] ?? null;
+  }, [seriesGroups, selectedSeriesId]);
+
+  // Auto-hydrate DLsite-prioritized metadata whenever the upload drawer opens
+  const activeAutoResolveTarget = useMemo<ArtistCatalogEntry | null>(() => {
+    if (!drawerOpen) return null;
+    if (viewMode === 'flat') return selectedEntry;
+    if (!selectedSeries) return null;
+
+    const primaryEntry =
+      selectedSeries.chapters.find((c) => c.entryId === selectedSeries.primaryChapterId)?.entry ??
+      selectedSeries.chapters[0]?.entry ??
+      null;
+
+    if (!primaryEntry) return null;
+
+    const primaryCached = resolvedCache[primaryEntry.id]?.metadata;
+    if (!primaryCached && !resolveErrors[primaryEntry.id]) {
+      return primaryEntry;
+    }
+
+    const primaryHasDlsiteDesc = Boolean(
+      primaryCached &&
+        (primaryCached.description.english?.trim() || primaryCached.description.native?.trim()) &&
+        (primaryCached.sourcerResponses?.some(
+          (r) =>
+            r.sourceName === 'dlsite' &&
+            r.status === 'matched' &&
+            Boolean(r.result?.description?.trim() || r.result?.descriptionEnglish?.trim())
+        ) ||
+          (!primaryCached.sourcerResponses &&
+            (primaryCached.identifiers.dlsiteId ||
+              primaryCached.sourceUrls.some((s) => s.source === 'dlsite'))))
+    );
+
+    if (!primaryHasDlsiteDesc) {
+      const dlsiteChapterEntry = selectedSeries.chapters.find(
+        (c) =>
+          c.entryId !== primaryEntry.id &&
+          (c.entry.sources.includes('dlsite') || Boolean(c.entry.identifiers.dlsiteId)) &&
+          !resolvedCache[c.entryId] &&
+          !resolveErrors[c.entryId]
+      )?.entry;
+      if (dlsiteChapterEntry) return dlsiteChapterEntry;
+    }
+
+    return primaryEntry;
+  }, [drawerOpen, viewMode, selectedEntry, selectedSeries, resolvedCache, resolveErrors]);
+
+  useEffect(() => {
+    if (
+      activeAutoResolveTarget &&
+      !resolvedCache[activeAutoResolveTarget.id] &&
+      resolvingId !== activeAutoResolveTarget.id &&
+      !resolveErrors[activeAutoResolveTarget.id]
+    ) {
+      resolveEntryDeep(activeAutoResolveTarget);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAutoResolveTarget?.id, drawerOpen]);
+
+  const resolvedMetaById = useMemo(() => {
+    const map: Record<string, CanonicalMetadata> = {};
+    for (const [id, res] of Object.entries(resolvedCache)) {
+      if (res?.metadata) map[id] = res.metadata;
+    }
+    return map;
+  }, [resolvedCache]);
+
+  const entryMissingById = useMemo(() => {
+    const map = new Map<string, MissingInfoReport>();
+    if (!catalog) return map;
+    for (const entry of catalog.entries) {
+      const saved = sessionEdits[getEntryEditKey(entry.id)];
+      if (saved?.isDirty) {
+        map.set(
+          entry.id,
+          auditWorkbenchMissingInfo({
+            targetMode: saved.targetMode,
+            existingMangaId: saved.existingMangaId,
+            draft: saved.draft,
+            chapters: saved.chapters,
+            hasLocalCover: Boolean(saved.localCover),
+            coverFailed: Boolean(failedCovers[entry.id]) && !saved.localCover,
+          })
+        );
+      } else {
+        const chapters = buildInitialChaptersForEntry(entry);
+        map.set(
+          entry.id,
+          auditCatalogEntryMissingInfo(
+            entry,
+            chapters,
+            resolvedMetaById[entry.id],
+            Boolean(failedCovers[entry.id])
+          )
+        );
+      }
+    }
+    return map;
+  }, [catalog, resolvedMetaById, failedCovers, sessionEdits]);
+
+  const seriesMissingById = useMemo(() => {
+    const map = new Map<string, MissingInfoReport>();
+    for (const series of seriesGroups) {
+      const saved = sessionEdits[getSeriesEditKey(series.id)];
+      if (saved?.isDirty) {
+        map.set(
+          series.id,
+          auditWorkbenchMissingInfo({
+            targetMode: saved.targetMode,
+            existingMangaId: saved.existingMangaId,
+            draft: saved.draft,
+            chapters: saved.chapters,
+            hasLocalCover: Boolean(saved.localCover),
+            coverFailed: Boolean(failedCovers[series.id]) && !saved.localCover,
+          })
+        );
+      } else {
+        const chapters = buildInitialChaptersForSeries(series);
+        map.set(
+          series.id,
+          auditSeriesMissingInfo(
+            series,
+            chapters,
+            resolvedMetaById,
+            Boolean(failedCovers[series.id])
+          )
+        );
+      }
+    }
+    return map;
+  }, [seriesGroups, resolvedMetaById, failedCovers, sessionEdits]);
+
+  const matchesUploadFilter = (
+    coverage: AcquisitionCoverage,
+    badge: ResolvedUploadBadge,
+    excluded: boolean
+  ): boolean => {
+    switch (uploadFilter) {
+      case 'all':
+        return true;
+      case 'ready':
+        return !excluded && coverage.ready && badge.state !== 'uploaded';
+      case 'needs-source':
+        return !excluded && coverage.missing > 0;
+      case 'on-mangadot':
+        return badge.state === 'existing' || badge.state === 'uploaded';
+      case 'uploaded':
+        return badge.state === 'uploaded';
+      case 'excluded':
+        return excluded;
+    }
+  };
+
+  const matchesMissingFilter = (report: MissingInfoReport | undefined): boolean => {
+    if (!showMissingOnly) return true;
+    if (!report || !report.hasMissing) return false;
+    if (missingKindFilter === 'all') return true;
+    return Boolean(report.byKind[missingKindFilter]);
+  };
+
+  const filteredEntries = useMemo(() => {
+    if (!catalog) return [];
+    const q = filterText.trim().toLowerCase();
+
+    const list = catalog.entries.filter((entry) => {
+      const coverage = getEffectiveEntryCoverage(entry);
+      const effectiveTitle = getEffectiveEntryTitle(entry);
+      const badge = resolveUploadBadge(getRecordForTitle(entry.displayTitle));
+      const excluded = isEntryExcluded(entry);
+      if (!matchesUploadFilter(coverage, badge, excluded)) return false;
+      if (!matchesMissingFilter(entryMissingById.get(entry.id))) return false;
+
+      if (languageFilter !== 'all') {
+        if (languageFilter === 'Other') {
+          const hasOther = entry.languages.some(
+            (l) => !['English', 'Japanese', 'Chinese'].includes(l)
+          );
+          if (!hasOther) return false;
+        } else if (!entry.languages.includes(languageFilter)) {
+          return false;
+        }
+      }
+
+      if (q) {
+        const hay = [
+          effectiveTitle,
+          entry.displayTitle,
+          entry.nativeTitle,
+          entry.englishTitle,
+          entry.identifiers.dlsiteId,
+          entry.identifiers.ehGalleryId,
+          entry.identifiers.mangaUpdatesId,
+          entry.identifiers.nhentaiId,
+          entry.identifiers.mangaDexId,
+          entry.creators.circle,
+          ...entry.creators.artists,
+          ...entry.previewTags,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+
+      return true;
+    });
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      const aTitle = getEffectiveEntryTitle(a);
+      const bTitle = getEffectiveEntryTitle(b);
+      if (sortMode === 'missing') {
+        const aMiss = entryMissingById.get(a.id)?.count ?? 0;
+        const bMiss = entryMissingById.get(b.id)?.count ?? 0;
+        if (bMiss !== aMiss) return bMiss - aMiss;
+        return aTitle.localeCompare(bTitle);
+      }
+      if (sortMode === 'title') {
+        return aTitle.localeCompare(bTitle);
+      }
+      if (sortMode === 'newest') {
+        return (
+          (b.releaseDate || '').localeCompare(a.releaseDate || '') ||
+          aTitle.localeCompare(bTitle)
+        );
+      }
+      if (sortMode === 'oldest') {
+        const aDate = a.releaseDate || '9999-99-99';
+        const bDate = b.releaseDate || '9999-99-99';
+        return aDate.localeCompare(bDate) || aTitle.localeCompare(bTitle);
+      }
+      const aCov = getEffectiveEntryCoverage(a).ready ? 1 : 0;
+      const bCov = getEffectiveEntryCoverage(b).ready ? 1 : 0;
+      if (bCov !== aCov) return bCov - aCov;
+      return (
+        (b.releaseDate || '').localeCompare(a.releaseDate || '') ||
+        aTitle.localeCompare(bTitle)
+      );
+    });
+
+    return sorted;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    catalog,
+    uploadFilter,
+    showMissingOnly,
+    missingKindFilter,
+    entryMissingById,
+    uploadRecords,
+    excludedUploads,
+    languageFilter,
+    filterText,
+    sortMode,
+    sessionEdits,
+  ]);
+
+  const filteredSeriesGroups = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+
+    const list = seriesGroups.filter((series) => {
+      const coverage = getEffectiveSeriesCoverage(series);
+      const effectiveTitle = getEffectiveSeriesTitle(series);
+      const badge = resolveUploadBadge(getRecordForTitle(series.baseTitle));
+      const excluded = isSeriesExcluded(series);
+      if (!matchesUploadFilter(coverage, badge, excluded)) return false;
+      if (!matchesMissingFilter(seriesMissingById.get(series.id))) return false;
+
+      if (languageFilter !== 'all') {
+        if (languageFilter === 'Other') {
+          const hasOther = series.languages.some(
+            (l) => !['English', 'Japanese', 'Chinese'].includes(l)
+          );
+          if (!hasOther) return false;
+        } else if (!series.languages.includes(languageFilter)) {
+          return false;
+        }
+      }
+
+      if (q) {
+        const hay = [
+          effectiveTitle,
+          series.baseTitle,
+          series.nativeBaseTitle,
+          series.creators.circle,
+          ...series.creators.artists,
+          ...series.mergedTags,
+          ...series.chapters.flatMap((c) => [
+            c.entry.displayTitle,
+            c.entry.nativeTitle,
+            c.entry.identifiers.dlsiteId,
+            c.entry.identifiers.ehGalleryId,
+            c.entry.identifiers.mangaUpdatesId,
+            c.entry.identifiers.nhentaiId,
+            c.entry.identifiers.mangaDexId,
+          ]),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+
+      return true;
+    });
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      const aTitle = getEffectiveSeriesTitle(a);
+      const bTitle = getEffectiveSeriesTitle(b);
+      if (sortMode === 'missing') {
+        const aMiss = seriesMissingById.get(a.id)?.count ?? 0;
+        const bMiss = seriesMissingById.get(b.id)?.count ?? 0;
+        if (bMiss !== aMiss) return bMiss - aMiss;
+        return aTitle.localeCompare(bTitle);
+      }
+      if (sortMode === 'title') {
+        return aTitle.localeCompare(bTitle);
+      }
+      if (sortMode === 'chapters') {
+        const aCh = getEffectiveSeriesCoverage(a).total;
+        const bCh = getEffectiveSeriesCoverage(b).total;
+        const chDiff = bCh - aCh;
+        if (chDiff !== 0) return chDiff;
+        return (
+          (b.latestReleaseDate || b.releaseDate || '').localeCompare(
+            a.latestReleaseDate || a.releaseDate || ''
+          ) || aTitle.localeCompare(bTitle)
+        );
+      }
+      if (sortMode === 'newest') {
+        return (
+          (b.latestReleaseDate || b.releaseDate || '').localeCompare(
+            a.latestReleaseDate || a.releaseDate || ''
+          ) || aTitle.localeCompare(bTitle)
+        );
+      }
+      if (sortMode === 'oldest') {
+        const aDate = a.releaseDate || '9999-99-99';
+        const bDate = b.releaseDate || '9999-99-99';
+        return aDate.localeCompare(bDate) || aTitle.localeCompare(bTitle);
+      }
+      const aCov = getEffectiveSeriesCoverage(a);
+      const bCov = getEffectiveSeriesCoverage(b);
+      const aScore = aCov.ready ? 2 : aCov.sourced > 0 ? 1 : 0;
+      const bScore = bCov.ready ? 2 : bCov.sourced > 0 ? 1 : 0;
+      if (bScore !== aScore) return bScore - aScore;
+      return (
+        bCov.total - aCov.total ||
+        (b.latestReleaseDate || b.releaseDate || '').localeCompare(
+          a.latestReleaseDate || a.releaseDate || ''
+        ) ||
+        aTitle.localeCompare(bTitle)
+      );
+    });
+
+    return sorted;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    seriesGroups,
+    uploadFilter,
+    showMissingOnly,
+    missingKindFilter,
+    seriesMissingById,
+    uploadRecords,
+    excludedUploads,
+    languageFilter,
+    filterText,
+    sortMode,
+    sessionEdits,
+  ]);
+
+  const catalogMetrics = useMemo(() => {
+    const emptyKindCounts: Record<MissingInfoKind, number> = {
+      scanlator: 0,
+      description: 0,
+      source: 0,
+      cover: 0,
+      creators: 0,
+      tags: 0,
+      title: 0,
+    };
+
+    if (!catalog) {
+      return {
+        totalItems: 0,
+        multiChapterCount: 0,
+        readyCount: 0,
+        needsSourceCount: 0,
+        excludedCount: 0,
+        missingInfoCount: 0,
+        missingKindCounts: emptyKindCounts,
+        onMangaDotCount: 0,
+        uploadedCount: 0,
+      };
+    }
+
+    const items =
+      viewMode === 'grouped'
+        ? seriesGroups.map((s) => ({
+            title: s.baseTitle,
+            coverage: getEffectiveSeriesCoverage(s),
+            missing: seriesMissingById.get(s.id),
+            excluded: isSeriesExcluded(s),
+            multi: s.isMultiChapter || getEffectiveSeriesCoverage(s).total > 1,
+          }))
+        : catalog.entries.map((e) => ({
+            title: e.displayTitle,
+            coverage: getEffectiveEntryCoverage(e),
+            missing: entryMissingById.get(e.id),
+            excluded: isEntryExcluded(e),
+            multi: getEffectiveEntryCoverage(e).total > 1,
+          }));
+
+    let readyCount = 0;
+    let needsSourceCount = 0;
+    let excludedCount = 0;
+    let missingInfoCount = 0;
+    let onMangaDotCount = 0;
+    let uploadedCount = 0;
+    let multiChapterCount = 0;
+    const missingKindCounts: Record<MissingInfoKind, number> = { ...emptyKindCounts };
+
+    for (const item of items) {
+      if (item.multi) multiChapterCount += 1;
+      if (item.excluded) excludedCount += 1;
+      const badge = resolveUploadBadge(getRecordForTitle(item.title));
+      if (badge.state === 'uploaded') {
+        uploadedCount += 1;
+        onMangaDotCount += 1;
+      } else if (badge.state === 'existing') {
+        onMangaDotCount += 1;
+      }
+      if (!item.excluded && item.coverage.ready && badge.state !== 'uploaded') readyCount += 1;
+      if (!item.excluded && item.coverage.missing > 0) needsSourceCount += 1;
+      if (item.missing?.hasMissing) {
+        missingInfoCount += 1;
+        for (const m of item.missing.items) {
+          missingKindCounts[m.kind] += 1;
+        }
+      }
+    }
+
+    return {
+      totalItems: items.length,
+      multiChapterCount,
+      readyCount,
+      needsSourceCount,
+      excludedCount,
+      missingInfoCount,
+      missingKindCounts,
+      onMangaDotCount,
+      uploadedCount,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    catalog,
+    viewMode,
+    seriesGroups,
+    seriesMissingById,
+    entryMissingById,
+    uploadRecords,
+    excludedUploads,
+    sessionEdits,
+  ]);
+
+  // Active drawer target data for MangaDotUploadWorkbench
+  const activeDrawerData = useMemo(() => {
+    if (!drawerOpen) return null;
+
+    if (viewMode === 'grouped' && selectedSeries) {
+      const metadata = buildSeriesCanonicalMetadata(selectedSeries, resolvedCache);
+      const chapters = buildInitialChaptersForSeries(selectedSeries);
+      const editKey = getSeriesEditKey(selectedSeries.id);
+      const savedSnapshot = sessionEdits[editKey] ?? null;
+      const isDirty = Boolean(savedSnapshot?.isDirty);
+      const recordKey = normalizeTitleRecordKey(selectedSeries.baseTitle);
+      const badge = resolveUploadBadge(recordKey ? uploadRecords[recordKey] : undefined);
+      const defaultTitle =
+        metadata.title.english || metadata.title.display || selectedSeries.baseTitle;
+      return {
+        editKey,
+        savedSnapshot,
+        isDirty,
+        title: (isDirty && savedSnapshot?.draft.title.trim()) || defaultTitle,
+        subtitle:
+          selectedSeries.creators.circle ||
+          selectedSeries.creators.artists.join(', ') ||
+          'Unknown creator',
+        artistHint: selectedSeries.creators.artists[0],
+        circleHint: selectedSeries.creators.circle,
+        recordKey,
+        badge,
+        metadata,
+        chapters,
+        effectiveChapters: isDirty && savedSnapshot ? savedSnapshot.chapters : chapters,
+        missingReport: seriesMissingById.get(selectedSeries.id),
+        excluded: isSeriesExcluded(selectedSeries),
+        series: selectedSeries,
+        primaryEntry:
+          selectedSeries.chapters.find((c) => c.entryId === selectedSeries.primaryChapterId)
+            ?.entry ?? selectedSeries.chapters[0]?.entry ?? null,
+      };
+    }
+
+    if (viewMode === 'flat' && selectedEntry) {
+      const metadata =
+        resolvedCache[selectedEntry.id]?.metadata ?? buildFallbackMetadata(selectedEntry);
+      const chapters = buildInitialChaptersForEntry(selectedEntry);
+      const editKey = getEntryEditKey(selectedEntry.id);
+      const savedSnapshot = sessionEdits[editKey] ?? null;
+      const isDirty = Boolean(savedSnapshot?.isDirty);
+      const recordKey = normalizeTitleRecordKey(selectedEntry.displayTitle);
+      const badge = resolveUploadBadge(recordKey ? uploadRecords[recordKey] : undefined);
+      const defaultTitle =
+        metadata.title.english || metadata.title.display || selectedEntry.displayTitle;
+      return {
+        editKey,
+        savedSnapshot,
+        isDirty,
+        title: (isDirty && savedSnapshot?.draft.title.trim()) || defaultTitle,
+        subtitle:
+          selectedEntry.creators.circle ||
+          selectedEntry.creators.artists.join(', ') ||
+          'Unknown creator',
+        artistHint: selectedEntry.creators.artists[0],
+        circleHint: selectedEntry.creators.circle,
+        recordKey,
+        badge,
+        metadata,
+        chapters,
+        effectiveChapters: isDirty && savedSnapshot ? savedSnapshot.chapters : chapters,
+        missingReport: entryMissingById.get(selectedEntry.id),
+        excluded: isEntryExcluded(selectedEntry),
+        series: null,
+        primaryEntry: selectedEntry,
+      };
+    }
+
+    return null;
+  }, [
+    drawerOpen,
+    viewMode,
+    selectedSeries,
+    selectedEntry,
+    resolvedCache,
+    uploadRecords,
+    excludedUploads,
+    seriesMissingById,
+    entryMissingById,
+    sessionEdits,
+  ]);
+
+  const handleApplySelectiveRegen = (result: SelectiveRegenResultPayload) => {
+    if (!activeDrawerData) return;
+    const { editKey, savedSnapshot, metadata, chapters, badge, primaryEntry } = activeDrawerData;
+
+    // Cache the regenerated canonical metadata so Metadata Sources tab updates immediately
+    if (primaryEntry) {
+      setResolvedCache((prev) => ({
+        ...prev,
+        [primaryEntry.id]: {
+          metadata: result.metadata,
+          durationMs: result.durationMs,
+        },
+      }));
+    }
+
+    // Determine current base draft & chapters (from saved session edits or initial metadata)
+    let baseDraft = savedSnapshot?.draft;
+    if (!baseDraft) {
+      const built = buildMangaDotDraftFromMetadata(metadata).draft;
+      if (!built.scanlator.trim()) {
+        const inferred = chapters.find((c) => c.scanlationGroup.trim())?.scanlationGroup;
+        if (inferred) built.scanlator = inferred;
+      }
+      baseDraft = built;
+    }
+    const baseChapters = savedSnapshot?.chapters ?? chapters;
+
+    const regeneratedDraft = buildMangaDotDraftFromMetadata(result.metadata).draft;
+    const draftMerge = mergeDraftWithRegenerated(baseDraft, regeneratedDraft, result.mergeMode);
+    const chapterMerge = result.autoFindChapters
+      ? mergeDiscoveredChapters(baseChapters, result.discoveredChapters)
+      : {
+          chapters: baseChapters,
+          attachedCount: 0,
+          addedCount: 0,
+          skippedDuplicates: 0,
+        };
+
+    const nextDraft = { ...draftMerge.draft };
+    if (!nextDraft.scanlator.trim()) {
+      const inferred = chapterMerge.chapters.find((c) => c.scanlationGroup.trim())?.scanlationGroup;
+      if (inferred) nextDraft.scanlator = inferred;
+    }
+
+    const nextSnapshot: WorkbenchEditSnapshot = {
+      draft: nextDraft,
+      targetMode:
+        savedSnapshot?.targetMode ?? (badge.mangaId !== undefined ? 'existing-id' : 'create-new'),
+      existingMangaId:
+        savedSnapshot?.existingMangaId ??
+        (badge.mangaId !== undefined ? String(badge.mangaId) : ''),
+      chapters: chapterMerge.chapters,
+      localCover: savedSnapshot?.localCover ?? null,
+      isDirty: true,
+    };
+
+    setSessionEdits((prev) => ({
+      ...prev,
+      [editKey]: nextSnapshot,
+    }));
+    setEditRevisions((prev) => ({
+      ...prev,
+      [editKey]: (prev[editKey] ?? 0) + 1,
+    }));
+
+    const matchedCount = result.metadata.sourcerResponses.filter(
+      (r) => r.status === 'matched'
+    ).length;
+    const summaryParts: string[] = [
+      `Matched ${matchedCount}/${result.enabledSources.length} source${result.enabledSources.length === 1 ? '' : 's'}`,
+      draftMerge.updatedFields.length > 0
+        ? `updated ${draftMerge.updatedFields.length} field${draftMerge.updatedFields.length === 1 ? '' : 's'} (${result.mergeMode === 'fill-missing' ? 'fill missing' : 'overwrite'})`
+        : 'metadata unchanged',
+    ];
+    if (result.autoFindChapters) {
+      const chParts: string[] = [];
+      if (chapterMerge.attachedCount > 0) chParts.push(`attached ${chapterMerge.attachedCount}`);
+      if (chapterMerge.addedCount > 0) chParts.push(`added ${chapterMerge.addedCount}`);
+      if (chParts.length > 0) {
+        summaryParts.push(`chapters: ${chParts.join(', ')}`);
+      } else if (chapterMerge.skippedDuplicates > 0) {
+        summaryParts.push('all found chapters already linked');
+      } else {
+        summaryParts.push('no new chapters found');
+      }
+    }
+
+    setRegenNoticeByKey((prev) => ({
+      ...prev,
+      [editKey]: summaryParts.join(' · '),
+    }));
+    setShowRegenPanel(false);
+  };
+
+  const handleDrawerJobUpdate = (job: PipelineJobState) => {
+    if (!activeDrawerData?.recordKey) return;
+    const key = activeDrawerData.recordKey;
+    const now = new Date().toISOString();
+
+    if (job.mangaId !== undefined && job.mangaId !== null) {
+      const uploadedChapters = job.chapters.filter((ch) => ch.stage === 'uploaded').length;
+      const isUploaded =
+        job.status === 'completed' || (job.status === 'partial' && uploadedChapters > 0);
+      const resolvedUrl =
+        job.mangaUrl || `https://mangadot.net/manga/${encodeURIComponent(String(job.mangaId))}`;
+
+      updateUploadRecords((prev) => {
+        const existing = prev[key];
+        return {
+          ...prev,
+          [key]: {
+            seriesId: key,
+            presenceChecked: true,
+            mangaDotMatch: existing?.mangaDotMatch ?? {
+              id: job.mangaId!,
+              title: activeDrawerData.title,
+              url: resolvedUrl,
+            },
+            uploadedMangaId: isUploaded ? job.mangaId : existing?.uploadedMangaId,
+            uploadedMangaUrl: isUploaded ? resolvedUrl : existing?.uploadedMangaUrl,
+            uploadedChaptersCount: isUploaded ? uploadedChapters : existing?.uploadedChaptersCount,
+            lastJobStatus: job.status,
+            updatedAt: now,
+          },
+        };
+      });
+    }
+  };
+
+  const syncBatchIntoUploadRecords = (batch: CatalogBatchState) => {
+    const itemsWithManga = batch.items.filter(
+      (item) => item.recordKey && item.mangaId !== undefined && item.mangaId !== null
+    );
+    if (itemsWithManga.length === 0) return;
+
+    const now = new Date().toISOString();
+    updateUploadRecords((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const item of itemsWithManga) {
+        const key = item.recordKey;
+        const existing = next[key];
+        const isUploaded =
+          item.stage === 'completed' ||
+          (item.stage === 'partial' && item.chaptersUploaded > 0);
+        const resolvedUrl =
+          item.mangaUrl ||
+          `https://mangadot.net/manga/${encodeURIComponent(String(item.mangaId))}`;
+        const mappedStatus: PipelineJobState['status'] =
+          item.stage === 'completed'
+            ? 'completed'
+            : item.stage === 'partial'
+              ? 'partial'
+              : item.stage === 'failed'
+                ? 'failed'
+                : item.stage === 'cancelled'
+                  ? 'cancelled'
+                  : 'running';
+
+        if (
+          existing?.uploadedMangaId === (isUploaded ? item.mangaId : existing?.uploadedMangaId) &&
+          existing?.uploadedChaptersCount ===
+            (isUploaded ? item.chaptersUploaded : existing?.uploadedChaptersCount) &&
+          existing?.lastJobStatus === mappedStatus &&
+          existing?.mangaDotMatch?.id === item.mangaId
+        ) {
+          continue;
+        }
+
+        changed = true;
+        next[key] = {
+          seriesId: key,
+          presenceChecked: true,
+          mangaDotMatch: existing?.mangaDotMatch ?? {
+            id: item.mangaId!,
+            title: item.title,
+            url: resolvedUrl,
+          },
+          uploadedMangaId: isUploaded ? item.mangaId : existing?.uploadedMangaId,
+          uploadedMangaUrl: isUploaded ? resolvedUrl : existing?.uploadedMangaUrl,
+          uploadedChaptersCount: isUploaded
+            ? item.chaptersUploaded
+            : existing?.uploadedChaptersCount,
+          lastJobStatus: mappedStatus,
+          updatedAt: now,
+        };
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  useEffect(() => {
+    if (!activeBatch || activeBatch.status !== 'running') return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(
+          `/api/pipeline/batch/${encodeURIComponent(activeBatch.batchId)}`
+        );
+        const data = (await res.json()) as { ok?: boolean; batch?: CatalogBatchState };
+        if (!cancelled && res.ok && data.batch) {
+          setActiveBatch(data.batch);
+          syncBatchIntoUploadRecords(data.batch);
+        }
+      } catch {
+        // Retry on next polling tick
+      }
+    };
+    const timer = window.setInterval(poll, 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBatch?.batchId, activeBatch?.status]);
+
+  const batchItemById = useMemo(() => {
+    const map = new Map<string, CatalogBatchItemState>();
+    if (!activeBatch) return map;
+    for (const item of activeBatch.items) {
+      map.set(item.itemId, item);
+    }
+    return map;
+  }, [activeBatch]);
+
+  const visibleReadyBatchIds = useMemo(() => {
+    if (viewMode === 'grouped') {
+      return filteredSeriesGroups
+        .filter((s) => {
+          if (isSeriesExcluded(s)) return false;
+          const cov = getEffectiveSeriesCoverage(s);
+          const badge = resolveUploadBadge(getRecordForTitle(s.baseTitle));
+          return cov.sourced > 0 && badge.state !== 'uploaded';
+        })
+        .map((s) => s.id);
+    }
+    return filteredEntries
+      .filter((e) => {
+        if (isEntryExcluded(e)) return false;
+        const cov = getEffectiveEntryCoverage(e);
+        const badge = resolveUploadBadge(getRecordForTitle(e.displayTitle));
+        return cov.sourced > 0 && badge.state !== 'uploaded';
+      })
+      .map((e) => e.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, filteredSeriesGroups, filteredEntries, uploadRecords, excludedUploads, sessionEdits]);
+
+  const visibleSourcedBatchIds = useMemo(() => {
+    if (viewMode === 'grouped') {
+      return filteredSeriesGroups
+        .filter((s) => !isSeriesExcluded(s) && getEffectiveSeriesCoverage(s).sourced > 0)
+        .map((s) => s.id);
+    }
+    return filteredEntries
+      .filter((e) => !isEntryExcluded(e) && getEffectiveEntryCoverage(e).sourced > 0)
+      .map((e) => e.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, filteredSeriesGroups, filteredEntries, excludedUploads, sessionEdits]);
+
+  const handleStartBatchUpload = async (overrideIds?: string[]) => {
+    if (!catalog || startingBatch) return;
+    const targetIds = overrideIds ?? selectedBatchIds;
+    if (targetIds.length === 0) {
+      setBatchError('Select at least one work with a gallery source to upload.');
+      return;
+    }
+
+    setBatchError(null);
+    const payloadItems: Array<Record<string, unknown>> = [];
+    let skippedUnsourced = 0;
+    let skippedExcluded = 0;
+
+    for (const id of targetIds) {
+      if (viewMode === 'grouped') {
+        const series = seriesGroups.find((g) => g.id === id);
+        if (!series) continue;
+        if (isSeriesExcluded(series)) {
+          skippedExcluded += 1;
+          continue;
+        }
+        const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
+        const isEdited = Boolean(savedEdit?.isDirty);
+        const excludedChapterIds = new Set(
+          series.chapters.filter((ch) => isEntryExcluded(ch.entry)).map((ch) => `ch-${ch.entryId}`)
+        );
+        const rawChapters = isEdited && savedEdit ? savedEdit.chapters : buildInitialChaptersForSeries(series);
+        const sourcedChapters = rawChapters.filter(
+          (ch) => ch.segments.length > 0 && !excludedChapterIds.has(ch.id)
+        );
+        if (sourcedChapters.length === 0) {
+          skippedUnsourced += 1;
+          continue;
+        }
+        const recordKey = normalizeTitleRecordKey(series.baseTitle);
+        const badge = resolveUploadBadge(recordKey ? uploadRecords[recordKey] : undefined);
+        const metadata = buildSeriesCanonicalMetadata(series, resolvedCache);
+        const draft = isEdited && savedEdit ? { ...savedEdit.draft } : buildMangaDotDraftFromMetadata(metadata).draft;
+        if (!draft.scanlator.trim()) {
+          const inferred = sourcedChapters.find((c) => c.scanlationGroup.trim())?.scanlationGroup;
+          if (inferred) draft.scanlator = inferred;
+        }
+        if (!draft.coverUrl.trim() && series.coverUrl) {
+          draft.coverUrl = series.coverUrl;
+        }
+
+        const primaryEntry =
+          series.chapters.find((c) => c.entryId === series.primaryChapterId)?.entry ??
+          series.chapters[0]?.entry;
+        const dlsiteEntry = series.chapters.find(
+          (c) =>
+            c.entryId !== primaryEntry?.id &&
+            (c.entry.sources.includes('dlsite') || Boolean(c.entry.identifiers.dlsiteId))
+        )?.entry;
+        const resolveInputs = [primaryEntry?.resolveInput, dlsiteEntry?.resolveInput].filter(
+          (v): v is string => Boolean(v && v.trim())
+        );
+        const alreadyHydrated = Boolean(primaryEntry && resolvedCache[primaryEntry.id]);
+
+        const effectiveTargetMode =
+          isEdited && savedEdit
+            ? savedEdit.targetMode
+            : badge.mangaId !== undefined
+              ? 'existing-id'
+              : 'create-new';
+        const effectiveExistingId =
+          isEdited && savedEdit && savedEdit.targetMode === 'existing-id'
+            ? savedEdit.existingMangaId.trim() || (badge.mangaId !== undefined ? String(badge.mangaId) : undefined)
+            : badge.mangaId !== undefined
+              ? String(badge.mangaId)
+              : undefined;
+
+        payloadItems.push({
+          itemId: series.id,
+          recordKey,
+          title: draft.title.trim() || series.baseTitle,
+          coverUrl: savedEdit?.localCover?.previewUrl || draft.coverUrl.trim() || series.coverUrl || null,
+          targetMode: effectiveTargetMode,
+          existingMangaId: effectiveTargetMode === 'existing-id' ? effectiveExistingId : undefined,
+          resolveInputs,
+          hydrateMetadata: !isEdited && batchHydrateMetadata && !alreadyHydrated,
+          draft: effectiveTargetMode === 'existing-id' ? undefined : draft,
+          coverUpload:
+            effectiveTargetMode !== 'existing-id' && savedEdit?.localCover
+              ? {
+                  filename: savedEdit.localCover.filename,
+                  mimeType: savedEdit.localCover.mimeType,
+                  dataBase64: savedEdit.localCover.dataBase64,
+                }
+              : undefined,
+          chapters: sourcedChapters,
+        });
+      } else {
+        const entry = catalog.entries.find((e) => e.id === id);
+        if (!entry) continue;
+        if (isEntryExcluded(entry)) {
+          skippedExcluded += 1;
+          continue;
+        }
+        const savedEdit = sessionEdits[getEntryEditKey(entry.id)];
+        const isEdited = Boolean(savedEdit?.isDirty);
+        const rawChapters = isEdited && savedEdit ? savedEdit.chapters : buildInitialChaptersForEntry(entry);
+        const sourcedChapters = rawChapters.filter((ch) => ch.segments.length > 0);
+        if (sourcedChapters.length === 0) {
+          skippedUnsourced += 1;
+          continue;
+        }
+        const recordKey = normalizeTitleRecordKey(entry.displayTitle);
+        const badge = resolveUploadBadge(recordKey ? uploadRecords[recordKey] : undefined);
+        const metadata = resolvedCache[entry.id]?.metadata ?? buildFallbackMetadata(entry);
+        const draft = isEdited && savedEdit ? { ...savedEdit.draft } : buildMangaDotDraftFromMetadata(metadata).draft;
+        if (!draft.scanlator.trim() && sourcedChapters[0]?.scanlationGroup.trim()) {
+          draft.scanlator = sourcedChapters[0].scanlationGroup.trim();
+        }
+        if (!draft.coverUrl.trim() && entry.coverUrl) {
+          draft.coverUrl = entry.coverUrl;
+        }
+
+        const effectiveTargetMode =
+          isEdited && savedEdit
+            ? savedEdit.targetMode
+            : badge.mangaId !== undefined
+              ? 'existing-id'
+              : 'create-new';
+        const effectiveExistingId =
+          isEdited && savedEdit && savedEdit.targetMode === 'existing-id'
+            ? savedEdit.existingMangaId.trim() || (badge.mangaId !== undefined ? String(badge.mangaId) : undefined)
+            : badge.mangaId !== undefined
+              ? String(badge.mangaId)
+              : undefined;
+
+        payloadItems.push({
+          itemId: entry.id,
+          recordKey,
+          title: draft.title.trim() || entry.displayTitle,
+          coverUrl: savedEdit?.localCover?.previewUrl || draft.coverUrl.trim() || entry.coverUrl || null,
+          targetMode: effectiveTargetMode,
+          existingMangaId: effectiveTargetMode === 'existing-id' ? effectiveExistingId : undefined,
+          resolveInputs: entry.resolveInput ? [entry.resolveInput] : [],
+          hydrateMetadata: !isEdited && batchHydrateMetadata && !resolvedCache[entry.id],
+          draft: effectiveTargetMode === 'existing-id' ? undefined : draft,
+          coverUpload:
+            effectiveTargetMode !== 'existing-id' && savedEdit?.localCover
+              ? {
+                  filename: savedEdit.localCover.filename,
+                  mimeType: savedEdit.localCover.mimeType,
+                  dataBase64: savedEdit.localCover.dataBase64,
+                }
+              : undefined,
+          chapters: sourcedChapters,
+        });
+      }
+    }
+
+    if (payloadItems.length === 0) {
+      setBatchError(
+        skippedExcluded > 0 && skippedUnsourced === 0
+          ? 'All selected works are excluded from MangaDot upload.'
+          : skippedUnsourced > 0
+            ? 'None of the selected works have an acquirable nhentai or E-Hentai gallery source attached.'
+            : 'No valid works selected for batch upload.'
+      );
+      return;
+    }
+
+    if (payloadItems.length > 100) {
+      setBatchError('Select up to 100 works per batch upload.');
+      return;
+    }
+
+    setStartingBatch(true);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const trimmedToken = uploadToken?.trim();
+      if (trimmedToken) {
+        headers['X-MangaDot-Upload-Token'] = trimmedToken;
+      }
+      const res = await fetch('/api/pipeline/batch/start', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          concurrency: batchConcurrency,
+          items: payloadItems,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        batch?: CatalogBatchState;
+        error?: string;
+      };
+      if (!res.ok || !data.batch) {
+        throw new Error(data.error || `Batch upload failed to start (HTTP ${res.status}).`);
+      }
+      setActiveBatch(data.batch);
+      syncBatchIntoUploadRecords(data.batch);
+      setBatchSelectMode(false);
+      setSelectedBatchIds([]);
+    } catch (err) {
+      setBatchError(
+        err instanceof Error ? err.message : 'Unable to start concurrent batch upload.'
+      );
+    } finally {
+      setStartingBatch(false);
+    }
+  };
+
+  const handleCancelBatch = async (onlyItemId?: string) => {
+    if (!activeBatch) return;
+    try {
+      const res = await fetch(
+        `/api/pipeline/batch/${encodeURIComponent(activeBatch.batchId)}/cancel`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(onlyItemId ? { itemId: onlyItemId } : {}),
+        }
+      );
+      const data = (await res.json()) as { ok?: boolean; batch?: CatalogBatchState };
+      if (res.ok && data.batch) {
+        setActiveBatch(data.batch);
+      }
+    } catch {
+      // Ignore transient cancel failure; poll loop will reconcile
+    }
+  };
+
+  const handleRetryBatch = async () => {
+    if (!activeBatch) return;
+    setBatchError(null);
+    try {
+      const headers: Record<string, string> = {};
+      const trimmedToken = uploadToken?.trim();
+      if (trimmedToken) {
+        headers['X-MangaDot-Upload-Token'] = trimmedToken;
+      }
+      const res = await fetch(
+        `/api/pipeline/batch/${encodeURIComponent(activeBatch.batchId)}/retry`,
+        { method: 'POST', headers }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        batch?: CatalogBatchState;
+        error?: string;
+      };
+      if (!res.ok || !data.batch) {
+        throw new Error(data.error || 'Unable to retry failed batch items.');
+      }
+      setActiveBatch(data.batch);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Unable to retry failed batch items.');
+    }
+  };
+
+  const handleInspectBatchItem = (itemId: string) => {
+    setBatchSelectMode(false);
+    if (viewMode === 'grouped') {
+      const grp = seriesGroups.find((g) => g.id === itemId);
+      if (grp) {
+        setSelectedSeriesId(grp.id);
+        setDrawerTab('upload');
+        setDrawerOpen(true);
+      }
+    } else if (catalog) {
+      const entry = catalog.entries.find((e) => e.id === itemId);
+      if (entry) {
+        setSelectedId(entry.id);
+        setDrawerTab('upload');
+        setDrawerOpen(true);
+        if (!resolvedCache[entry.id]) {
+          resolveEntryDeep(entry);
+        }
+      }
+    }
+  };
+
+  const dlsiteSummary = catalog?.sourcers.find((s) => s.sourceName === 'dlsite');
+  const ehSummary = catalog?.sourcers.find((s) => s.sourceName === 'e-hentai');
+  const nhSummary = catalog?.sourcers.find((s) => s.sourceName === 'nhentai');
+  const muSummary = catalog?.sourcers.find((s) => s.sourceName === 'mangaupdates');
+  const mdSummary = catalog?.sourcers.find((s) => s.sourceName === 'mangadex');
+  const sourcerErrors = catalog?.sourcers.filter((s) => s.status === 'error') ?? [];
+
+  const activeHydrating = Boolean(
+    activeDrawerData?.primaryEntry && resolvingId === activeDrawerData.primaryEntry.id
+  );
+
+  return (
+    <div className="space-y-4">
+      {/* Compact Artist Search Header */}
+      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h1 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] whitespace-nowrap">
+              Artist Catalog · MangaDot Uploader
+            </h1>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 hidden sm:inline">
+              ·
+            </span>
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate hidden sm:block">
+              Discover creator works, scan MangaDot presence, wire chapter sources, and publish entries directly
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Creator search scope"
+              className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0D1017] border border-slate-200 dark:border-[#242938] rounded-md"
+            >
+              <button
+                type="button"
+                onClick={() => setScope('artist')}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  scope === 'artist'
+                    ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Artist
+              </button>
+              <button
+                type="button"
+                onClick={() => setScope('circle')}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  scope === 'circle'
+                    ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Circle
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {ARTIST_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => runArtistSearch(preset.query, preset.scope)}
+                  className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200/80 dark:border-[#262C3D] rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            runArtistSearch(queryInput, scope);
+          }}
+          className="flex flex-col sm:flex-row gap-2"
+        >
+          <input
+            type="text"
+            value={queryInput}
+            onChange={(e) => setQueryInput(e.target.value)}
+            placeholder="Enter artist or circle name (e.g. Minamoto, みな本, Hatake no Oniku)..."
+            aria-label="Artist or circle name"
+            className="flex-1 h-9 px-3 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-xs text-slate-900 dark:text-[#F1F5F9] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6] transition-colors"
+          />
+          <button
+            type="submit"
+            disabled={searching || queryInput.trim().length < 2}
+            className="h-9 px-4 inline-flex items-center justify-center gap-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:bg-slate-300 dark:disabled:bg-[#222736] disabled:text-slate-500 text-white text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {searching ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Searching Sources</span>
+              </>
+            ) : (
+              <>
+                <Search className="w-3.5 h-3.5" />
+                <span>Load Artist Works</span>
+              </>
+            )}
+          </button>
+        </form>
+
+        {artistHistory.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 dark:border-[#1E2330] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-500 font-medium">
+                <Clock className="w-3 h-3" />
+                <span>Recent:</span>
+              </span>
+              {artistHistory.slice(0, 6).map((item) => (
+                <button
+                  key={`${item.scope}-${item.query}`}
+                  type="button"
+                  onClick={() => runArtistSearch(item.query, item.scope)}
+                  className="text-slate-700 dark:text-slate-300 hover:text-[#2563EB] dark:hover:text-[#60A5FA] hover:underline transition-colors cursor-pointer tabular-nums"
+                >
+                  {item.query}
+                  <span className="text-slate-400 dark:text-slate-500 ml-1">
+                    ({item.totalEntries})
+                  </span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => persistArtistHistory([])}
+              className="inline-flex items-center gap-1 text-slate-400 hover:text-[#DC2626] dark:hover:text-[#EF4444] transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Clear</span>
+            </button>
+          </div>
+        )}
+
+        {searchError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 text-xs text-[#DC2626] dark:text-[#FCA5A5] bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-md px-3 py-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{searchError}</span>
+          </div>
+        )}
+      </section>
+
+      {/* MangaDot Upload Readiness Metrics Strip */}
+      {catalog && (
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <MetricCell
+            label={viewMode === 'grouped' ? 'Series Queue' : 'Works Queue'}
+            value={String(catalogMetrics.totalItems)}
+            subtext={
+              viewMode === 'grouped'
+                ? `${catalogMetrics.multiChapterCount} multi-chapter · ${catalog.totalEntries} raw entries`
+                : `${catalog.durationMs} ms discovery`
+            }
+          />
+          <MetricCell
+            label="Ready to Upload"
+            value={String(catalogMetrics.readyCount)}
+            subtext={`${catalogMetrics.missingInfoCount} missing info · ${catalogMetrics.needsSourceCount} missing source${catalogMetrics.excludedCount > 0 ? ` · ${catalogMetrics.excludedCount} excluded` : ''}`}
+          />
+          <MetricCell
+            label="MangaDot Status"
+            value={`${catalogMetrics.onMangaDotCount} matched`}
+            subtext={`${catalogMetrics.uploadedCount} uploaded via pipeline`}
+          />
+          <MetricCell
+            label="Catalog Sources"
+            value={`nH ${nhSummary?.count ?? 0} · EH ${ehSummary?.count ?? 0}`}
+            subtext={`DLsite ${dlsiteSummary?.count ?? 0} · MU ${muSummary?.count ?? 0} · MD ${mdSummary?.count ?? 0}`}
+          />
+        </section>
+      )}
+
+      {/* Partial Sourcer Error or Presence Scan Error Notice */}
+      {(sourcerErrors.length > 0 || scanError) && (
+        <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-300 space-y-1">
+          {scanError && (
+            <div>
+              <span className="font-semibold">MangaDot Scan:</span> {scanError}
+            </div>
+          )}
+          {sourcerErrors.map((err) => (
+            <div key={err.sourceName}>
+              <span className="font-semibold">{formatSourceName(err.sourceName)}:</span>{' '}
+              {err.error || 'Unable to query upstream source.'}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Loading Cover Grid Skeleton */}
+      {searching && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
+          {Array.from({ length: 10 }).map((_, i) => (
+            <div
+              key={i}
+              className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg overflow-hidden animate-pulse"
+            >
+              <div className="aspect-[3/4] bg-slate-200 dark:bg-[#1A1F2D]" />
+              <div className="p-2.5 space-y-1.5">
+                <div className="h-3.5 w-5/6 bg-slate-200 dark:bg-[#1A1F2D] rounded" />
+                <div className="h-3 w-1/2 bg-slate-100 dark:bg-[#181C27] rounded" />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Empty Initial State */}
+      {!searching && !catalog && (
+        <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-12 text-center space-y-2.5">
+          <p className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9]">
+            Load an artist or circle to start uploading to MangaDot
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+            Every work automatically wires discovered nhentai &amp; E-Hentai galleries into chapters.
+            Click any cover to review DLsite-prioritized metadata, attach missing sources or CBZ files,
+            and publish straight to MangaDot.
+          </p>
+          <button
+            type="button"
+            onClick={() => runArtistSearch('Minamoto', 'artist')}
+            className="mt-2 h-8 px-4 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+          >
+            Load Sample Artist (Minamoto)
+          </button>
+        </section>
+      )}
+
+      {/* Populated Cover-First MangaDot Upload Workbench */}
+      {!searching && catalog && (
+        <div className="space-y-4">
+          {/* Upload Triage & Filter Toolbar */}
+          <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-3.5 space-y-2.5">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Grouped vs Flat Toggle */}
+                <div
+                  role="group"
+                  aria-label="Catalog grouping mode"
+                  className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0D1017] border border-slate-200 dark:border-[#242938] rounded-md"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchViewMode('grouped')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      viewMode === 'grouped'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Grouped</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchViewMode('flat')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      viewMode === 'flat'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span>Flat</span>
+                  </button>
+                </div>
+
+                {/* Upload Readiness & Presence Filter */}
+                <div
+                  role="group"
+                  aria-label="Filter by MangaDot upload status"
+                  className="inline-flex flex-wrap items-center p-0.5 bg-slate-100 dark:bg-[#0D1017] border border-slate-200 dark:border-[#242938] rounded-md"
+                >
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'ready', label: 'Ready' },
+                      { id: 'needs-source', label: 'Needs Source' },
+                      { id: 'on-mangadot', label: 'On MangaDot' },
+                      { id: 'uploaded', label: 'Uploaded' },
+                      {
+                        id: 'excluded',
+                        label:
+                          catalogMetrics.excludedCount > 0
+                            ? `Excluded (${catalogMetrics.excludedCount})`
+                            : 'Excluded',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setUploadFilter(opt.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
+                        uploadFilter === opt.id
+                          ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Dedicated Missing Information Filter Button */}
+                <button
+                  type="button"
+                  aria-pressed={showMissingOnly}
+                  onClick={() => {
+                    setShowMissingOnly((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setUploadFilter('all');
+                      } else {
+                        setMissingKindFilter('all');
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
+                    showMissingOnly
+                      ? 'bg-[#D97706] border-[#D97706] text-white hover:bg-[#B45309]'
+                      : catalogMetrics.missingInfoCount > 0
+                        ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/70 text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55'
+                        : 'bg-slate-50 dark:bg-[#181C27] border-slate-200 dark:border-[#262C3D] text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Missing Info ({catalogMetrics.missingInfoCount})</span>
+                </button>
+
+                {/* Scan MangaDot Presence Action */}
+                <button
+                  type="button"
+                  onClick={handleScanMangaDotPresence}
+                  disabled={scanningPresence || catalogMetrics.totalItems === 0}
+                  className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-[#2563EB]/40 dark:border-[#3B82F6]/40 bg-blue-50/70 dark:bg-blue-950/30 text-[#1D4ED8] dark:text-[#93C5FD] hover:bg-blue-100 dark:hover:bg-blue-950/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {scanningPresence ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span className="tabular-nums">
+                        Scanning {scanProgress ? `${scanProgress.done}/${scanProgress.total}` : '...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ScanSearch className="w-3.5 h-3.5" />
+                      <span>Scan MangaDot Presence</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Filter by language"
+                  value={languageFilter}
+                  onChange={(e) => setLanguageFilter(e.target.value as LanguageFilter)}
+                  className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB]"
+                >
+                  <option value="all">All Languages</option>
+                  <option value="English">English</option>
+                  <option value="Japanese">Japanese</option>
+                  <option value="Chinese">Chinese</option>
+                  <option value="Other">Other</option>
+                </select>
+
+                <select
+                  aria-label="Sort works"
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as SortMode)}
+                  className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB]"
+                >
+                  <option value="ready">Sort: Upload Ready</option>
+                  <option value="missing">Sort: Most Missing Info</option>
+                  {viewMode === 'grouped' && <option value="chapters">Sort: Most Chapters</option>}
+                  <option value="newest">Sort: Newest</option>
+                  <option value="oldest">Sort: Oldest</option>
+                  <option value="title">Sort: Title A–Z</option>
+                </select>
+
+                <div
+                  role="group"
+                  aria-label="Display layout"
+                  className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0D1017] border border-slate-200 dark:border-[#242938] rounded-md"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setDisplayLayout('grid')}
+                    aria-label="Cover grid layout"
+                    className={`p-1.5 rounded transition-colors cursor-pointer ${
+                      displayLayout === 'grid'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDisplayLayout('list')}
+                    aria-label="Compact list layout"
+                    className={`p-1.5 rounded transition-colors cursor-pointer ${
+                      displayLayout === 'list'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Missing Information Breakdown Sub-Filter Bar */}
+            {showMissingOnly && (
+              <div className="pt-2 border-t border-slate-100 dark:border-[#1E2330] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div
+                  role="group"
+                  aria-label="Filter by missing field"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#B45309] dark:text-[#FBBF24] mr-1">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Filter missing field:</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMissingKindFilter('all')}
+                    className={`h-7 px-2.5 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                      missingKindFilter === 'all'
+                        ? 'bg-[#D97706] border-[#D97706] text-white'
+                        : 'bg-slate-50 dark:bg-[#181C27] border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                    }`}
+                  >
+                    Any Missing ({catalogMetrics.missingInfoCount})
+                  </button>
+                  {MISSING_KIND_ORDER.filter((k) => catalogMetrics.missingKindCounts[k] > 0).map(
+                    (kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setMissingKindFilter(kind)}
+                        className={`h-7 px-2.5 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                          missingKindFilter === kind
+                            ? 'bg-[#D97706] border-[#D97706] text-white'
+                            : 'bg-slate-50 dark:bg-[#181C27] border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                        }`}
+                      >
+                        {MISSING_INFO_KIND_LABELS[kind]} ({catalogMetrics.missingKindCounts[kind]})
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMissingOnly(false);
+                    setMissingKindFilter('all');
+                  }}
+                  className="h-7 px-2 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  Show All
+                </button>
+              </div>
+            )}
+
+            {/* Secondary Row: Text Filter + Series Merge Controls */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1E2330]">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={filterText}
+                  onChange={(e) => setFilterText(e.target.value)}
+                  placeholder="Filter by title, RJ code, nhentai ID, tag..."
+                  className="w-full h-8 pl-8 pr-7 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-xs text-slate-900 dark:text-[#F1F5F9] placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB]"
+                />
+                {filterText && (
+                  <button
+                    type="button"
+                    onClick={() => setFilterText('')}
+                    aria-label="Clear filter"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                  Showing{' '}
+                  <strong className="text-slate-900 dark:text-slate-100 font-semibold">
+                    {viewMode === 'grouped' ? filteredSeriesGroups.length : filteredEntries.length}
+                  </strong>{' '}
+                  {viewMode === 'grouped' ? 'series' : 'works'}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !batchSelectMode;
+                    setBatchSelectMode(next);
+                    setSelectedBatchIds([]);
+                    setBatchError(null);
+                    if (next) {
+                      setMergeSelectMode(false);
+                      setSelectedMergeSeriesIds([]);
+                    }
+                  }}
+                  className={`h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                    batchSelectMode
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'bg-blue-50/70 dark:bg-blue-950/30 border-[#2563EB]/40 dark:border-[#3B82F6]/40 text-[#1D4ED8] dark:text-[#93C5FD] hover:bg-blue-100 dark:hover:bg-blue-950/50'
+                  }`}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  <span>{batchSelectMode ? 'Cancel Batch' : 'Batch Upload (8x)'}</span>
+                </button>
+
+                {!batchSelectMode && visibleReadyBatchIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartBatchUpload(visibleReadyBatchIds.slice(0, 100))}
+                    disabled={startingBatch || activeBatch?.status === 'running'}
+                    className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed tabular-nums"
+                  >
+                    {startingBatch ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3 h-3" />
+                    )}
+                    <span>
+                      Upload Ready ({Math.min(visibleReadyBatchIds.length, 100)})
+                    </span>
+                  </button>
+                )}
+
+                {viewMode === 'grouped' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !mergeSelectMode;
+                        setMergeSelectMode(next);
+                        setSelectedMergeSeriesIds([]);
+                        if (next) {
+                          setBatchSelectMode(false);
+                          setSelectedBatchIds([]);
+                        }
+                      }}
+                      className={`h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                        mergeSelectMode
+                          ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                          : 'bg-slate-50 dark:bg-[#181C27] border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                      }`}
+                    >
+                      <GitMerge className="w-3.5 h-3.5" />
+                      <span>{mergeSelectMode ? 'Cancel Merge' : 'Merge Series'}</span>
+                    </button>
+
+                    {mergeSelectMode && selectedMergeSeriesIds.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={handleMergeSelectedRows}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap cursor-pointer tabular-nums"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Merge {selectedMergeSeriesIds.length} Selected</span>
+                      </button>
+                    )}
+
+                    {hasManualOverrides && (
+                      <button
+                        type="button"
+                        onClick={handleResetOverrides}
+                        className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset Grouping</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Concurrent Batch Selection Bar */}
+            {batchSelectMode && (
+              <div className="pt-2.5 border-t border-slate-100 dark:border-[#1E2330] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                    {selectedBatchIds.length} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBatchIds(visibleReadyBatchIds.slice(0, 100))}
+                    disabled={visibleReadyBatchIds.length === 0}
+                    className="h-7 px-2.5 rounded border border-slate-200 dark:border-[#262C3D] bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736] disabled:opacity-40 cursor-pointer tabular-nums"
+                  >
+                    Select Ready ({visibleReadyBatchIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBatchIds(visibleSourcedBatchIds.slice(0, 100))}
+                    disabled={visibleSourcedBatchIds.length === 0}
+                    className="h-7 px-2.5 rounded border border-slate-200 dark:border-[#262C3D] bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736] disabled:opacity-40 cursor-pointer tabular-nums"
+                  >
+                    Select All Sourced ({visibleSourcedBatchIds.length})
+                  </button>
+                  {selectedBatchIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBatchIds([])}
+                      className="h-7 px-2 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={batchHydrateMetadata}
+                      onChange={(e) => setBatchHydrateMetadata(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 accent-[#2563EB]"
+                    />
+                    <span>Hydrate DLsite metadata</span>
+                  </label>
+
+                  <select
+                    aria-label="Concurrent upload slots"
+                    value={batchConcurrency}
+                    onChange={(e) => setBatchConcurrency(Number(e.target.value) || 8)}
+                    className="h-7 px-2 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] tabular-nums"
+                  >
+                    <option value={8}>8 uploads at once</option>
+                    <option value={6}>6 uploads at once</option>
+                    <option value={4}>4 uploads at once</option>
+                    <option value={2}>2 uploads at once</option>
+                    <option value={1}>1 upload at a time</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => handleStartBatchUpload()}
+                    disabled={
+                      startingBatch ||
+                      selectedBatchIds.length === 0 ||
+                      activeBatch?.status === 'running'
+                    }
+                    className="h-7 px-3 inline-flex items-center gap-1.5 font-medium rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-slate-300 dark:disabled:bg-[#222736] disabled:text-slate-500 text-white transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed tabular-nums"
+                  >
+                    {startingBatch ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Starting...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          Upload {selectedBatchIds.length} Work
+                          {selectedBatchIds.length === 1 ? '' : 's'} ({batchConcurrency}x)
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {batchError && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 text-xs text-[#DC2626] dark:text-[#FCA5A5] bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-md px-3 py-2"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{batchError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBatchError(null)}
+                  aria-label="Dismiss batch error"
+                  className="text-red-400 hover:text-red-600 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Live Concurrent Batch Upload Queue */}
+          {activeBatch && (
+            <CatalogBatchUploadPanel
+              batch={activeBatch}
+              onCancelAll={() => handleCancelBatch()}
+              onCancelItem={(itemId) => handleCancelBatch(itemId)}
+              onRetryFailed={handleRetryBatch}
+              onDismiss={() => setActiveBatch(null)}
+              onInspectItem={handleInspectBatchItem}
+            />
+          )}
+
+          {/* Results Grid or List */}
+          {viewMode === 'grouped' ? (
+            filteredSeriesGroups.length === 0 ? (
+              <EmptyFilterState
+                onReset={() => {
+                  setUploadFilter('all');
+                  setShowMissingOnly(false);
+                  setMissingKindFilter('all');
+                  setLanguageFilter('all');
+                  setFilterText('');
+                }}
+              />
+            ) : displayLayout === 'grid' ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
+                {filteredSeriesGroups.map((series) => {
+                  const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
+                  const isEdited = Boolean(savedEdit?.isDirty);
+                  const displayTitle = getEffectiveSeriesTitle(series);
+                  const displayCover = getEffectiveSeriesCover(series);
+                  const coverage = getEffectiveSeriesCoverage(series);
+                  const effectiveRows =
+                    isEdited && savedEdit
+                      ? savedEdit.chapters
+                      : buildInitialChaptersForSeries(series);
+                  const uniqueChapterNumbers = Array.from(
+                    new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
+                  );
+                  const uniqueLanguages = Array.from(
+                    new Set(effectiveRows.map((r) => normalizeLangCode(r.language).toUpperCase()))
+                  );
+                  const hasCompilation00 =
+                    effectiveRows.some(
+                      (r) =>
+                        r.chapterNumber.trim() === '00' ||
+                        r.title.trim().toUpperCase() === 'COMPLETE EDITION'
+                    ) || series.chapters.some((c) => c.chapterKind === 'compilation');
+                  const chapterCount = uniqueChapterNumbers.length;
+                  const missingReport = seriesMissingById.get(series.id);
+                  const badge = resolveUploadBadge(getRecordForTitle(series.baseTitle));
+                  const batchItem = batchItemById.get(series.id);
+                  const isExcluded = isSeriesExcluded(series);
+                  const isMergeSelected = selectedMergeSeriesIds.includes(series.id);
+                  const isBatchSelected = selectedBatchIds.includes(series.id);
+                  const isActive = drawerOpen && selectedSeriesId === series.id;
+                  const coverBroken = failedCovers[series.id] && !savedEdit?.localCover;
+                  const dateLabel = formatDateRange(series.releaseDate, series.latestReleaseDate);
+
+                  return (
+                    <article
+                      key={series.id}
+                      onClick={() => handleSelectSeries(series)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectSeries(series);
+                        }
+                      }}
+                      className={`group flex flex-col bg-white dark:bg-[#12151E] border rounded-lg overflow-hidden transition-colors cursor-pointer ${
+                        isMergeSelected || isBatchSelected || isActive
+                          ? 'border-[#2563EB] dark:border-[#3B82F6] ring-1 ring-[#2563EB]/40'
+                          : isExcluded
+                            ? 'border-rose-300/80 dark:border-rose-900/60 bg-slate-50/70 dark:bg-[#10131B]'
+                            : 'border-slate-200 dark:border-[#242938] hover:border-slate-300 dark:hover:border-[#343C52]'
+                      }`}
+                    >
+                      <div className="relative aspect-[3/4] bg-slate-100 dark:bg-[#0D1017] overflow-hidden">
+                        {displayCover && !coverBroken ? (
+                          <img
+                            src={displayCover}
+                            alt={displayTitle}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setFailedCovers((prev) => ({ ...prev, [series.id]: true }))
+                            }
+                            className={`w-full h-full object-cover transition-all duration-200 ${
+                              isExcluded
+                                ? 'opacity-50 grayscale-[55%]'
+                                : 'group-hover:scale-[1.02]'
+                            }`}
+                          />
+                        ) : (
+                          <div
+                            className={`w-full h-full flex flex-col items-center justify-center gap-1.5 text-slate-400 dark:text-slate-600 p-4 text-center ${
+                              isExcluded ? 'opacity-50' : ''
+                            }`}
+                          >
+                            <ImageOff className="w-6 h-6" />
+                            <span className="text-[11px]">No cover preview</span>
+                          </div>
+                        )}
+
+                        {isExcluded && (
+                          <div
+                            aria-hidden="true"
+                            className="absolute inset-0 bg-slate-950/35 pointer-events-none"
+                          />
+                        )}
+
+                        {(mergeSelectMode || batchSelectMode) && (
+                          <div
+                            className={`absolute top-2 left-2 w-5 h-5 rounded flex items-center justify-center border ${
+                              isMergeSelected || isBatchSelected
+                                ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                                : isExcluded && batchSelectMode
+                                  ? 'bg-rose-950/75 border-rose-400/50 text-rose-300'
+                                  : 'bg-black/60 border-white/60 text-transparent'
+                            }`}
+                          >
+                            {isExcluded && batchSelectMode && !isBatchSelected ? (
+                              <Ban className="w-3 h-3" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                          </div>
+                        )}
+
+                        <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                          {batchItem && <CardBatchBadge item={batchItem} />}
+                          {badge.state === 'uploaded' && badge.mangaId !== undefined && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-600/95 text-white rounded tabular-nums">
+                              Uploaded #{badge.mangaId}
+                            </span>
+                          )}
+                          {badge.state === 'existing' && badge.mangaId !== undefined && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#2563EB]/95 text-white rounded tabular-nums">
+                              On MangaDot #{badge.mangaId}
+                            </span>
+                          )}
+                          {(chapterCount > 1 || uniqueLanguages.length > 1) && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-950/85 text-slate-100 rounded tabular-nums">
+                              {chapterCount} ch · {uniqueLanguages.join('/')}
+                            </span>
+                          )}
+                          {hasCompilation00 && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-purple-700/95 text-white rounded tabular-nums">
+                              00 · Complete
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          aria-pressed={isExcluded}
+                          aria-label={
+                            isExcluded
+                              ? `Include ${displayTitle} in MangaDot upload`
+                              : `Exclude ${displayTitle} from MangaDot upload`
+                          }
+                          title={
+                            isExcluded
+                              ? 'Excluded from MangaDot upload — click to include again'
+                              : 'Exclude from MangaDot upload'
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleExcludeSeries(series);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.stopPropagation();
+                            }
+                          }}
+                          className={`absolute bottom-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border backdrop-blur-[2px] transition-colors cursor-pointer ${
+                            isExcluded
+                              ? 'bg-rose-600/95 hover:bg-rose-700 text-white border-rose-400/60 shadow-xs'
+                              : 'bg-slate-950/75 hover:bg-rose-600/95 text-slate-100 hover:text-white border-white/20 hover:border-rose-400/60 opacity-90 group-hover:opacity-100'
+                          }`}
+                        >
+                          <Ban className="w-3 h-3 shrink-0" />
+                          <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
+                        </button>
+                      </div>
+
+                      <div
+                        className={`p-2.5 flex-1 flex flex-col justify-between gap-2 ${
+                          isExcluded ? 'opacity-75' : ''
+                        }`}
+                      >
+                        <div className="space-y-1">
+                          <h2 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] line-clamp-2 leading-snug group-hover:text-[#2563EB] dark:group-hover:text-[#60A5FA] transition-colors">
+                            {displayTitle}
+                          </h2>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                            {coverage.ready ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {coverage.sourced}/{coverage.total} sourced
+                                </span>
+                              </span>
+                            ) : coverage.sourced > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {coverage.sourced}/{coverage.total} sourced
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                                <AlertTriangle className="w-3 h-3 shrink-0 text-amber-500" />
+                                <span>Needs source URL</span>
+                              </span>
+                            )}
+                            {uniqueLanguages.length > 0 && (
+                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                · {uniqueLanguages.join('/')}
+                              </span>
+                            )}
+                            {isEdited && (
+                              <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+                                · Edited
+                              </span>
+                            )}
+                          </div>
+                          {missingReport?.hasMissing && (
+                            <div
+                              title={missingReport.items
+                                .map((i) => `${i.label}: ${i.detail}`)
+                                .join('\n')}
+                              className="flex items-start gap-1 text-[11px] leading-snug text-[#B45309] dark:text-[#FBBF24]"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                              <span className="line-clamp-2">
+                                Missing: {missingReport.items.map((i) => i.label).join(' · ')}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="pt-1.5 border-t border-slate-100 dark:border-[#1E2330] flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                            {dateLabel || series.languages[0] || 'Undated'}
+                          </span>
+                          {isExcluded ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400 whitespace-nowrap shrink-0">
+                              <Ban className="w-3 h-3" />
+                              <span>Excluded</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-[#60A5FA] whitespace-nowrap shrink-0">
+                              <Upload className="w-3 h-3" />
+                              <span>{badge.mangaId !== undefined ? 'Add Ch.' : 'Upload'}</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg divide-y divide-slate-100 dark:divide-[#1E2330]">
+                {filteredSeriesGroups.map((series) => {
+                  const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
+                  const isEdited = Boolean(savedEdit?.isDirty);
+                  const displayTitle = getEffectiveSeriesTitle(series);
+                  const displayCover = getEffectiveSeriesCover(series);
+                  const coverage = getEffectiveSeriesCoverage(series);
+                  const effectiveRows =
+                    isEdited && savedEdit
+                      ? savedEdit.chapters
+                      : buildInitialChaptersForSeries(series);
+                  const uniqueChapterNumbers = Array.from(
+                    new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
+                  );
+                  const uniqueLanguages = Array.from(
+                    new Set(effectiveRows.map((r) => normalizeLangCode(r.language).toUpperCase()))
+                  );
+                  const hasCompilation00 =
+                    effectiveRows.some(
+                      (r) =>
+                        r.chapterNumber.trim() === '00' ||
+                        r.title.trim().toUpperCase() === 'COMPLETE EDITION'
+                    ) || series.chapters.some((c) => c.chapterKind === 'compilation');
+                  const chapterCount = uniqueChapterNumbers.length;
+                  const missingReport = seriesMissingById.get(series.id);
+                  const badge = resolveUploadBadge(getRecordForTitle(series.baseTitle));
+                  const batchItem = batchItemById.get(series.id);
+                  const isExcluded = isSeriesExcluded(series);
+                  const isMergeSelected = selectedMergeSeriesIds.includes(series.id);
+                  const isBatchSelected = selectedBatchIds.includes(series.id);
+                  const coverBroken = failedCovers[series.id] && !savedEdit?.localCover;
+
+                  return (
+                    <div
+                      key={series.id}
+                      onClick={() => handleSelectSeries(series)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectSeries(series);
+                        }
+                      }}
+                      className={`p-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-[#171B26] transition-colors cursor-pointer ${
+                        isMergeSelected || isBatchSelected
+                          ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                          : isExcluded
+                            ? 'bg-rose-50/35 dark:bg-rose-950/15'
+                            : ''
+                      }`}
+                    >
+                      {(mergeSelectMode || batchSelectMode) && (
+                        <div
+                          className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                            isMergeSelected || isBatchSelected
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : isExcluded && batchSelectMode
+                                ? 'border-rose-400/70 text-rose-500'
+                                : 'border-slate-300 dark:border-slate-600'
+                          }`}
+                        >
+                          {isMergeSelected || isBatchSelected ? (
+                            <Check className="w-3 h-3" />
+                          ) : isExcluded && batchSelectMode ? (
+                            <Ban className="w-2.5 h-2.5" />
+                          ) : null}
+                        </div>
+                      )}
+                      <div className="relative w-10 h-14 rounded overflow-hidden bg-slate-100 dark:bg-[#0D1017] shrink-0">
+                        {displayCover && !coverBroken ? (
+                          <img
+                            src={displayCover}
+                            alt={displayTitle}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setFailedCovers((prev) => ({ ...prev, [series.id]: true }))
+                            }
+                            className={`w-full h-full object-cover ${
+                              isExcluded ? 'opacity-50 grayscale-[55%]' : ''
+                            }`}
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-slate-400">
+                            <ImageOff className="w-4 h-4" />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className={`min-w-0 flex-1 ${isExcluded ? 'opacity-75' : ''}`}>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
+                            {displayTitle}
+                          </p>
+                          {hasCompilation00 && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-purple-50 dark:bg-purple-950/45 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/70 rounded shrink-0">
+                              00 · Complete Edition
+                            </span>
+                          )}
+                          {isEdited && (
+                            <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA] shrink-0">
+                              Edited
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>
+                            {chapterCount} chapter{chapterCount === 1 ? '' : 's'}
+                            {uniqueLanguages.length > 0 ? ` (${uniqueLanguages.join('/')})` : ''}
+                          </span>
+                          <span
+                            className={
+                              coverage.ready
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : 'text-amber-700 dark:text-amber-400 font-medium'
+                            }
+                          >
+                            {coverage.sourced}/{coverage.total} sourced
+                          </span>
+                          {missingReport?.hasMissing && (
+                            <span
+                              title={missingReport.items
+                                .map((i) => `${i.label}: ${i.detail}`)
+                                .join('\n')}
+                              className="inline-flex items-center gap-1 text-[#B45309] dark:text-[#FBBF24] font-medium"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>
+                                Missing: {missingReport.items.map((i) => i.label).join(' · ')}
+                              </span>
+                            </span>
+                          )}
+                          {badge.mangaId !== undefined && (
+                            <span
+                              className={
+                                badge.state === 'uploaded'
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                  : 'text-[#2563EB] dark:text-[#60A5FA] font-semibold'
+                              }
+                            >
+                              {badge.state === 'uploaded'
+                                ? `Uploaded #${badge.mangaId}`
+                                : `On MangaDot #${badge.mangaId}`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {batchItem && <CardBatchBadge item={batchItem} />}
+
+                      <button
+                        type="button"
+                        aria-pressed={isExcluded}
+                        aria-label={
+                          isExcluded
+                            ? `Include ${series.baseTitle} in MangaDot upload`
+                            : `Exclude ${series.baseTitle} from MangaDot upload`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleExcludeSeries(series);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation();
+                          }
+                        }}
+                        className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          isExcluded
+                            ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600'
+                            : 'bg-slate-50 dark:bg-[#181C27] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-rose-50 dark:hover:bg-rose-950/35 hover:text-rose-700 dark:hover:text-rose-300 hover:border-rose-300 dark:hover:border-rose-900/60'
+                        }`}
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
+                      </button>
+
+                      {!isExcluded && (
+                        <span className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/50 rounded-md whitespace-nowrap shrink-0">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{badge.mangaId !== undefined ? 'Add Chapters' : 'Upload'}</span>
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : filteredEntries.length === 0 ? (
+            <EmptyFilterState
+              onReset={() => {
+                setUploadFilter('all');
+                setShowMissingOnly(false);
+                setMissingKindFilter('all');
+                setLanguageFilter('all');
+                setFilterText('');
+              }}
+            />
+          ) : displayLayout === 'grid' ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
+              {filteredEntries.map((entry) => {
+                const savedEdit = sessionEdits[getEntryEditKey(entry.id)];
+                const isEdited = Boolean(savedEdit?.isDirty);
+                const displayTitle = getEffectiveEntryTitle(entry);
+                const displayCover = getEffectiveEntryCover(entry);
+                const coverage = getEffectiveEntryCoverage(entry);
+                const missingReport = entryMissingById.get(entry.id);
+                const badge = resolveUploadBadge(getRecordForTitle(entry.displayTitle));
+                const batchItem = batchItemById.get(entry.id);
+                const isExcluded = isEntryExcluded(entry);
+                const isBatchSelected = selectedBatchIds.includes(entry.id);
+                const isActive = drawerOpen && selectedId === entry.id;
+                const coverBroken = failedCovers[entry.id] && !savedEdit?.localCover;
+                const primaryId = formatPrimaryIdentifier(entry.identifiers);
+
+                return (
+                  <article
+                    key={entry.id}
+                    onClick={() => handleSelectEntry(entry)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectEntry(entry);
+                      }
+                    }}
+                    className={`group flex flex-col bg-white dark:bg-[#12151E] border rounded-lg overflow-hidden transition-colors cursor-pointer ${
+                      isBatchSelected || isActive
+                        ? 'border-[#2563EB] dark:border-[#3B82F6] ring-1 ring-[#2563EB]/40'
+                        : isExcluded
+                          ? 'border-rose-300/80 dark:border-rose-900/60 bg-slate-50/70 dark:bg-[#10131B]'
+                          : 'border-slate-200 dark:border-[#242938] hover:border-slate-300 dark:hover:border-[#343C52]'
+                    }`}
+                  >
+                    <div className="relative aspect-[3/4] bg-slate-100 dark:bg-[#0D1017] overflow-hidden">
+                      {displayCover && !coverBroken ? (
+                        <img
+                          src={displayCover}
+                          alt={displayTitle}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedCovers((prev) => ({ ...prev, [entry.id]: true }))
+                          }
+                          className={`w-full h-full object-cover transition-all duration-200 ${
+                            isExcluded
+                              ? 'opacity-50 grayscale-[55%]'
+                              : 'group-hover:scale-[1.02]'
+                          }`}
+                        />
+                      ) : (
+                        <div
+                          className={`w-full h-full flex flex-col items-center justify-center gap-1.5 text-slate-400 dark:text-slate-600 p-4 text-center ${
+                            isExcluded ? 'opacity-50' : ''
+                          }`}
+                        >
+                          <ImageOff className="w-6 h-6" />
+                          <span className="text-[11px]">No cover preview</span>
+                        </div>
+                      )}
+
+                      {isExcluded && (
+                        <div
+                          aria-hidden="true"
+                          className="absolute inset-0 bg-slate-950/35 pointer-events-none"
+                        />
+                      )}
+
+                      {batchSelectMode && (
+                        <div
+                          className={`absolute top-2 left-2 w-5 h-5 rounded flex items-center justify-center border ${
+                            isBatchSelected
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : isExcluded
+                                ? 'bg-rose-950/75 border-rose-400/50 text-rose-300'
+                                : 'bg-black/60 border-white/60 text-transparent'
+                          }`}
+                        >
+                          {isExcluded && !isBatchSelected ? (
+                            <Ban className="w-3 h-3" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
+                        </div>
+                      )}
+
+                      <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
+                        {batchItem && <CardBatchBadge item={batchItem} />}
+                        {badge.state === 'uploaded' && badge.mangaId !== undefined && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-600/95 text-white rounded tabular-nums">
+                            Uploaded #{badge.mangaId}
+                          </span>
+                        )}
+                        {badge.state === 'existing' && badge.mangaId !== undefined && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#2563EB]/95 text-white rounded tabular-nums">
+                            On MangaDot #{badge.mangaId}
+                          </span>
+                        )}
+                        {isEdited && savedEdit && savedEdit.chapters.length > 1 && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-950/80 text-slate-100 rounded tabular-nums">
+                            {savedEdit.chapters.length} ch
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-pressed={isExcluded}
+                        aria-label={
+                          isExcluded
+                            ? `Include ${displayTitle} in MangaDot upload`
+                            : `Exclude ${displayTitle} from MangaDot upload`
+                        }
+                        title={
+                          isExcluded
+                            ? 'Excluded from MangaDot upload — click to include again'
+                            : 'Exclude from MangaDot upload'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleExcludeEntry(entry);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation();
+                          }
+                        }}
+                        className={`absolute bottom-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border backdrop-blur-[2px] transition-colors cursor-pointer ${
+                          isExcluded
+                            ? 'bg-rose-600/95 hover:bg-rose-700 text-white border-rose-400/60 shadow-xs'
+                            : 'bg-slate-950/75 hover:bg-rose-600/95 text-slate-100 hover:text-white border-white/20 hover:border-rose-400/60 opacity-90 group-hover:opacity-100'
+                        }`}
+                      >
+                        <Ban className="w-3 h-3 shrink-0" />
+                        <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
+                      </button>
+                    </div>
+
+                    <div
+                      className={`p-2.5 flex-1 flex flex-col justify-between gap-2 ${
+                        isExcluded ? 'opacity-75' : ''
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <h2 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] line-clamp-2 leading-snug group-hover:text-[#2563EB] dark:group-hover:text-[#60A5FA] transition-colors">
+                          {displayTitle}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                          {coverage.ready ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>
+                                {coverage.total > 1
+                                  ? `${coverage.sourced}/${coverage.total} sourced`
+                                  : 'Gallery sourced'}
+                              </span>
+                            </span>
+                          ) : coverage.sourced > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>
+                                {coverage.sourced}/{coverage.total} sourced
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                              <AlertTriangle className="w-3 h-3 shrink-0 text-amber-500" />
+                              <span>Needs source URL</span>
+                            </span>
+                          )}
+                          {isEdited && (
+                            <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+                              · Edited
+                            </span>
+                          )}
+                        </div>
+                        {missingReport?.hasMissing && (
+                          <div
+                            title={missingReport.items
+                              .map((i) => `${i.label}: ${i.detail}`)
+                              .join('\n')}
+                            className="flex items-start gap-1 text-[11px] leading-snug text-[#B45309] dark:text-[#FBBF24]"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                            <span className="line-clamp-2">
+                              Missing: {missingReport.items.map((i) => i.label).join(' · ')}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="pt-1.5 border-t border-slate-100 dark:border-[#1E2330] flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-500 dark:text-slate-400 truncate font-mono text-[10px]">
+                          {primaryId || entry.releaseDate || '—'}
+                        </span>
+                        {isExcluded ? (
+                          <span className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400 whitespace-nowrap shrink-0">
+                            <Ban className="w-3 h-3" />
+                            <span>Excluded</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-[#60A5FA] whitespace-nowrap shrink-0">
+                            <Upload className="w-3 h-3" />
+                            <span>{badge.mangaId !== undefined ? 'Add Ch.' : 'Upload'}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg divide-y divide-slate-100 dark:divide-[#1E2330]">
+              {filteredEntries.map((entry) => {
+                const savedEdit = sessionEdits[getEntryEditKey(entry.id)];
+                const isEdited = Boolean(savedEdit?.isDirty);
+                const displayTitle = getEffectiveEntryTitle(entry);
+                const displayCover = getEffectiveEntryCover(entry);
+                const coverage = getEffectiveEntryCoverage(entry);
+                const missingReport = entryMissingById.get(entry.id);
+                const badge = resolveUploadBadge(getRecordForTitle(entry.displayTitle));
+                const batchItem = batchItemById.get(entry.id);
+                const isExcluded = isEntryExcluded(entry);
+                const isBatchSelected = selectedBatchIds.includes(entry.id);
+                const coverBroken = failedCovers[entry.id] && !savedEdit?.localCover;
+
+                return (
+                  <div
+                    key={entry.id}
+                    onClick={() => handleSelectEntry(entry)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectEntry(entry);
+                      }
+                    }}
+                    className={`p-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-[#171B26] transition-colors cursor-pointer ${
+                      isBatchSelected
+                        ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                        : isExcluded
+                          ? 'bg-rose-50/35 dark:bg-rose-950/15'
+                          : ''
+                    }`}
+                  >
+                    {batchSelectMode && (
+                      <div
+                        className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                          isBatchSelected
+                            ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                            : isExcluded
+                              ? 'border-rose-400/70 text-rose-500'
+                              : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        {isBatchSelected ? (
+                          <Check className="w-3 h-3" />
+                        ) : isExcluded ? (
+                          <Ban className="w-2.5 h-2.5" />
+                        ) : null}
+                      </div>
+                    )}
+
+                    <div className="relative w-10 h-14 rounded overflow-hidden bg-slate-100 dark:bg-[#0D1017] shrink-0">
+                      {displayCover && !coverBroken ? (
+                        <img
+                          src={displayCover}
+                          alt={displayTitle}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedCovers((prev) => ({ ...prev, [entry.id]: true }))
+                          }
+                          className={`w-full h-full object-cover ${
+                            isExcluded ? 'opacity-50 grayscale-[55%]' : ''
+                          }`}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-slate-400">
+                          <ImageOff className="w-4 h-4" />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className={`min-w-0 flex-1 ${isExcluded ? 'opacity-75' : ''}`}>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
+                          {displayTitle}
+                        </p>
+                        {isEdited && (
+                          <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA] shrink-0">
+                            Edited
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span
+                          className={
+                            coverage.ready
+                              ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                              : 'text-amber-700 dark:text-amber-400 font-medium'
+                          }
+                        >
+                          {coverage.total > 1
+                            ? `${coverage.sourced}/${coverage.total} sourced`
+                            : coverage.ready
+                              ? 'Gallery sourced'
+                              : 'Needs source URL'}
+                        </span>
+                        {missingReport?.hasMissing && (
+                          <span
+                            title={missingReport.items
+                              .map((i) => `${i.label}: ${i.detail}`)
+                              .join('\n')}
+                            className="inline-flex items-center gap-1 text-[#B45309] dark:text-[#FBBF24] font-medium"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            <span>
+                              Missing: {missingReport.items.map((i) => i.label).join(' · ')}
+                            </span>
+                          </span>
+                        )}
+                        {entry.releaseDate && (
+                          <span className="tabular-nums">{entry.releaseDate}</span>
+                        )}
+                        {badge.mangaId !== undefined && (
+                          <span
+                            className={
+                              badge.state === 'uploaded'
+                                ? 'text-emerald-700 dark:text-emerald-400 font-semibold tabular-nums'
+                                : 'text-[#2563EB] dark:text-[#60A5FA] font-semibold tabular-nums'
+                            }
+                          >
+                            {badge.state === 'uploaded'
+                              ? `Uploaded #${badge.mangaId}`
+                              : `On MangaDot #${badge.mangaId}`}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {batchItem && <CardBatchBadge item={batchItem} />}
+
+                    <button
+                      type="button"
+                      aria-pressed={isExcluded}
+                      aria-label={
+                        isExcluded
+                          ? `Include ${entry.displayTitle} in MangaDot upload`
+                          : `Exclude ${entry.displayTitle} from MangaDot upload`
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleExcludeEntry(entry);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.stopPropagation();
+                        }
+                      }}
+                      className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isExcluded
+                          ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600'
+                          : 'bg-slate-50 dark:bg-[#181C27] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-rose-50 dark:hover:bg-rose-950/35 hover:text-rose-700 dark:hover:text-rose-300 hover:border-rose-300 dark:hover:border-rose-900/60'
+                      }`}
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
+                    </button>
+
+                    {!isExcluded && (
+                      <span className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/50 rounded-md whitespace-nowrap shrink-0">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{badge.mangaId !== undefined ? 'Add Chapter' : 'Upload'}</span>
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Pagination Footer */}
+          {catalog.hasMore && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleLoadMore}
+                disabled={loadingMore}
+                className="h-9 px-5 inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#12151E] hover:bg-slate-50 dark:hover:bg-[#181C27] border border-slate-300 dark:border-[#2A3042] rounded-md transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {loadingMore ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Loading More Works...</span>
+                  </>
+                ) : (
+                  <span>Load More Catalog Works</span>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Slide-Over MangaDot Upload Drawer */}
+      {drawerOpen && activeDrawerData && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Upload ${activeDrawerData.title} to MangaDot`}
+        >
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-[1px]"
+            onClick={() => setDrawerOpen(false)}
+            aria-hidden="true"
+          />
+
+          <aside className="relative z-10 w-full max-w-4xl h-full bg-[#F6F7F9] dark:bg-[#0B0D12] border-l border-slate-200 dark:border-[#242938] flex flex-col shadow-2xl">
+            {/* Drawer Header */}
+            <div className="shrink-0 bg-white dark:bg-[#12151E] border-b border-slate-200 dark:border-[#242938] px-4 sm:px-5 py-3 space-y-2">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
+                      {activeDrawerData.title}
+                    </h2>
+                    {activeDrawerData.badge.mangaId !== undefined && (
+                      <a
+                        href={
+                          activeDrawerData.badge.mangaUrl &&
+                          isSafeHttpUrl(activeDrawerData.badge.mangaUrl)
+                            ? activeDrawerData.badge.mangaUrl
+                            : undefined
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded tabular-nums ${
+                          activeDrawerData.badge.state === 'uploaded'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/60'
+                            : 'bg-blue-50 dark:bg-blue-950/50 text-[#1D4ED8] dark:text-[#93C5FD] border border-blue-200 dark:border-blue-900/60'
+                        }`}
+                      >
+                        <span>
+                          {activeDrawerData.badge.state === 'uploaded'
+                            ? `Uploaded #${activeDrawerData.badge.mangaId}`
+                            : `On MangaDot #${activeDrawerData.badge.mangaId}`}
+                        </span>
+                        {activeDrawerData.badge.mangaUrl &&
+                          isSafeHttpUrl(activeDrawerData.badge.mangaUrl) && (
+                            <ExternalLink className="w-3 h-3" />
+                          )}
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="truncate">{activeDrawerData.subtitle}</span>
+                    {activeDrawerData.isDirty && (
+                      <span className="inline-flex items-center gap-2 text-[11px]">
+                        <span className="font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+                          Edited in session
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleResetEntryEdits(activeDrawerData.editKey)}
+                          className="text-slate-500 dark:text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] hover:underline cursor-pointer"
+                        >
+                          Reset edits
+                        </button>
+                      </span>
+                    )}
+                    {activeHydrating && (
+                      <span className="inline-flex items-center gap-1 text-[#2563EB] dark:text-[#60A5FA]">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Hydrating DLsite metadata...</span>
+                      </span>
+                    )}
+                    {activeDrawerData.missingReport?.hasMissing && (
+                      <span
+                        title={activeDrawerData.missingReport.items
+                          .map((i) => `${i.label}: ${i.detail}`)
+                          .join('\n')}
+                        className="inline-flex items-center gap-1 text-[#B45309] dark:text-[#FBBF24] font-medium"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>
+                          Missing:{' '}
+                          {activeDrawerData.missingReport.items.map((i) => i.label).join(' · ')}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    aria-pressed={showRegenPanel}
+                    onClick={() => setShowRegenPanel((prev) => !prev)}
+                    className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                      showRegenPanel
+                        ? 'bg-[#2563EB] dark:bg-[#3B82F6] text-white border-[#2563EB] dark:border-[#3B82F6]'
+                        : 'bg-blue-50/70 dark:bg-[#192338] text-[#1D4ED8] dark:text-[#93C5FD] border-blue-200 dark:border-[#2A3B5E] hover:bg-blue-100 dark:hover:bg-[#1F2C47]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Select Sources</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-pressed={activeDrawerData.excluded}
+                    onClick={() => {
+                      if (activeDrawerData.series) {
+                        handleToggleExcludeSeries(activeDrawerData.series);
+                      } else if (activeDrawerData.primaryEntry) {
+                        handleToggleExcludeEntry(activeDrawerData.primaryEntry);
+                      }
+                    }}
+                    className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                      activeDrawerData.excluded
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600'
+                        : 'bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-rose-50 dark:hover:bg-rose-950/35 hover:text-rose-700 dark:hover:text-rose-300 hover:border-rose-300 dark:hover:border-rose-900/60'
+                    }`}
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">
+                      {activeDrawerData.excluded ? 'Excluded from Upload' : 'Exclude Upload'}
+                    </span>
+                  </button>
+
+                  {activeDrawerData.series && activeDrawerData.series.chapters.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowChapterSplitPanel((prev) => !prev)}
+                      className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                        showChapterSplitPanel
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                          : 'bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-slate-100 dark:hover:bg-[#222736]'
+                      }`}
+                    >
+                      <Split className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Split Grouping</span>
+                    </button>
+                  )}
+
+                  {activeDrawerData.primaryEntry && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        activeDrawerData.primaryEntry &&
+                        resolveEntryDeep(activeDrawerData.primaryEntry, true)
+                      }
+                      disabled={activeHydrating}
+                      title="Re-fetch DLsite and catalog metadata"
+                      className="h-8 w-8 inline-flex items-center justify-center rounded-md border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#181C27] cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${activeHydrating ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(false)}
+                    aria-label="Close MangaDot upload drawer"
+                    className="h-8 w-8 inline-flex items-center justify-center rounded-md border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#181C27] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Drawer Detail Tab Switcher */}
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-[#1E2330]">
+                <div
+                  role="tablist"
+                  aria-label="Detail view sections"
+                  className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#242938] rounded-md"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === 'upload'}
+                    onClick={() => setDrawerTab('upload')}
+                    className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                      drawerTab === 'upload'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    MangaDot Upload
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === 'sources'}
+                    onClick={() => setDrawerTab('sources')}
+                    className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                      drawerTab === 'sources'
+                        ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Metadata Sources (
+                    {activeDrawerData.metadata.sourcerResponses.filter((r) => r.status === 'matched')
+                      .length || activeDrawerData.metadata.sourceUrls.length}
+                    )
+                  </button>
+                </div>
+
+                <span className="text-[11px] text-slate-400 dark:text-slate-500 hidden sm:inline tabular-nums">
+                  {activeDrawerData.effectiveChapters.length} chapter
+                  {activeDrawerData.effectiveChapters.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              {/* Optional Selective Source Regeneration Panel */}
+              {showRegenPanel && (
+                <SelectiveSourceRegenPanel
+                  entryTitle={activeDrawerData.title}
+                  artistHint={activeDrawerData.artistHint}
+                  circleHint={activeDrawerData.circleHint}
+                  metadata={activeDrawerData.metadata}
+                  isDirty={activeDrawerData.isDirty}
+                  config={
+                    sourceConfigs[activeDrawerData.editKey] ??
+                    createDefaultSelectiveSourceConfig({
+                      mergeMode: activeDrawerData.isDirty ? 'fill-missing' : 'overwrite',
+                    })
+                  }
+                  onConfigChange={(nextConfig) =>
+                    setSourceConfigs((prev) => ({
+                      ...prev,
+                      [activeDrawerData.editKey]: nextConfig,
+                    }))
+                  }
+                  onApplyRegenerated={handleApplySelectiveRegen}
+                  onClose={() => setShowRegenPanel(false)}
+                />
+              )}
+
+              {/* Optional Series Grouping Split Panel */}
+              {showChapterSplitPanel &&
+                activeDrawerData.series &&
+                activeDrawerData.series.chapters.length > 1 && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-[#1E2330] space-y-1.5">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Split any mis-grouped catalog entry into its own standalone MangaDot entry:
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeDrawerData.series.chapters.map((ch) => (
+                        <button
+                          key={ch.entryId}
+                          type="button"
+                          onClick={() => handleSplitChapter(ch.entryId)}
+                          className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] bg-slate-50 dark:bg-[#181C27] hover:bg-red-50 dark:hover:bg-red-950/30 border border-slate-200 dark:border-[#262C3D] hover:border-red-300 dark:hover:border-red-900/60 text-slate-700 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-300 rounded transition-colors cursor-pointer"
+                        >
+                          <Split className="w-3 h-3" />
+                          <span className="max-w-[200px] truncate">
+                            {ch.chapterLabel || ch.entry.displayTitle}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+            </div>
+
+            {/* Drawer Body — keep MangaDotUploadWorkbench mounted across tab switches to preserve state */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {regenNoticeByKey[activeDrawerData.editKey] && (
+                <div className="flex items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 rounded-md px-3.5 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className="truncate">
+                      {regenNoticeByKey[activeDrawerData.editKey]}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss regeneration summary"
+                    onClick={() =>
+                      setRegenNoticeByKey((prev) => {
+                        const next = { ...prev };
+                        delete next[activeDrawerData.editKey];
+                        return next;
+                      })
+                    }
+                    className="text-emerald-600/70 hover:text-emerald-900 dark:text-emerald-300/70 dark:hover:text-emerald-100 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {activeDrawerData.excluded && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-md px-3.5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <Ban className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                    <span>
+                      This work is marked <strong>Excluded</strong> and will be skipped during
+                      Artist Catalog batch uploads to MangaDot.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeDrawerData.series) {
+                        handleToggleExcludeSeries(activeDrawerData.series);
+                      } else if (activeDrawerData.primaryEntry) {
+                        handleToggleExcludeEntry(activeDrawerData.primaryEntry);
+                      }
+                    }}
+                    className="h-7 px-2.5 text-xs font-medium rounded bg-white dark:bg-[#181C27] border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 cursor-pointer whitespace-nowrap"
+                  >
+                    Include Again
+                  </button>
+                </div>
+              )}
+
+              <div className={drawerTab === 'upload' ? '' : 'hidden'}>
+                <MangaDotUploadWorkbench
+                  variant="drawer"
+                  contextKey={activeDrawerData.editKey}
+                  initialMetadata={activeDrawerData.metadata}
+                  initialChapters={activeDrawerData.chapters}
+                  initialSnapshot={activeDrawerData.savedSnapshot}
+                  snapshotRevision={editRevisions[activeDrawerData.editKey] ?? 0}
+                  onSnapshotChange={handleSnapshotChange}
+                  initialExistingMatch={
+                    activeDrawerData.badge.mangaId !== undefined
+                      ? {
+                          id: activeDrawerData.badge.mangaId,
+                          title: activeDrawerData.badge.mangaTitle || activeDrawerData.title,
+                          url: activeDrawerData.badge.mangaUrl || '',
+                        }
+                      : null
+                  }
+                  uploadToken={uploadToken}
+                  onUploadTokenChange={onUploadTokenChange}
+                  onJobUpdate={handleDrawerJobUpdate}
+                />
+              </div>
+
+              {drawerTab === 'sources' && (
+                <MetadataSourcesPanel
+                  metadata={activeDrawerData.metadata}
+                  series={activeDrawerData.series}
+                  primaryEntry={activeDrawerData.primaryEntry}
+                  chapters={activeDrawerData.effectiveChapters}
+                  isHydrating={activeHydrating}
+                  resolveError={
+                    activeDrawerData.primaryEntry
+                      ? resolveErrors[activeDrawerData.primaryEntry.id]
+                      : undefined
+                  }
+                  onRefreshMetadata={
+                    activeDrawerData.primaryEntry
+                      ? () =>
+                          activeDrawerData.primaryEntry &&
+                          resolveEntryDeep(activeDrawerData.primaryEntry, true)
+                      : undefined
+                  }
+                  onOpenSelectiveRegen={() => setShowRegenPanel(true)}
+                />
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MetricCell({
+  label,
+  value,
+  subtext,
+}: {
+  label: string;
+  value: string;
+  subtext: string;
+}) {
+  return (
+    <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg px-3.5 py-2.5">
+      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+        {label}
+      </p>
+      <p className="mt-0.5 text-base font-semibold text-slate-900 dark:text-[#F1F5F9] truncate tabular-nums">
+        {value}
+      </p>
+      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+        {subtext}
+      </p>
+    </div>
+  );
+}
+
+function EmptyFilterState({ onReset }: { onReset: () => void }) {
+  return (
+    <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-10 text-center space-y-2">
+      <p className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9]">
+        No works match the current upload filter
+      </p>
+      <p className="text-xs text-slate-500 dark:text-slate-400">
+        Try clearing the status filter, language filter, or search query.
+      </p>
+      <button
+        type="button"
+        onClick={onReset}
+        className="mt-1 h-8 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-md transition-colors cursor-pointer"
+      >
+        Reset Filters
+      </button>
+    </div>
+  );
+}
+
+function CardBatchBadge({ item }: { item: CatalogBatchItemState }) {
+  if (item.stage === 'completed') return null;
+  if (item.stage === 'queued') {
+    return (
+      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-900/90 text-slate-100 rounded tabular-nums whitespace-nowrap">
+        Queued
+      </span>
+    );
+  }
+  if (
+    item.stage === 'resolving' ||
+    item.stage === 'creating-entry' ||
+    item.stage === 'uploading-chapters'
+  ) {
+    const label =
+      item.stage === 'resolving'
+        ? 'Hydrating...'
+        : item.stage === 'creating-entry'
+          ? 'Creating...'
+          : `Uploading ${item.chaptersUploaded}/${item.chaptersTotal}`;
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#2563EB]/95 text-white rounded tabular-nums whitespace-nowrap">
+        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+        <span>{label}</span>
+      </span>
+    );
+  }
+  if (item.stage === 'failed') {
+    return (
+      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#DC2626]/95 text-white rounded whitespace-nowrap">
+        Upload Failed
+      </span>
+    );
+  }
+  if (item.stage === 'partial') {
+    return (
+      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-600/95 text-white rounded tabular-nums whitespace-nowrap">
+        Partial {item.chaptersUploaded}/{item.chaptersTotal}
+      </span>
+    );
+  }
+  return null;
+}
+

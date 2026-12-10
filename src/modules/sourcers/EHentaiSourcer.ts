@@ -1,0 +1,743 @@
+import axios, { type AxiosInstance } from 'axios';
+import * as cheerio from 'cheerio';
+import type {
+  ArtistCatalogListing,
+  ArtistSearchScope,
+  ArtistSourcerDiscovery,
+  ISourcerModule,
+  NamespacedTags,
+  ParsedQuery,
+  SourcerResult,
+} from '../../core/types.ts';
+
+interface EHentaiGMetadataEntry {
+  gid?: number | string;
+  token?: string;
+  title?: string;
+  title_jpn?: string;
+  category?: string;
+  thumb?: string;
+  uploader?: string;
+  posted?: string;
+  filecount?: string | number;
+  filesize?: number;
+  expunged?: boolean;
+  rating?: string;
+  tags?: string[];
+  error?: string;
+}
+
+interface EHentaiGDataResponse {
+  gmetadata?: EHentaiGMetadataEntry[];
+  error?: string;
+}
+
+interface SearchCandidate {
+  gid: string;
+  token: string;
+  title: string;
+  score: number;
+}
+
+export interface ClassifiedEHTags {
+  namespacedTags: NamespacedTags;
+  flatTags: string[];
+  artists: string[];
+  circle?: string;
+  parodies: string[];
+}
+
+const VALID_GID_REGEX = /^\d+$/;
+const VALID_TOKEN_REGEX = /^[a-f0-9]{10}$/i;
+const EH_SEARCH_BASE = 'https://e-hentai.org/';
+const EH_API_URL = 'https://api.e-hentai.org/api.php';
+
+function toSafeHttpsUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export class EHentaiSourcer implements ISourcerModule {
+  public name = 'e-hentai';
+  public priority = 2;
+
+  private http: AxiosInstance;
+  private lastRequestTime = 0;
+  private minDelayMs: number;
+  private burstCount = 0;
+
+  constructor(options?: { minDelayMs?: number; timeoutMs?: number }) {
+    this.minDelayMs = options?.minDelayMs ?? 1500;
+    this.http = axios.create({
+      timeout: options?.timeoutMs ?? 12000,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+      },
+    });
+  }
+
+  public canHandle(query: ParsedQuery): boolean {
+    const hasDirectGallery = Boolean(
+      query.ehGalleryId &&
+        query.ehGalleryToken &&
+        VALID_GID_REGEX.test(query.ehGalleryId) &&
+        VALID_TOKEN_REGEX.test(query.ehGalleryToken)
+    );
+    return hasDirectGallery || Boolean(query.cleanTitle && query.cleanTitle.length >= 2);
+  }
+
+  public async resolve(query: ParsedQuery): Promise<SourcerResult | null> {
+    let gid = query.ehGalleryId;
+    let token = query.ehGalleryToken?.toLowerCase();
+    let confidence = 1.0;
+
+    if (!gid || !token || !VALID_GID_REGEX.test(gid) || !VALID_TOKEN_REGEX.test(token)) {
+      const candidate = await this.searchBestMatch(query);
+      if (!candidate) return null;
+      gid = candidate.gid;
+      token = candidate.token;
+      confidence = candidate.score;
+    }
+
+    if (!VALID_GID_REGEX.test(gid) || !VALID_TOKEN_REGEX.test(token)) {
+      return null;
+    }
+
+    const entry = await this.fetchGalleryMetadata(gid, token);
+    if (!entry || entry.error || entry.expunged) {
+      return null;
+    }
+
+    const classified = EHentaiSourcer.classifyTags(entry.tags || []);
+
+    const postedEpoch = entry.posted ? Number(entry.posted) : NaN;
+    const releaseDate =
+      Number.isFinite(postedEpoch) && postedEpoch > 0
+        ? new Date(postedEpoch * 1000).toISOString().split('T')[0]
+        : undefined;
+
+    const titleEnglish = entry.title?.trim() || undefined;
+    const titleNative = entry.title_jpn?.trim() || titleEnglish || query.cleanTitle;
+
+    const ageRating =
+      entry.category && /^non-h$/i.test(entry.category.trim()) ? 'All Ages' : 'R18';
+
+    return {
+      sourceName: this.name,
+      sourceUrl: `https://e-hentai.org/g/${encodeURIComponent(gid)}/${encodeURIComponent(token)}/`,
+      confidence,
+      identifiers: {
+        ehGalleryId: gid,
+        ehGalleryToken: token,
+        ...(entry.category ? { ehCategory: entry.category } : {}),
+      },
+      titleNative,
+      titleEnglish:
+        titleEnglish && titleEnglish !== titleNative ? titleEnglish : undefined,
+      circle: classified.circle,
+      artists: classified.artists,
+      description: '',
+      releaseDate,
+      ageRating,
+      coverUrl: toSafeHttpsUrl(entry.thumb),
+      tags: classified.flatTags,
+      namespacedTags: classified.namespacedTags,
+      parodies: classified.parodies,
+    };
+  }
+
+  /**
+   * Splits E-Hentai tags into:
+   * - Structural metadata (artists, circle, parodies)
+   * - Explicit namespace buckets (male, female, mixed, other)
+   * - Stripped flat lowercase English tag list
+   */
+  public static classifyTags(rawTags: string[]): ClassifiedEHTags {
+    const male = new Set<string>();
+    const female = new Set<string>();
+    const mixed = new Set<string>();
+    const other = new Set<string>();
+    const flat = new Set<string>();
+    const artists = new Set<string>();
+    const parodies = new Set<string>();
+    let circle: string | undefined;
+
+    for (const raw of rawTags) {
+      const cleaned = raw.trim();
+      if (!cleaned) continue;
+
+      const colonIdx = cleaned.indexOf(':');
+      if (colonIdx === -1) {
+        const val = cleaned.toLowerCase();
+        other.add(val);
+        flat.add(val);
+        continue;
+      }
+
+      const ns = cleaned.slice(0, colonIdx).trim().toLowerCase();
+      const value = cleaned.slice(colonIdx + 1).trim();
+      if (!value) continue;
+      const lowerVal = value.toLowerCase();
+
+      switch (ns) {
+        case 'artist':
+          artists.add(value);
+          break;
+        case 'group':
+          if (!circle) circle = value;
+          break;
+        case 'parody':
+          parodies.add(value);
+          break;
+        case 'language':
+        case 'reclass':
+        case 'temp':
+          // Structural/upload metadata excluded from content tags
+          break;
+        case 'male':
+          male.add(lowerVal);
+          flat.add(lowerVal);
+          break;
+        case 'female':
+          female.add(lowerVal);
+          flat.add(lowerVal);
+          break;
+        case 'mixed':
+          mixed.add(lowerVal);
+          flat.add(lowerVal);
+          break;
+        case 'other':
+        default:
+          other.add(lowerVal);
+          flat.add(lowerVal);
+          break;
+      }
+    }
+
+    return {
+      namespacedTags: {
+        male: Array.from(male),
+        female: Array.from(female),
+        mixed: Array.from(mixed),
+        other: Array.from(other),
+      },
+      flatTags: Array.from(flat),
+      artists: Array.from(artists),
+      circle,
+      parodies: Array.from(parodies),
+    };
+  }
+
+  private async throttle(): Promise<void> {
+    const now = Date.now();
+    const elapsed = now - this.lastRequestTime;
+    const requiredDelay = this.burstCount >= 4 ? Math.max(this.minDelayMs, 4500) : this.minDelayMs;
+    if (elapsed < requiredDelay) {
+      await new Promise((r) => setTimeout(r, requiredDelay - elapsed));
+    }
+    this.lastRequestTime = Date.now();
+    this.burstCount = this.burstCount >= 4 ? 1 : this.burstCount + 1;
+  }
+
+  private async fetchGalleryMetadata(
+    gid: string,
+    token: string
+  ): Promise<EHentaiGMetadataEntry | null> {
+    await this.throttle();
+    const res = await this.http.post<EHentaiGDataResponse>(
+      EH_API_URL,
+      {
+        method: 'gdata',
+        gidlist: [[Number(gid), token]],
+        namespace: 1,
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+
+    if (res.data?.error) {
+      throw new Error(`E-Hentai API error: ${res.data.error}`);
+    }
+
+    const entries = res.data?.gmetadata;
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return null;
+    }
+
+    return entries[0];
+  }
+
+  private async searchBestMatch(query: ParsedQuery): Promise<SearchCandidate | null> {
+    const creator = query.artist || query.circle;
+    const attempts: string[] = [];
+
+    if (creator) {
+      attempts.push(`${query.cleanTitle} ${creator}`);
+    }
+    attempts.push(query.cleanTitle);
+
+    let bestOverall: SearchCandidate | null = null;
+
+    for (const searchTerm of attempts) {
+      const candidates = await this.fetchSearchCandidates(searchTerm, query);
+      if (candidates.length === 0) continue;
+
+      candidates.sort((a, b) => b.score - a.score);
+      const top = candidates[0];
+      if (!bestOverall || top.score > bestOverall.score) {
+        bestOverall = top;
+      }
+      if (top.score >= 0.7) {
+        return top;
+      }
+    }
+
+    return bestOverall && bestOverall.score >= 0.45 ? bestOverall : null;
+  }
+
+  /**
+   * Searches E-Hentai listings for galleries matching a work title (and optional creator)
+   * so ChapterAutoFinder can discover chapters/parts automatically.
+   */
+  public async searchMatchingGalleries(
+    searchTitle: string,
+    artist?: string,
+    maxResults = 10
+  ): Promise<
+    Array<{
+      gid: string;
+      token: string;
+      sourceId: string;
+      url: string;
+      title: string;
+      score: number;
+    }>
+  > {
+    const cleanTitle = searchTitle.trim();
+    if (cleanTitle.length < 2) return [];
+
+    const pseudoQuery: ParsedQuery = {
+      rawInput: cleanTitle,
+      cleanTitle,
+      artist: artist?.trim() || undefined,
+      flags: [],
+    };
+
+    const attempts = artist?.trim()
+      ? [`${cleanTitle} ${artist.trim()}`, cleanTitle]
+      : [cleanTitle];
+
+    const seen = new Map<
+      string,
+      { gid: string; token: string; sourceId: string; url: string; title: string; score: number }
+    >();
+
+    for (const term of attempts) {
+      const candidates = await this.fetchSearchCandidates(term, pseudoQuery);
+      for (const c of candidates) {
+        if (c.score < 0.45) continue;
+        const key = `${c.gid}/${c.token}`;
+        const existing = seen.get(key);
+        if (!existing || c.score > existing.score) {
+          seen.set(key, {
+            gid: c.gid,
+            token: c.token,
+            sourceId: key,
+            url: `https://e-hentai.org/g/${encodeURIComponent(c.gid)}/${encodeURIComponent(c.token)}/`,
+            title: c.title,
+            score: c.score,
+          });
+        }
+      }
+      if (seen.size >= maxResults) break;
+    }
+
+    return Array.from(seen.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.max(1, Math.min(20, maxResults)));
+  }
+
+  private async fetchSearchCandidates(
+    searchTerm: string,
+    query: ParsedQuery
+  ): Promise<SearchCandidate[]> {
+    await this.throttle();
+    const searchUrl = `${EH_SEARCH_BASE}?f_search=${encodeURIComponent(searchTerm.trim())}`;
+    const res = await this.http.get<string>(searchUrl);
+
+    if (typeof res.data === 'string' && /Your IP address has been temporarily banned/i.test(res.data)) {
+      throw new Error('E-Hentai temporarily rate-limited this IP. Please retry later.');
+    }
+
+    const $ = cheerio.load(res.data);
+    const candidates: SearchCandidate[] = [];
+    const seen = new Set<string>();
+
+    $('a[href*="e-hentai.org/g/"]').each((_, el) => {
+      const href = $(el).attr('href') || '';
+      const match = href.match(/e-hentai\.org\/g\/(\d+)\/([a-f0-9]{10})/i);
+      if (!match) return;
+
+      const gid = match[1];
+      const token = match[2].toLowerCase();
+      if (seen.has(gid)) return;
+
+      const title = $(el).find('.glink').first().text().trim() || $(el).text().trim();
+      if (!title) return;
+
+      seen.add(gid);
+      const score = this.scoreCandidate(query, title);
+      candidates.push({ gid, token, title, score });
+    });
+
+    return candidates;
+  }
+
+  private scoreCandidate(query: ParsedQuery, galleryTitle: string): number {
+    const norm = (s: string) => s.toLowerCase().replace(/[\s　\-_.,!?！？。、「」【】~〜|]/g, '');
+
+    // Extract core title segment before translated "| ..." subtitle and without bracket tags
+    const primarySegment = galleryTitle.split('|')[0] || galleryTitle;
+    const strippedCore = primarySegment
+      .replace(/[\[【][^\]】]*[\]】]/g, ' ')
+      .replace(/[(\（][^()（）]*[)\）]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const targetNorm = norm(query.cleanTitle);
+    const coreNorm = norm(strippedCore);
+    const fullNorm = norm(galleryTitle);
+
+    let score = 0;
+
+    if (coreNorm && coreNorm === targetNorm) {
+      score += 0.75;
+    } else if (coreNorm && (coreNorm.includes(targetNorm) || targetNorm.includes(coreNorm))) {
+      // Penalize sequels/epilogues/chapters slightly compared to exact standalone title match
+      const hasExtraSuffix =
+        coreNorm.length > targetNorm.length + 2 &&
+        /(epilogue|extra|ch\d|part\d|\d+(\.\d+)?$)/i.test(strippedCore);
+      score += hasExtraSuffix ? 0.48 : 0.6;
+    } else if (fullNorm.includes(targetNorm)) {
+      score += 0.5;
+    } else {
+      const targetWords = query.cleanTitle
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 2);
+      if (targetWords.length > 0) {
+        const lowerTitle = galleryTitle.toLowerCase();
+        const hits = targetWords.filter((w) => lowerTitle.includes(w)).length;
+        score += (hits / targetWords.length) * 0.45;
+      }
+    }
+
+    // Creator match boost
+    const expectedCreator = norm(query.artist || query.circle || '');
+    if (expectedCreator && fullNorm.includes(expectedCreator)) {
+      score += 0.2;
+    }
+
+    // Digital flag alignment
+    if (
+      query.flags.some((f) => /digital|dl版/i.test(f)) &&
+      /\[(?:digital|dl版)\]/i.test(galleryTitle)
+    ) {
+      score += 0.05;
+    }
+
+    // Prefer English or original releases unless another language was specifically requested
+    if (!query.language) {
+      if (/\[english\]/i.test(galleryTitle)) {
+        score += 0.05;
+      } else if (/\[(thai|korean|russian|vietnamese|spanish|french|portuguese|chinese)[^\]]*\]/i.test(galleryTitle)) {
+        score -= 0.08;
+      }
+    } else if (galleryTitle.toLowerCase().includes(query.language.toLowerCase())) {
+      score += 0.08;
+    }
+
+    return Math.max(0, Math.min(1.0, Number(score.toFixed(2))));
+  }
+
+  /**
+   * Discovers works for an artist or circle/group on public E-Hentai and batch-hydrates up to 25
+   * galleries in a single gdata API call.
+   */
+  public async searchByCreator(
+    creatorName: string,
+    options?: {
+      scope?: ArtistSearchScope;
+      nextCursor?: string;
+    }
+  ): Promise<ArtistSourcerDiscovery> {
+    const startedAt = performance.now();
+    const scope: ArtistSearchScope = options?.scope ?? 'artist';
+    const cleanCreator = creatorName.replace(/["$<>]/g, ' ').replace(/\s+/g, ' ').trim();
+    const safeCursor =
+      options?.nextCursor && /^\d{1,12}$/.test(options.nextCursor.trim())
+        ? options.nextCursor.trim()
+        : undefined;
+
+    if (cleanCreator.length < 2) {
+      return {
+        sourceName: 'e-hentai',
+        status: 'empty',
+        durationMs: Math.round(performance.now() - startedAt),
+        items: [],
+        hasMore: false,
+      };
+    }
+
+    const searchQueries: string[] =
+      scope === 'circle'
+        ? [`group:"${cleanCreator}"$`, `artist:"${cleanCreator}"$`, cleanCreator]
+        : [`artist:"${cleanCreator}"$`, `group:"${cleanCreator}"$`, cleanCreator];
+
+    try {
+      let pairs: Array<{ gid: string; token: string }> = [];
+      let nextCursor: string | undefined;
+
+      for (const q of searchQueries) {
+        const pageResult = await this.fetchCreatorSearchPairs(q, safeCursor);
+        if (pageResult.pairs.length > 0) {
+          pairs = pageResult.pairs;
+          nextCursor = pageResult.nextCursor;
+          break;
+        }
+        // Only fall back to alternate queries on the first page (never on cursor pagination)
+        if (safeCursor) break;
+      }
+
+      if (pairs.length === 0) {
+        return {
+          sourceName: 'e-hentai',
+          status: 'empty',
+          durationMs: Math.round(performance.now() - startedAt),
+          items: [],
+          hasMore: false,
+        };
+      }
+
+      const hydrated = await this.fetchGalleryMetadataBatch(pairs.slice(0, 25));
+      const items: ArtistCatalogListing[] = [];
+      const jpnTitles: string[] = [];
+
+      for (const entry of hydrated) {
+        if (!entry || entry.error || entry.expunged || !entry.gid || !entry.token) continue;
+        const gid = String(entry.gid);
+        const token = String(entry.token).toLowerCase();
+        const rawTags = Array.isArray(entry.tags) ? entry.tags : [];
+        const classified = EHentaiSourcer.classifyTags(rawTags);
+        const language = EHentaiSourcer.detectLanguageFromTags(rawTags, entry.title || '');
+
+        const postedEpoch = entry.posted ? Number(entry.posted) : NaN;
+        const releaseDate =
+          Number.isFinite(postedEpoch) && postedEpoch > 0
+            ? new Date(postedEpoch * 1000).toISOString().split('T')[0]
+            : undefined;
+
+        const fileCountNum = entry.filecount !== undefined ? Number(entry.filecount) : NaN;
+        const pageCount =
+          Number.isFinite(fileCountNum) && fileCountNum > 0 ? fileCountNum : undefined;
+
+        const titleEnglish = entry.title?.trim() || `E-Hentai Gallery #${gid}`;
+        const titleNative = entry.title_jpn?.trim() || undefined;
+        if (titleNative) jpnTitles.push(titleNative);
+
+        items.push({
+          source: 'e-hentai',
+          sourceId: `${gid}/${token}`,
+          title: titleEnglish,
+          titleNative,
+          titleEnglish,
+          url: `https://e-hentai.org/g/${encodeURIComponent(gid)}/${encodeURIComponent(token)}/`,
+          coverUrl: toSafeHttpsUrl(entry.thumb),
+          releaseDate,
+          language,
+          category: entry.category?.trim() || undefined,
+          pageCount,
+          authors: classified.artists,
+          circle: classified.circle,
+          tags: classified.flatTags,
+          namespacedTags: classified.namespacedTags,
+          identifiers: {
+            ehGalleryId: gid,
+            ehGalleryToken: token,
+          },
+        });
+      }
+
+      const detectedAliases = EHentaiSourcer.extractJapaneseCreatorAliases(jpnTitles, scope);
+
+      return {
+        sourceName: 'e-hentai',
+        status: items.length > 0 ? 'ok' : 'empty',
+        durationMs: Math.round(performance.now() - startedAt),
+        items,
+        hasMore: Boolean(nextCursor && items.length > 0),
+        nextCursor,
+        detectedAliases,
+      };
+    } catch (err) {
+      return {
+        sourceName: 'e-hentai',
+        status: 'error',
+        durationMs: Math.round(performance.now() - startedAt),
+        items: [],
+        hasMore: false,
+        error: err instanceof Error ? err.message : 'E-Hentai creator search failed',
+      };
+    }
+  }
+
+  private async fetchCreatorSearchPairs(
+    fSearch: string,
+    nextCursor?: string
+  ): Promise<{ pairs: Array<{ gid: string; token: string }>; nextCursor?: string }> {
+    await this.throttle();
+    const url = new URL(EH_SEARCH_BASE);
+    url.searchParams.set('f_search', fSearch);
+    if (nextCursor) {
+      url.searchParams.set('next', nextCursor);
+    }
+
+    const res = await this.http.get<string>(url.toString());
+    if (typeof res.data === 'string' && /Your IP address has been temporarily banned/i.test(res.data)) {
+      throw new Error('E-Hentai temporarily rate-limited this IP. Please retry later.');
+    }
+
+    const $ = cheerio.load(res.data);
+    const pairs: Array<{ gid: string; token: string }> = [];
+    const seen = new Set<string>();
+
+    $('a[href*="e-hentai.org/g/"]').each((_, el) => {
+      const href = $(el).attr('href') || '';
+      const match = href.match(/e-hentai\.org\/g\/(\d+)\/([a-f0-9]{10})/i);
+      if (!match) return;
+      const gid = match[1];
+      const token = match[2].toLowerCase();
+      if (seen.has(gid)) return;
+      seen.add(gid);
+      pairs.push({ gid, token });
+    });
+
+    const nextHref = $('#unext').attr('href') || $('#dnext').attr('href') || '';
+    const nextMatch = nextHref.match(/[?&]next=(\d+)/i);
+    const extractedNext = nextMatch ? nextMatch[1] : undefined;
+
+    return { pairs, nextCursor: extractedNext };
+  }
+
+  private async fetchGalleryMetadataBatch(
+    pairs: Array<{ gid: string; token: string }>
+  ): Promise<EHentaiGMetadataEntry[]> {
+    if (pairs.length === 0) return [];
+    await this.throttle();
+
+    const res = await this.http.post<EHentaiGDataResponse>(
+      EH_API_URL,
+      {
+        method: 'gdata',
+        gidlist: pairs.slice(0, 25).map((p) => [Number(p.gid), p.token]),
+        namespace: 1,
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+
+    if (res.data?.error) {
+      throw new Error(`E-Hentai API error: ${res.data.error}`);
+    }
+
+    return Array.isArray(res.data?.gmetadata) ? res.data.gmetadata : [];
+  }
+
+  public static detectLanguageFromTags(rawTags: string[], title = ''): string {
+    const langTags = rawTags
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => t.startsWith('language:'))
+      .map((t) => t.slice('language:'.length).trim())
+      .filter((v) => v && v !== 'translated' && v !== 'rewrite');
+
+    const mapLang = (raw: string): string => {
+      if (raw === 'english') return 'English';
+      if (raw === 'japanese') return 'Japanese';
+      if (raw === 'chinese') return 'Chinese';
+      if (raw === 'korean') return 'Korean';
+      if (raw === 'thai') return 'Thai';
+      if (raw === 'spanish') return 'Spanish';
+      if (raw === 'french') return 'French';
+      if (raw === 'russian') return 'Russian';
+      if (raw === 'vietnamese') return 'Vietnamese';
+      return 'Other';
+    };
+
+    if (langTags.length > 0) {
+      return mapLang(langTags[0]);
+    }
+
+    if (/\[english\]/i.test(title)) return 'English';
+    if (/\[(chinese|中国翻訳|漢化|汉化)\]/i.test(title)) return 'Chinese';
+    if (/\[korean\]/i.test(title)) return 'Korean';
+    return 'Japanese';
+  }
+
+  /**
+   * Extracts recurring Japanese creator names from E-Hentai `title_jpn` bracket headers,
+   * e.g. `[みな本] タイトル` or `[サークル名 (みな本)] タイトル` -> `['みな本']`.
+   */
+  public static extractJapaneseCreatorAliases(
+    jpnTitles: string[],
+    scope: ArtistSearchScope
+  ): string[] {
+    const cjkRegex = /[\u3040-\u30ff\u4e00-\u9faf]/;
+    const counts = new Map<string, number>();
+
+    for (const raw of jpnTitles) {
+      const cleaned = raw
+        .trim()
+        .replace(/^[(\（][^()（）]*[)\）]\s*/, ''); // Strip leading event like (C102)
+      const bracketMatch = cleaned.match(/^[\[【]([^\]】]+)[\]】]/);
+      if (!bracketMatch) continue;
+
+      const inside = bracketMatch[1].trim();
+      const nestedMatch = inside.match(/^(.+?)\s*[(\（]([^()（）]+)[)\）]$/);
+
+      const candidate =
+        nestedMatch
+          ? scope === 'circle'
+            ? nestedMatch[1].trim()
+            : nestedMatch[2].trim()
+          : inside;
+
+      if (!candidate || candidate.length < 2 || candidate.length > 30) continue;
+      if (!cjkRegex.test(candidate)) continue;
+      if (/^(デジタル|DL版|成年コミック|雑誌|アンソロジー|同人誌)$/i.test(candidate)) continue;
+
+      counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
+    }
+
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([alias]) => alias);
+  }
+}

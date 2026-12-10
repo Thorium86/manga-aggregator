@@ -1,0 +1,6 @@
+{
+  "name": "Manga Metadata Hub",
+  "description": "Modular TypeScript pipeline for parsing doujinshi filenames and synthesizing live DLsite metadata.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

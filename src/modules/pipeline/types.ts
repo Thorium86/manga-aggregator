@@ -1,0 +1,215 @@
+import type {
+  ScanlatorCandidate,
+  ScanlatorSourceKind,
+} from '../parsers/ScanlatorInferrer.ts';
+
+export type { ScanlatorCandidate, ScanlatorSourceKind };
+
+export type AcquisitionSourceType =
+  | 'nhentai'
+  | 'e-hentai'
+  | 'asmhentai'
+  | 'hitomi'
+  | 'local-cbz';
+
+export type AcquisitionProbeStatus = 'idle' | 'probing' | 'ready' | 'error';
+
+export interface AcquisitionSegmentDraft {
+  id: string;
+  sourceType: AcquisitionSourceType;
+  sourceId: string;
+  sourceUrl?: string;
+  cbzToken?: string;
+  cbzChapterIndex?: number;
+  title: string;
+  rawTitle?: string;
+  coverUrl?: string | null;
+  pageCount?: number;
+  language?: string;
+  uploader?: string;
+  inferredScanlator?: string;
+  scanlatorSource?: ScanlatorSourceKind;
+  scanlatorCandidates?: ScanlatorCandidate[];
+  probeStatus: AcquisitionProbeStatus;
+  probeError?: string;
+}
+
+export interface PipelineChapterDraft {
+  id: string;
+  chapterNumber: string;
+  volume: string;
+  title: string;
+  language: string;
+  scanlationGroup: string;
+  scanlatorSource?: ScanlatorSourceKind;
+  scanlatorCandidates?: ScanlatorCandidate[];
+  segments: AcquisitionSegmentDraft[];
+}
+
+export type PipelineTargetMode = 'create-new' | 'existing-id';
+
+export type PipelineChapterRunStage =
+  | 'queued'
+  | 'acquiring'
+  | 'stitching'
+  | 'uploading'
+  | 'uploaded'
+  | 'failed'
+  | 'cancelled';
+
+export interface PipelineChapterRunState {
+  chapterId: string;
+  chapterNumber: string;
+  title: string;
+  stage: PipelineChapterRunStage;
+  pagesAcquired: number;
+  totalPages: number;
+  bytesUploaded: number;
+  uploadedChapterId?: string | number;
+  uploadedChapterUrl?: string;
+  statusCode?: number;
+  error?: string;
+  durationMs?: number;
+}
+
+export type PipelineJobStatus =
+  | 'running'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export type PipelineEntryStage =
+  | 'pending'
+  | 'creating'
+  | 'created'
+  | 'existing'
+  | 'failed';
+
+export interface PipelineJobState {
+  jobId: string;
+  status: PipelineJobStatus;
+  targetMode: PipelineTargetMode;
+  mangaId?: string | number;
+  mangaUrl?: string;
+  entryTitle: string;
+  entryStage: PipelineEntryStage;
+  entryError?: string;
+  chapters: PipelineChapterRunState[];
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface AcquisitionProbeResult {
+  ok: boolean;
+  input: string;
+  sourceType?: AcquisitionSourceType;
+  sourceId?: string;
+  sourceUrl?: string;
+  title?: string;
+  rawTitle?: string;
+  coverUrl?: string | null;
+  pageCount?: number;
+  language?: string;
+  authors?: string[];
+  circles?: string[];
+  uploader?: string;
+  tags?: string[];
+  inferredScanlator?: string;
+  scanlatorSource?: ScanlatorSourceKind;
+  scanlatorCandidates?: ScanlatorCandidate[];
+  error?: string;
+}
+
+export interface StagedCbzChapterInfo {
+  cbzToken: string;
+  cbzChapterIndex: number;
+  chapterNumber: string;
+  title: string;
+  pageCount: number;
+  filename: string;
+  inferredScanlator?: string;
+  scanlatorSource?: ScanlatorSourceKind;
+  scanlatorCandidates?: ScanlatorCandidate[];
+}
+
+export interface StageCbzResponse {
+  ok: boolean;
+  filename: string;
+  cbzToken: string;
+  totalPages: number;
+  chapters: StagedCbzChapterInfo[];
+  error?: string;
+}
+
+export interface CatalogUploadRecord {
+  seriesId: string;
+  presenceChecked: boolean;
+  mangaDotMatch?: {
+    id: string | number;
+    title: string;
+    url: string;
+  } | null;
+  uploadedMangaId?: string | number;
+  uploadedMangaUrl?: string;
+  uploadedChaptersCount?: number;
+  lastJobStatus?: PipelineJobStatus;
+  updatedAt: string;
+}
+
+export type CatalogBatchItemStage =
+  | 'queued'
+  | 'resolving'
+  | 'creating-entry'
+  | 'uploading-chapters'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export type CatalogBatchStatus =
+  | 'running'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface CatalogBatchItemState {
+  itemId: string;
+  recordKey: string;
+  title: string;
+  coverUrl?: string | null;
+  targetMode: PipelineTargetMode;
+  mangaId?: string | number;
+  mangaUrl?: string;
+  jobId?: string;
+  stage: CatalogBatchItemStage;
+  chaptersTotal: number;
+  chaptersUploaded: number;
+  chaptersFailed: number;
+  currentChapterLabel?: string;
+  pagesAcquired: number;
+  totalPages: number;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+}
+
+export interface CatalogBatchState {
+  batchId: string;
+  status: CatalogBatchStatus;
+  concurrency: number;
+  activeCount: number;
+  queuedCount: number;
+  completedCount: number;
+  partialCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  items: CatalogBatchItemState[];
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+

@@ -1,0 +1,337 @@
+export type CatalogSourceName =
+  | 'dlsite'
+  | 'e-hentai'
+  | 'mangaupdates'
+  | 'nhentai'
+  | 'mangadex';
+
+export interface ParsedQuery {
+  rawInput: string;
+  cleanTitle: string;
+  workCode?: string;        // e.g., RJ298412, BJ123456, VJ001234
+  ehGalleryId?: string;     // e.g., "2551234" from https://e-hentai.org/g/2551234/abcdef1234/
+  ehGalleryToken?: string;  // e.g., "abcdef1234" (10-char hex token)
+  mangaUpdatesId?: string;  // e.g., numeric "51239621230" or base36 slug "njeqwry"
+  nhentaiId?: string;       // e.g., "500000" from https://nhentai.net/g/500000/ or nh:500000
+  mangaDexId?: string;      // e.g., UUID from https://mangadex.org/title/<uuid>
+  artist?: string;
+  circle?: string;
+  parodyHint?: string;
+  event?: string;
+  language?: string;
+  flags: string[];          // e.g., ['Digital', 'Decensored']
+}
+
+export interface NamespacedTags {
+  male: string[];
+  female: string[];
+  mixed: string[];
+  other: string[];
+}
+
+export interface InternalChapter {
+  chapterIndex: number;
+  chapterNumber?: number;      // e.g., 1, 2.5
+  name: string;                // e.g., "Chapter 1: The Awakening" or "Subfolder Name"
+  startPage: number;           // 0-indexed page offset
+  endPage: number;
+  pageCount: number;
+}
+
+export interface ExternalChapter {
+  id: string;
+  source: 'mangadex' | 'mangaupdates';
+  volume?: string;
+  chapterNumber?: string;
+  title?: string;
+  language?: string;
+  pageCount?: number;
+  scanlationGroup?: string;
+  publishedAt?: string;
+  sourceUrl?: string;
+}
+
+export interface RelatedWork {
+  relationship: 'previous' | 'subsequent' | 'series_entry' | 'spin_off';
+  workCode?: string;           // e.g., "RJ301240"
+  title: string;
+  order?: number;              // Volume/entry number in series
+  sourceUrl?: string;
+}
+
+export interface SeriesContext {
+  seriesId?: string;
+  seriesName?: string;
+  currentOrder?: number;       // e.g., Volume 2
+  totalInSeries?: number;
+  chapters: InternalChapter[]; // Chapters detected inside THIS archive
+  externalChapters?: ExternalChapter[]; // Indexed chapters from MangaDex / external catalogs
+  relatedWorks: RelatedWork[]; // Subsequent/prior works in the broader series
+}
+
+export interface SourcerSeriesData {
+  seriesId?: string;
+  seriesName?: string;
+  currentOrder?: number;
+  totalInSeries?: number;
+  externalChapters?: ExternalChapter[];
+  relatedWorks: RelatedWork[];
+}
+
+export interface SourcerResult {
+  sourceName: string;
+  sourceUrl: string;
+  confidence: number;    // 0.0 to 1.0
+  identifiers: {
+    dlsiteId?: string;
+    ehGalleryId?: string;
+    ehGalleryToken?: string;
+    mangaUpdatesId?: string;
+    nhentaiId?: string;
+    mangaDexId?: string;
+    anilistId?: string;
+    [key: string]: string | number | undefined;
+  };
+  titleNative: string;
+  titleEnglish?: string;
+  altTitles?: string[];
+  circle?: string;
+  artists: string[];
+  description: string;
+  descriptionEnglish?: string;
+  releaseDate?: string;
+  ageRating?: string;
+  publicationStatus?: string;
+  originalLanguage?: string;
+  coverUrl?: string;
+  tags: string[];
+  namespacedTags?: NamespacedTags;
+  parodies?: string[];
+  series?: SourcerSeriesData;
+}
+
+export interface SourcerExecutionRecord {
+  sourceName: string;
+  priority: number;
+  status: 'matched' | 'unmatched' | 'skipped' | 'error';
+  durationMs: number;
+  result?: SourcerResult;
+  error?: string;
+}
+
+export interface CanonicalMetadata {
+  identifiers: Record<string, string | number>;
+  title: {
+    display: string;
+    native: string;
+    english?: string;
+    altTitles?: string[];
+    sourceName?: string;
+    translatedFromNative?: boolean;
+  };
+  creators: {
+    circle?: string;
+    artists: string[];
+  };
+  description: {
+    native: string;
+    english?: string;
+    formatted?: string;
+    sourceName?: string;
+    translatedFromNative?: boolean;
+  };
+  releaseDate: string | null;
+  ageRating: string | null;
+  publicationStatus?: string;
+  originalLanguage?: string;
+  coverUrl: string | null;
+  taxonomies: {
+    parodies: string[];
+    tags: string[];                 // Merged flat English tags (all sources clumped together)
+    namespacedTags: NamespacedTags; // Structured namespace buckets (male/female/mixed/other)
+    nativeTags: string[];           // Raw Japanese tags
+  };
+  series: SeriesContext;
+  sourceUrls: Array<{ source: string; url: string }>;
+  sourcerResponses: SourcerExecutionRecord[];
+  parseContext: ParsedQuery;
+  status: 'matched' | 'partial' | 'unmatched';
+  errors: Array<{ source: string; message: string }>;
+}
+
+export interface IParserModule {
+  name: string;
+  parse(rawInput: string): ParsedQuery;
+}
+
+export interface ISourcerModule {
+  name: string;
+  priority: number; // Lower ranks higher during synthesis
+  canHandle(query: ParsedQuery): boolean;
+  resolve(query: ParsedQuery): Promise<SourcerResult | null>;
+}
+
+export interface ITranslatorModule {
+  name: string;
+  translateToEnglish(text: string): Promise<string | null>;
+}
+
+export type ArtistSearchScope = 'artist' | 'circle';
+
+export interface ArtistCatalogListing {
+  source: CatalogSourceName;
+  sourceId: string;
+  title: string;
+  titleNative?: string;
+  titleEnglish?: string;
+  url: string;
+  coverUrl?: string;
+  releaseDate?: string;
+  language: string;
+  category?: string;
+  pageCount?: number;
+  authors: string[];
+  circle?: string;
+  tags: string[];
+  namespacedTags?: NamespacedTags;
+  identifiers: {
+    dlsiteId?: string;
+    ehGalleryId?: string;
+    ehGalleryToken?: string;
+    mangaUpdatesId?: string;
+    nhentaiId?: string;
+    mangaDexId?: string;
+    anilistId?: string;
+  };
+}
+
+export interface ArtistSourcerDiscovery {
+  sourceName: CatalogSourceName;
+  status: 'ok' | 'empty' | 'error';
+  durationMs: number;
+  items: ArtistCatalogListing[];
+  hasMore: boolean;
+  nextPage?: number;
+  nextCursor?: string;
+  nextOffset?: number;
+  detectedCreatorId?: string;
+  detectedAliases?: string[];
+  error?: string;
+}
+
+export interface ArtistCatalogEntry {
+  id: string;
+  coreTitleKey: string;
+  displayTitle: string;
+  nativeTitle?: string;
+  englishTitle?: string;
+  titleTranslated?: boolean;
+  coverUrl: string | null;
+  releaseDate: string | null;
+  sources: CatalogSourceName[];
+  languages: string[];
+  identifiers: {
+    dlsiteId?: string;
+    ehGalleryId?: string;
+    ehGalleryToken?: string;
+    mangaUpdatesId?: string;
+    nhentaiId?: string;
+    mangaDexId?: string;
+    anilistId?: string;
+  };
+  creators: {
+    circle?: string;
+    artists: string[];
+  };
+  category?: string;
+  pageCount?: number;
+  previewTags: string[];
+  previewNamespacedTags: NamespacedTags;
+  editions: ArtistCatalogListing[];
+  resolveInput: string;
+}
+
+export interface ArtistSourcerSummary {
+  sourceName: CatalogSourceName;
+  status: 'ok' | 'empty' | 'error';
+  count: number;
+  durationMs: number;
+  hasMore: boolean;
+  detectedCreatorId?: string;
+  error?: string;
+}
+
+export type ChapterKind = 'compilation' | 'prologue' | 'main' | 'epilogue' | 'extra' | 'omake';
+
+export interface ParsedChapterDescriptor {
+  baseTitle: string;
+  normalizedBaseKey: string;
+  chapterKind: ChapterKind;
+  chapterNumber?: number;
+  chapterNumberText?: string;
+  chapterTitle?: string;
+  chapterLabel: string;
+  sortOrder: number;
+  hasExplicitMarker: boolean;
+}
+
+export interface ResolvedChapterItem {
+  entryId: string;
+  entry: ArtistCatalogEntry;
+  chapterKind: ChapterKind;
+  chapterNumber?: number;
+  chapterNumberText?: string;
+  chapterTitle?: string;
+  chapterLabel: string;
+  sortOrder: number;
+  isPrimary: boolean;
+}
+
+export interface ChapterGroupingOverrides {
+  forcedMerges: string[][];
+  forcedSplits: string[];
+}
+
+export interface ArtistSeriesGroup {
+  id: string;
+  baseTitle: string;
+  nativeBaseTitle?: string;
+  titleTranslated?: boolean;
+  coverUrl: string | null;
+  releaseDate: string | null;
+  latestReleaseDate: string | null;
+  sources: CatalogSourceName[];
+  languages: string[];
+  creators: {
+    circle?: string;
+    artists: string[];
+  };
+  category?: string;
+  totalPages?: number;
+  mergedTags: string[];
+  mergedNamespacedTags: NamespacedTags;
+  chapters: ResolvedChapterItem[];
+  primaryChapterId: string;
+  isMultiChapter: boolean;
+  isManualGroup: boolean;
+}
+
+export interface ArtistCatalogResponse {
+  query: string;
+  scope: ArtistSearchScope;
+  detectedAliases: string[];
+  entries: ArtistCatalogEntry[];
+  seriesGroups: ArtistSeriesGroup[];
+  totalEntries: number;
+  totalSeriesGroups: number;
+  sourcers: ArtistSourcerSummary[];
+  hasMore: boolean;
+  nextCursors: {
+    dlsitePage?: number;
+    ehNext?: string;
+    muPage?: number;
+    nhPage?: number;
+    mdOffset?: number;
+  };
+  durationMs: number;
+}
