@@ -5,7 +5,10 @@ import {
   MANGADOT_BASE_GENRES,
   type MangaDotCreateDraft,
 } from '../publishers/MangaDotTagMapper.ts';
-import type { PipelineOrchestrator } from './PipelineOrchestrator.ts';
+import {
+  clampChapterConcurrency,
+  type PipelineOrchestrator,
+} from './PipelineOrchestrator.ts';
 import type {
   CatalogBatchItemState,
   CatalogBatchState,
@@ -42,6 +45,8 @@ export interface CatalogBatchItemInput {
 
 export interface StartCatalogBatchRequest {
   concurrency?: number;
+  /** Concurrent chapter download/upload budget per series job (default 10, max 20) */
+  chapterConcurrency?: number;
   items: CatalogBatchItemInput[];
   /** Optional per-request MangaDot upload token override (kept strictly in server memory, never emitted in batch state) */
   uploadTokenOverride?: string;
@@ -58,6 +63,7 @@ interface InternalBatchRecord {
   items: InternalBatchItem[];
   cancelled: boolean;
   createdAtMs: number;
+  chapterConcurrency: number;
   uploadTokenOverride?: string;
   runPromise: Promise<CatalogBatchState>;
 }
@@ -301,6 +307,7 @@ export class CatalogBatchManager {
       items: internalItems,
       cancelled: false,
       createdAtMs: Date.now(),
+      chapterConcurrency: clampChapterConcurrency(req.chapterConcurrency),
       uploadTokenOverride: req.uploadTokenOverride,
       runPromise: Promise.resolve(structuredClone(state)),
     };
@@ -563,6 +570,7 @@ export class CatalogBatchManager {
           existingMangaId: item.input.existingMangaId,
           draft: effectiveDraft,
           chapters: item.input.chapters,
+          chapterConcurrency: rec.chapterConcurrency,
           uploadTokenOverride: rec.uploadTokenOverride,
         },
         { onUpdate: onJobUpdate }

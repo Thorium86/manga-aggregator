@@ -9,6 +9,11 @@ import type {
   SourcerResult,
 } from '../../core/types.ts';
 import { decodeMangaUpdatesId } from './MangaUpdatesSourcer.ts';
+import {
+  sharedHostThrottleQueue,
+  sharedHttpAgent,
+  sharedHttpsAgent,
+} from '../http/HostThrottleQueue.ts';
 
 export interface MangaDexSourcerOptions {
   minDelayMs?: number;
@@ -139,14 +144,14 @@ export class MangaDexSourcer implements ISourcerModule {
 
   private client: AxiosInstance;
   private minDelayMs: number;
-  private lastRequestTime = 0;
-  private rateLimitQueue: Promise<void> = Promise.resolve();
 
   constructor(options?: MangaDexSourcerOptions) {
     this.minDelayMs = options?.minDelayMs ?? 450;
     this.client = axios.create({
       baseURL: MD_API_BASE,
       timeout: options?.timeoutMs ?? 12000,
+      httpAgent: sharedHttpAgent,
+      httpsAgent: sharedHttpsAgent,
       headers: {
         Accept: 'application/json',
         'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0',
@@ -155,16 +160,7 @@ export class MangaDexSourcer implements ISourcerModule {
   }
 
   private rateLimitWait(): Promise<void> {
-    const next = this.rateLimitQueue.then(async () => {
-      const now = Date.now();
-      const elapsed = now - this.lastRequestTime;
-      if (elapsed < this.minDelayMs) {
-        await new Promise((resolve) => setTimeout(resolve, this.minDelayMs - elapsed));
-      }
-      this.lastRequestTime = Date.now();
-    });
-    this.rateLimitQueue = next.catch(() => {});
-    return next;
+    return sharedHostThrottleQueue.schedule('api.mangadex.org', this.minDelayMs, async () => {});
   }
 
   public canHandle(query: ParsedQuery): boolean {

@@ -25,5 +25,6 @@ export function compileCatalog(
     works: linked.works,
     bundles: linked.bundles,
     series: linked.series,
+    borderlineLinks: linked.borderlineLinks,
   };
 }

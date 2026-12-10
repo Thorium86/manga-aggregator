@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -28,11 +36,15 @@ import {
 } from 'lucide-react';
 import type {
   ArtistCatalogEntry,
+  ArtistCatalogListing,
   ArtistCatalogResponse,
+  ArtistCatalogStreamEvent,
   ArtistSearchScope,
   ArtistSeriesGroup,
+  ArtistSourcerSummary,
   CanonicalMetadata,
   CatalogSourceName,
+  CatalogTranslationPatch,
   ChapterGroupingOverrides,
 } from '../core/types';
 import {
@@ -40,6 +52,8 @@ import {
   groupEntriesIntoSeries,
   parseChapterDescriptor,
 } from '../modules/aggregators/ChapterResolver';
+import { compileCatalog } from '../modules/compiler/compileCatalog';
+import { adaptCompiledCatalog } from '../modules/compiler/adapter';
 import { buildMangaDotDraftFromMetadata } from '../modules/publishers/MangaDotTagMapper';
 import {
   isSafeHttpUrl,
@@ -75,10 +89,13 @@ import {
   MAX_LOAD_ALL_EXTRA_PAGES,
   mergeHydratedChaptersIntoBase,
   runCatalogLoadAllQueue,
+  TieredHydrationScheduler,
   type CatalogLoadAllState,
   type CatalogLoadAllTarget,
 } from '../modules/pipeline/CatalogLoadAll';
 import { CatalogBatchUploadPanel } from './CatalogBatchUploadPanel';
+import { CatalogSeriesCard } from './CatalogSeriesCard';
+import { CatalogVirtualizedGrid } from './CatalogVirtualizedGrid';
 import { CatalogLoadAllBar } from './CatalogLoadAllBar';
 import {
   MangaDotUploadWorkbench,
@@ -91,13 +108,20 @@ import {
   type CompilationSplitTarget,
 } from './CompilationSplitModal';
 import { SeriesMergeWindowModal } from './SeriesMergeWindowModal';
+import { BorderlineLinksReviewPanel } from './BorderlineLinksReviewPanel';
 import {
+  applyBorderlineLinkDecision,
   applyMergeWindowPlan,
   restoreDiscardedEntries,
   type MergeSeriesLane,
 } from '../modules/pipeline/SeriesMergePlanner';
 import { applyUniversalChapterSplit } from '../modules/pipeline/ChapterSplitManager';
-import type { SeriesBundleItem, SplitProposalItem } from '../types/api';
+import type {
+  BorderlineLinkCandidate,
+  BorderlineLinkDecision,
+  SeriesBundleItem,
+  SplitProposalItem,
+} from '../types/api';
 import {
   SelectiveSourceRegenPanel,
   type SelectiveRegenResultPayload,
@@ -817,10 +841,19 @@ export function ArtistCatalogView({
   const [selectedMergeSeriesIds, setSelectedMergeSeriesIds] = useState<string[]>([]);
   const [mergeWindowOpen, setMergeWindowOpen] = useState(false);
 
-  // Concurrent MangaDot batch upload state (default: 8 simultaneous uploads)
+  // Concurrent MangaDot batch upload state (default: 8 simultaneous works, 10 chapters/work)
   const [batchSelectMode, setBatchSelectMode] = useState(false);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [batchConcurrency, setBatchConcurrency] = useState<number>(8);
+  const [chapterConcurrency, setChapterConcurrency] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('mmh_chapter_concurrency'));
+      if (Number.isFinite(saved) && saved >= 1 && saved <= 20) return Math.floor(saved);
+    } catch {
+      // ignore
+    }
+    return 10;
+  });
   const [batchHydrateMetadata, setBatchHydrateMetadata] = useState<boolean>(true);
   const [activeBatch, setActiveBatch] = useState<CatalogBatchState | null>(null);
   const [startingBatch, setStartingBatch] = useState(false);
@@ -838,25 +871,52 @@ export function ArtistCatalogView({
   const [showRegenPanel, setShowRegenPanel] = useState(false);
   const [regenNoticeByKey, setRegenNoticeByKey] = useState<Record<string, string>>({});
 
-  // Load All metadata + chapter material state (auto-runs on artist load when enabled)
+  // Load All metadata + chapter material state (tiered viewport + background hydration)
   const [autoLoadOnSearch, setAutoLoadOnSearch] = useState<boolean>(loadAutoLoadPreference);
   const [loadAllState, setLoadAllState] = useState<CatalogLoadAllState>(createInitialLoadAllState);
   const [hydratedChaptersByKey, setHydratedChaptersByKey] = useState<
     Record<string, PipelineChapterDraft[]>
   >({});
   const loadAllAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const tieredSchedulerRef = useRef<TieredHydrationScheduler<SelectiveResolveResponse> | null>(
+    null
+  );
   const sessionEditsRef = useRef(sessionEdits);
   sessionEditsRef.current = sessionEdits;
   const hydratedChaptersRef = useRef(hydratedChaptersByKey);
   hydratedChaptersRef.current = hydratedChaptersByKey;
   const resolvedCacheRef = useRef(resolvedCache);
   resolvedCacheRef.current = resolvedCache;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+
+  const deferredFilterText = useDeferredValue(filterText);
 
   const lastHandledNonce = useRef<number>(0);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('mmh_chapter_concurrency', String(chapterConcurrency));
+    } catch {
+      // ignore
+    }
+  }, [chapterConcurrency]);
+
+  // Pause low-priority background Tier 3 hydration while drawer is open so active work gets full bandwidth
+  useEffect(() => {
+    if (drawerOpen) {
+      tieredSchedulerRef.current?.pauseBackground();
+    } else {
+      tieredSchedulerRef.current?.resumeBackground();
+    }
+  }, [drawerOpen]);
+
+  useEffect(() => {
     return () => {
+      searchAbortRef.current?.abort();
       loadAllAbortRef.current?.abort();
+      tieredSchedulerRef.current?.cancelAll();
     };
   }, []);
 
@@ -1061,6 +1121,7 @@ export function ArtistCatalogView({
   };
 
   const [overridesEditedLocally, setOverridesEditedLocally] = useState(false);
+  const [showBorderlineReview, setShowBorderlineReview] = useState(false);
   const [bundleSplitContext, setBundleSplitContext] = useState<{
     bundle: SeriesBundleItem;
     target: CompilationSplitTarget;
@@ -1068,13 +1129,20 @@ export function ArtistCatalogView({
 
   const persistArtistOverridesToDisk = (
     artistQuery: string,
-    nextOverrides: ChapterGroupingOverrides
+    nextOverrides: ChapterGroupingOverrides,
+    scopedEntryIds?: string[]
   ) => {
     if (!artistQuery.trim()) return;
+    const effectiveScope =
+      scopedEntryIds ?? (catalog ? catalog.entries.map((entry) => entry.id) : undefined);
     fetch('/api/artist/overrides', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ artist: artistQuery.trim(), overrides: nextOverrides }),
+      body: JSON.stringify({
+        artist: artistQuery.trim(),
+        overrides: nextOverrides,
+        ...(effectiveScope && effectiveScope.length > 0 ? { scopedEntryIds: effectiveScope } : {}),
+      }),
     }).catch(() => {
       // Non-fatal if disk persistence fails
     });
@@ -1088,6 +1156,25 @@ export function ArtistCatalogView({
     return groupEntriesIntoSeries(catalog.entries, overrides);
   }, [catalog, overrides, overridesEditedLocally]);
 
+  const borderlineLinks = useMemo<BorderlineLinkCandidate[]>(() => {
+    const raw = catalog?.borderlineLinks ?? [];
+    const decisions = overrides.borderlineDecisions ?? {};
+    return raw.map((cand) => {
+      const dec = decisions[cand.id];
+      if (!dec) return cand;
+      return {
+        ...cand,
+        status: dec,
+        actionTaken: dec === 'confirmed' ? 'auto-merged' : 'kept-separate',
+      };
+    });
+  }, [catalog?.borderlineLinks, overrides.borderlineDecisions]);
+
+  const pendingBorderlineCount = useMemo(
+    () => borderlineLinks.filter((c) => c.status === 'pending').length,
+    [borderlineLinks]
+  );
+
   const discardedEntryCount = overrides.discardedEntryIds?.length ?? 0;
 
   const hasManualOverrides =
@@ -1096,18 +1183,262 @@ export function ArtistCatalogView({
     discardedEntryCount > 0 ||
     Boolean(
       overrides.seriesCustomizations && Object.keys(overrides.seriesCustomizations).length > 0
+    ) ||
+    Boolean(
+      overrides.borderlineDecisions && Object.keys(overrides.borderlineDecisions).length > 0
     );
 
-  const runArtistSearch = async (targetQuery: string, targetScope: ArtistSearchScope) => {
+  const applyTranslationPatches = useCallback((patches: CatalogTranslationPatch[]) => {
+    if (patches.length === 0) return;
+    const byEntryId = new Map(patches.map((p) => [p.entryId, p]));
+    startTransition(() => {
+      setCatalog((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const nextEntries = prev.entries.map((entry) => {
+          const patch = byEntryId.get(entry.id);
+          if (!patch) return entry;
+          changed = true;
+          return {
+            ...entry,
+            nativeTitle: patch.nativeTitle,
+            displayTitle: patch.displayTitle,
+            englishTitle: patch.displayTitle,
+            titleTranslated: true,
+          };
+        });
+        const nextSeries = prev.seriesGroups.map((series) => {
+          let seriesChanged = false;
+          const nextChapters = series.chapters.map((ch) => {
+            const patch = byEntryId.get(ch.entryId);
+            if (!patch) return ch;
+            seriesChanged = true;
+            return {
+              ...ch,
+              entry: {
+                ...ch.entry,
+                nativeTitle: patch.nativeTitle,
+                displayTitle: patch.displayTitle,
+                englishTitle: patch.displayTitle,
+                titleTranslated: true,
+              },
+            };
+          });
+          const primaryPatch = byEntryId.get(series.primaryChapterId);
+          if (!seriesChanged && !primaryPatch) return series;
+          changed = true;
+          return {
+            ...series,
+            chapters: nextChapters,
+            ...(primaryPatch && primaryPatch.seriesId
+              ? {
+                  nativeBaseTitle: series.nativeBaseTitle || series.baseTitle,
+                  baseTitle: primaryPatch.displayTitle,
+                  titleTranslated: true,
+                }
+              : {}),
+          };
+        });
+        if (!changed) return prev;
+        return {
+          ...prev,
+          entries: nextEntries,
+          seriesGroups: nextSeries,
+        };
+      });
+    });
+  }, []);
+
+  const ensureTieredHydrationScheduler = useCallback(() => {
+    if (tieredSchedulerRef.current) return tieredSchedulerRef.current;
+
+    const scheduler = new TieredHydrationScheduler<SelectiveResolveResponse>({
+      concurrency: DEFAULT_LOAD_ALL_CONCURRENCY,
+      executeTarget: async (target: CatalogLoadAllTarget, signal: AbortSignal) => {
+        const res = await fetch('/api/resolve/selective', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            query: target.query,
+            artist: target.artist,
+            circle: target.circle,
+            enabledSources: target.enabledSources,
+            explicitSources: target.explicitSources,
+            autoFindChapters: true,
+            extraChapterUrls: target.extraChapterUrls,
+          }),
+        });
+        const data = (await res.json()) as SelectiveResolveResponse;
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `Hydration failed (HTTP ${res.status})`);
+        }
+        return data;
+      },
+      onItemStart: (target) => {
+        setLoadAllState((prev) => ({
+          ...prev,
+          phase: prev.phase === 'idle' ? 'hydrating' : prev.phase,
+          activeTitles: Array.from(new Set([...prev.activeTitles, target.title])).slice(0, 4),
+          itemStatusById: {
+            ...prev.itemStatusById,
+            [target.targetId]: 'loading',
+          },
+        }));
+      },
+      onItemDone: (target, data) => {
+        setResolvedCache((prev) => ({
+          ...prev,
+          [target.primaryEntryId]: {
+            metadata: data.metadata,
+            durationMs: data.durationMs,
+          },
+        }));
+        setResolveErrors((prev) => {
+          if (!(target.primaryEntryId in prev)) return prev;
+          const next = { ...prev };
+          delete next[target.primaryEntryId];
+          return next;
+        });
+
+        const discoveredChapters = data.discoveredChapters ?? [];
+        const currentCatalog = catalogRef.current;
+        const seriesMatch = currentCatalog?.seriesGroups.find((s) => s.id === target.targetId);
+        const entryMatch = currentCatalog?.entries.find((e) => e.id === target.targetId);
+        const baseChapters =
+          hydratedChaptersRef.current[target.editKey] ??
+          (seriesMatch
+            ? buildInitialChaptersForSeries(seriesMatch)
+            : entryMatch
+              ? buildInitialChaptersForEntry(entryMatch)
+              : []);
+
+        const mergedMaterial = mergeHydratedChaptersIntoBase(baseChapters, discoveredChapters);
+        const pulledDelta =
+          mergedMaterial.attachedCount + mergedMaterial.addedCount + mergedMaterial.enrichedCount;
+
+        setHydratedChaptersByKey((prev) => ({
+          ...prev,
+          [target.editKey]: mergedMaterial.chapters,
+        }));
+
+        const existingEdit = sessionEditsRef.current[target.editKey];
+        if (existingEdit?.isDirty) {
+          const regenDraft = buildMangaDotDraftFromMetadata(data.metadata).draft;
+          const draftMerge = mergeDraftWithRegenerated(
+            existingEdit.draft,
+            regenDraft,
+            'fill-missing'
+          );
+          const editChapterMerge = mergeHydratedChaptersIntoBase(
+            existingEdit.chapters,
+            discoveredChapters
+          );
+          if (
+            draftMerge.updatedFields.length > 0 ||
+            editChapterMerge.attachedCount > 0 ||
+            editChapterMerge.addedCount > 0 ||
+            editChapterMerge.enrichedCount > 0
+          ) {
+            setSessionEdits((prev) => ({
+              ...prev,
+              [target.editKey]: {
+                ...existingEdit,
+                draft: draftMerge.draft,
+                chapters: editChapterMerge.chapters,
+              },
+            }));
+            setEditRevisions((prev) => ({
+              ...prev,
+              [target.editKey]: (prev[target.editKey] ?? 0) + 1,
+            }));
+          }
+        }
+
+        setLoadAllState((prev) => {
+          const nextCompleted = prev.completedTargets + 1;
+          const remainingActive = prev.activeTitles.filter((t) => t !== target.title);
+          const stats = scheduler.getStats();
+          const allDone =
+            stats.inFlight <= 1 && stats.highQueued === 0 && stats.lowQueued === 0;
+          return {
+            ...prev,
+            phase: allDone && prev.phase === 'hydrating' ? 'completed' : prev.phase,
+            completedTargets: nextCompleted,
+            chaptersPulled:
+              prev.chaptersPulled +
+              (pulledDelta > 0 ? pulledDelta : discoveredChapters.length),
+            activeTitles: remainingActive,
+            itemStatusById: {
+              ...prev.itemStatusById,
+              [target.targetId]: 'loaded',
+            },
+          };
+        });
+      },
+      onItemError: (target, message) => {
+        setResolveErrors((prev) => ({
+          ...prev,
+          [target.primaryEntryId]: message,
+        }));
+        setLoadAllState((prev) => ({
+          ...prev,
+          failedTargets: prev.failedTargets + 1,
+          activeTitles: prev.activeTitles.filter((t) => t !== target.title),
+          itemStatusById: {
+            ...prev.itemStatusById,
+            [target.targetId]: 'error',
+          },
+          itemErrorById: {
+            ...prev.itemErrorById,
+            [target.targetId]: message,
+          },
+        }));
+      },
+    });
+
+    tieredSchedulerRef.current = scheduler;
+    return scheduler;
+  }, []);
+
+  const handleSeriesEnterViewport = useCallback(
+    (series: ArtistSeriesGroup) => {
+      if (!autoLoadOnSearch) return;
+      const editKey = getSeriesEditKey(series.id);
+      if (resolvedCacheRef.current[series.primaryChapterId] && hydratedChaptersRef.current[editKey]) {
+        return;
+      }
+      const targets = buildLoadAllTargetsForCatalog({
+        viewMode: 'grouped',
+        seriesGroups: [series],
+        entries: [],
+      });
+      if (targets.length === 0) return;
+      const scheduler = ensureTieredHydrationScheduler();
+      scheduler.enqueue(targets[0], 'high');
+    },
+    [autoLoadOnSearch, ensureTieredHydrationScheduler]
+  );
+
+  const runArtistSearch = async (
+    targetQuery: string,
+    targetScope: ArtistSearchScope,
+    options?: { forceRefresh?: boolean }
+  ) => {
     const clean = targetQuery.trim();
     if (clean.length < 2) {
       setSearchError('Enter at least 2 characters for an artist or circle name.');
       return;
     }
 
-    // Cancel any in-flight Load All run for the previous artist
+    // Cancel any in-flight search stream or Load All run for the previous artist
+    searchAbortRef.current?.abort();
+    const searchController = new AbortController();
+    searchAbortRef.current = searchController;
+
     loadAllAbortRef.current?.abort();
     loadAllAbortRef.current = null;
+    tieredSchedulerRef.current?.reset();
     setLoadAllState(createInitialLoadAllState());
     setHydratedChaptersByKey({});
 
@@ -1137,49 +1468,46 @@ export function ArtistCatalogView({
     setSourceConfigs({});
     setRegenNoticeByKey({});
 
-    try {
-      const res = await fetch('/api/artist/works', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: clean, scope: targetScope }),
+    // Sync shared disk curation registry in parallel with search stream
+    let loadedDiskOverrides: ChapterGroupingOverrides = EMPTY_OVERRIDES;
+    const overridesPromise = fetch(`/api/artist/overrides?artist=${encodeURIComponent(clean)}`, {
+      signal: searchController.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((ovData) => {
+        if (ovData?.ok && ovData.overrides) {
+          loadedDiskOverrides = ovData.overrides as ChapterGroupingOverrides;
+          setOverrides(loadedDiskOverrides);
+          if (
+            (loadedDiskOverrides.discardedEntryIds &&
+              loadedDiskOverrides.discardedEntryIds.length > 0) ||
+            (loadedDiskOverrides.seriesCustomizations &&
+              Object.keys(loadedDiskOverrides.seriesCustomizations).length > 0)
+          ) {
+            setOverridesEditedLocally(true);
+          }
+        }
+      })
+      .catch(() => {
+        // ignore
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Artist search failed with status ${res.status}`);
-      }
 
-      const payload = data as ArtistCatalogResponse;
+    const finalizeCatalogPayload = (payload: ArtistCatalogResponse, scheduleTier3: boolean) => {
       setCatalog(payload);
       setOverridesEditedLocally(false);
+      setShowBorderlineReview(
+        Boolean(payload.borderlineLinks?.some((c) => c.status === 'pending'))
+      );
       if (payload.entries.length > 0) {
-        setSelectedId(payload.entries[0].id);
+        setSelectedId((prev) => prev ?? payload.entries[0].id);
       }
-
-      // Sync persisted disk overrides for this artist so UI state matches server compilation
-      fetch(`/api/artist/overrides?artist=${encodeURIComponent(clean)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((ovData) => {
-          if (ovData?.ok && ovData.overrides) {
-            const loaded = ovData.overrides as ChapterGroupingOverrides;
-            setOverrides(loaded);
-            if (
-              (loaded.discardedEntryIds && loaded.discardedEntryIds.length > 0) ||
-              (loaded.seriesCustomizations && Object.keys(loaded.seriesCustomizations).length > 0)
-            ) {
-              setOverridesEditedLocally(true);
-            }
-          }
-        })
-        .catch(() => {
-          // ignore
-        });
 
       const initialGroups =
         payload.seriesGroups && payload.seriesGroups.length > 0
           ? payload.seriesGroups
-          : groupEntriesIntoSeries(payload.entries, EMPTY_OVERRIDES);
+          : groupEntriesIntoSeries(payload.entries, loadedDiskOverrides);
       if (initialGroups.length > 0) {
-        setSelectedSeriesId(initialGroups[0].id);
+        setSelectedSeriesId((prev) => prev ?? initialGroups[0].id);
       }
 
       const histEntry: ArtistHistoryEntry = {
@@ -1197,20 +1525,193 @@ export function ArtistCatalogView({
       ].slice(0, 10);
       persistArtistHistory(nextHistory);
 
-      // Automatically load full metadata and pull chapter material on catalog load when enabled
-      if (autoLoadOnSearch && payload.entries.length > 0) {
-        void runLoadAll({
-          fetchRemainingPages: false,
-          forceReload: false,
-          overrideCatalog: payload,
-          overrideSeriesGroups: initialGroups,
-          overrideViewMode: viewMode,
+      // Phase 5 Tier 3: Schedule low-priority idle background hydration after viewport cards (Tier 2)
+      if (scheduleTier3 && autoLoadOnSearch && payload.entries.length > 0) {
+        const targets = buildLoadAllTargetsForCatalog({
+          viewMode,
+          seriesGroups: initialGroups,
+          entries: payload.entries,
         });
+        if (targets.length > 0) {
+          const scheduler = ensureTieredHydrationScheduler();
+          setLoadAllState((prev) => ({
+            ...prev,
+            phase: 'hydrating',
+            totalTargets: Math.max(prev.totalTargets, targets.length),
+          }));
+          // Enqueue first 6 visible-top items at high priority, rest at low idle priority
+          scheduler.enqueueMany(targets.slice(0, 6), 'high');
+          const enqueueRest = () => {
+            if (!searchController.signal.aborted) {
+              scheduler.enqueueMany(targets.slice(6), 'low');
+            }
+          };
+          if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+            (
+              window as unknown as {
+                requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void;
+              }
+            ).requestIdleCallback(enqueueRest, { timeout: 1200 });
+          } else {
+            setTimeout(enqueueRest, 350);
+          }
+        }
       }
+    };
+
+    try {
+      const res = await fetch('/api/artist/works/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: searchController.signal,
+        body: JSON.stringify({
+          query: clean,
+          scope: targetScope,
+          forceRefresh: Boolean(options?.forceRefresh),
+        }),
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Artist search failed with status ${res.status}`);
+      }
+
+      if (!res.body) {
+        // Fallback for environments without ReadableStream
+        const fallbackRes = await fetch('/api/artist/works', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: searchController.signal,
+          body: JSON.stringify({ query: clean, scope: targetScope }),
+        });
+        const data = await fallbackRes.json();
+        if (!fallbackRes.ok) {
+          throw new Error(data.error || `Artist search failed with status ${fallbackRes.status}`);
+        }
+        finalizeCatalogPayload(data as ArtistCatalogResponse, true);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let receivedAuthoritative = false;
+      const streamedListings: ArtistCatalogListing[] = [];
+      const streamedSourcers = new Map<CatalogSourceName, ArtistSourcerSummary>();
+
+      const handleStreamEvent = (event: ArtistCatalogStreamEvent) => {
+        if (searchController.signal.aborted) return;
+
+        if (event.type === 'snapshot') {
+          setSearching(false);
+          finalizeCatalogPayload(event.catalog, !event.stale);
+          if (!event.stale) {
+            receivedAuthoritative = true;
+          }
+          return;
+        }
+
+        if (event.type === 'listings') {
+          streamedSourcers.set(event.source, event.sourcerSummary);
+          if (event.items.length > 0) {
+            streamedListings.push(...event.items);
+          }
+          // Render progressive preview immediately as soon as the first sourcer returns titles/covers
+          if (!receivedAuthoritative && streamedListings.length > 0) {
+            const compiled = compileCatalog(streamedListings, {
+              queryCreator: clean,
+              overrides: loadedDiskOverrides,
+            });
+            const { entries, seriesGroups: previewSeries, borderlineLinks } = adaptCompiledCatalog(
+              compiled,
+              clean
+            );
+            setSearching(false);
+            startTransition(() => {
+              setCatalog({
+                query: clean,
+                scope: targetScope,
+                detectedAliases: [],
+                entries,
+                totalEntries: entries.length,
+                seriesGroups: previewSeries,
+                borderlineLinks,
+                totalSeriesGroups: previewSeries.length,
+                sourcers: Array.from(streamedSourcers.values()),
+                hasMore: Array.from(streamedSourcers.values()).some((s) => s.hasMore),
+                nextCursors: {},
+                durationMs: event.elapsedMs,
+              });
+            });
+          }
+          return;
+        }
+
+        if (event.type === 'compiled') {
+          receivedAuthoritative = true;
+          setSearching(false);
+          finalizeCatalogPayload(event.catalog, true);
+          return;
+        }
+
+        if (event.type === 'translations') {
+          applyTranslationPatches(event.patches);
+          return;
+        }
+
+        if (event.type === 'done') {
+          setCatalog((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  durationMs: event.durationMs,
+                  timings: event.timings,
+                }
+              : prev
+          );
+          return;
+        }
+
+        if (event.type === 'error') {
+          setSearchError(event.message);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx >= 0) {
+          const line = buffer.slice(0, newlineIdx).trim();
+          buffer = buffer.slice(newlineIdx + 1);
+          if (line) {
+            try {
+              const parsed = JSON.parse(line) as ArtistCatalogStreamEvent;
+              handleStreamEvent(parsed);
+            } catch {
+              // Ignore malformed partial chunk
+            }
+          }
+          newlineIdx = buffer.indexOf('\n');
+        }
+      }
+
+      if (buffer.trim()) {
+        try {
+          handleStreamEvent(JSON.parse(buffer.trim()) as ArtistCatalogStreamEvent);
+        } catch {
+          // ignore
+        }
+      }
+      await overridesPromise;
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
       setSearchError(err instanceof Error ? err.message : 'Unable to search artist catalog.');
     } finally {
-      setSearching(false);
+      if (searchAbortRef.current === searchController) {
+        setSearching(false);
+      }
     }
   };
 
@@ -1277,6 +1778,15 @@ export function ArtistCatalogView({
       mergedSourcers.push(extraSrc);
     }
     const nextSeries = groupEntriesIntoSeries(mergedEntries, activeOverrides);
+    const borderlineById = new Map<string, BorderlineLinkCandidate>();
+    for (const cand of currentCatalog.borderlineLinks ?? []) {
+      borderlineById.set(cand.id, cand);
+    }
+    for (const cand of nextPage.borderlineLinks ?? []) {
+      if (!borderlineById.has(cand.id)) {
+        borderlineById.set(cand.id, cand);
+      }
+    }
 
     return {
       ...currentCatalog,
@@ -1284,6 +1794,7 @@ export function ArtistCatalogView({
       entries: mergedEntries,
       totalEntries: mergedEntries.length,
       seriesGroups: nextSeries,
+      borderlineLinks: Array.from(borderlineById.values()),
       totalSeriesGroups: nextSeries.length,
       sourcers: mergedSourcers,
       hasMore: nextPage.hasMore,
@@ -1323,6 +1834,7 @@ export function ArtistCatalogView({
   const handleStopLoadAll = () => {
     loadAllAbortRef.current?.abort();
     loadAllAbortRef.current = null;
+    tieredSchedulerRef.current?.cancelAll();
     setLoadAllState((prev) => ({
       ...prev,
       phase: prev.phase === 'idle' ? 'idle' : 'cancelled',
@@ -1346,6 +1858,7 @@ export function ArtistCatalogView({
     const forceReload = options?.forceReload === true;
 
     loadAllAbortRef.current?.abort();
+    tieredSchedulerRef.current?.cancelAll();
     const controller = new AbortController();
     loadAllAbortRef.current = controller;
 
@@ -1784,6 +2297,7 @@ export function ArtistCatalogView({
 
     const combinedArray = Array.from(mergedBucket);
     const nextOverrides: ChapterGroupingOverrides = {
+      ...overrides,
       forcedMerges: [...remainingGroups, combinedArray],
       forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
     };
@@ -1870,6 +2384,7 @@ export function ArtistCatalogView({
     const nextForcedSplits = Array.from(new Set([...overrides.forcedSplits, entryId]));
 
     const nextOverrides: ChapterGroupingOverrides = {
+      ...overrides,
       forcedMerges: nextForcedMerges,
       forcedSplits: nextForcedSplits,
     };
@@ -1897,14 +2412,56 @@ export function ArtistCatalogView({
     }
   };
 
+  const handleBorderlineDecision = (
+    candidate: BorderlineLinkCandidate,
+    decision: BorderlineLinkDecision
+  ) => {
+    if (!catalog) return;
+    const nextOverrides = applyBorderlineLinkDecision(overrides, candidate, decision);
+    setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    const scopedIds = Array.from(
+      new Set([
+        ...catalog.entries.map((e) => e.id),
+        candidate.leftEntryId,
+        candidate.rightEntryId,
+      ])
+    );
+    persistArtistOverridesToDisk(catalog.query, nextOverrides, scopedIds);
+  };
+
+  const canOpenBorderlineInMergeWindow = (candidate: BorderlineLinkCandidate): boolean => {
+    const leftSeries = seriesGroups.find((g) =>
+      g.chapters.some((c) => c.entryId === candidate.leftEntryId)
+    );
+    const rightSeries = seriesGroups.find((g) =>
+      g.chapters.some((c) => c.entryId === candidate.rightEntryId)
+    );
+    return Boolean(leftSeries && rightSeries && leftSeries.id !== rightSeries.id);
+  };
+
+  const handleOpenBorderlineInMergeWindow = (candidate: BorderlineLinkCandidate) => {
+    const leftSeries = seriesGroups.find((g) =>
+      g.chapters.some((c) => c.entryId === candidate.leftEntryId)
+    );
+    const rightSeries = seriesGroups.find((g) =>
+      g.chapters.some((c) => c.entryId === candidate.rightEntryId)
+    );
+    if (!leftSeries || !rightSeries || leftSeries.id === rightSeries.id) return;
+    setSelectedMergeSeriesIds([leftSeries.id, rightSeries.id]);
+    setMergeSelectMode(true);
+    setMergeWindowOpen(true);
+  };
+
   const handleResetOverrides = () => {
     if (!catalog) return;
     const currentAnchorId =
       seriesGroups.find((g) => g.id === selectedSeriesId)?.primaryChapterId || selectedId;
 
+    const scopedIds = catalog.entries.map((entry) => entry.id);
     setOverrides(EMPTY_OVERRIDES);
     setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, EMPTY_OVERRIDES);
+    persistArtistOverridesToDisk(catalog.query, EMPTY_OVERRIDES, scopedIds);
     setMergeSelectMode(false);
     setSelectedMergeSeriesIds([]);
 
@@ -2151,7 +2708,7 @@ export function ArtistCatalogView({
 
   const filteredEntries = useMemo(() => {
     if (!catalog) return [];
-    const q = filterText.trim().toLowerCase();
+    const q = deferredFilterText.trim().toLowerCase();
 
     const list = catalog.entries.filter((entry) => {
       const coverage = getEffectiveEntryCoverage(entry);
@@ -2240,13 +2797,13 @@ export function ArtistCatalogView({
     uploadRecords,
     excludedUploads,
     languageFilter,
-    filterText,
+    deferredFilterText,
     sortMode,
     sessionEdits,
   ]);
 
   const filteredSeriesGroups = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
+    const q = deferredFilterText.trim().toLowerCase();
 
     const list = seriesGroups.filter((series) => {
       const coverage = getEffectiveSeriesCoverage(series);
@@ -2355,7 +2912,7 @@ export function ArtistCatalogView({
     uploadRecords,
     excludedUploads,
     languageFilter,
-    filterText,
+    deferredFilterText,
     sortMode,
     sessionEdits,
   ]);
@@ -2993,6 +3550,7 @@ export function ArtistCatalogView({
         headers,
         body: JSON.stringify({
           concurrency: batchConcurrency,
+          chapterConcurrency,
           items: payloadItems,
         }),
       });
@@ -3719,6 +4277,26 @@ export function ArtistCatalogView({
                       </button>
                     )}
 
+                    {borderlineLinks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowBorderlineReview((prev) => !prev)}
+                        title="Review uncertain automatic merges and near-match series links"
+                        className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                          showBorderlineReview
+                            ? 'bg-amber-600 border-amber-600 text-white'
+                            : pendingBorderlineCount > 0
+                              ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55'
+                              : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1E2330]'
+                        }`}
+                      >
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>
+                          Review Links ({pendingBorderlineCount > 0 ? pendingBorderlineCount : borderlineLinks.length})
+                        </span>
+                      </button>
+                    )}
+
                     {discardedEntryCount > 0 && (
                       <button
                         type="button"
@@ -3835,11 +4413,28 @@ export function ArtistCatalogView({
                     onChange={(e) => setBatchConcurrency(Number(e.target.value) || 8)}
                     className="h-7 px-2 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] tabular-nums"
                   >
-                    <option value={8}>8 uploads at once</option>
-                    <option value={6}>6 uploads at once</option>
-                    <option value={4}>4 uploads at once</option>
-                    <option value={2}>2 uploads at once</option>
-                    <option value={1}>1 upload at a time</option>
+                    <option value={8}>8 works at once</option>
+                    <option value={6}>6 works at once</option>
+                    <option value={4}>4 works at once</option>
+                    <option value={2}>2 works at once</option>
+                    <option value={1}>1 work at a time</option>
+                  </select>
+
+                  <select
+                    aria-label="Concurrent chapter download budget"
+                    title="Maximum chapters downloaded concurrently per work"
+                    value={chapterConcurrency}
+                    onChange={(e) => setChapterConcurrency(Number(e.target.value) || 10)}
+                    className="h-7 px-2 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] tabular-nums"
+                  >
+                    <option value={1}>1 ch/work</option>
+                    <option value={2}>2 ch/work</option>
+                    <option value={4}>4 ch/work</option>
+                    <option value={6}>6 ch/work</option>
+                    <option value={8}>8 ch/work</option>
+                    <option value={10}>10 ch/work (default)</option>
+                    <option value={15}>15 ch/work</option>
+                    <option value={20}>20 ch/work</option>
                   </select>
 
                   <button
@@ -3919,6 +4514,17 @@ export function ArtistCatalogView({
             />
           )}
 
+          {/* Borderline Links Review Queue */}
+          {showBorderlineReview && borderlineLinks.length > 0 && (
+            <BorderlineLinksReviewPanel
+              candidates={borderlineLinks}
+              onDecide={handleBorderlineDecision}
+              onOpenInMergeWindow={handleOpenBorderlineInMergeWindow}
+              canOpenInMergeWindow={canOpenBorderlineInMergeWindow}
+              onClose={() => setShowBorderlineReview(false)}
+            />
+          )}
+
           {/* Results Grid or List */}
           {viewMode === 'grouped' ? (
             filteredSeriesGroups.length === 0 ? (
@@ -3932,8 +4538,10 @@ export function ArtistCatalogView({
                 }}
               />
             ) : displayLayout === 'grid' ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
-                {filteredSeriesGroups.map((series) => {
+              <CatalogVirtualizedGrid
+                items={filteredSeriesGroups}
+                getKey={(series) => series.id}
+                renderItem={(series) => {
                   const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
                   const isEdited = Boolean(savedEdit?.isDirty);
                   const displayTitle = getEffectiveSeriesTitle(series);
@@ -3962,259 +4570,37 @@ export function ArtistCatalogView({
                   const isMergeSelected = selectedMergeSeriesIds.includes(series.id);
                   const isBatchSelected = selectedBatchIds.includes(series.id);
                   const isActive = drawerOpen && selectedSeriesId === series.id;
-                  const coverBroken = failedCovers[series.id] && !savedEdit?.localCover;
                   const dateLabel = formatDateRange(series.releaseDate, series.latestReleaseDate);
 
                   return (
-                    <article
-                      key={series.id}
-                      onClick={() => handleSelectSeries(series)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleSelectSeries(series);
-                        }
-                      }}
-                      className={`group flex flex-col bg-white dark:bg-[#12151E] border rounded-lg overflow-hidden transition-colors cursor-pointer ${
-                        isMergeSelected || isBatchSelected || isActive
-                          ? 'border-[#2563EB] dark:border-[#3B82F6] ring-1 ring-[#2563EB]/40'
-                          : isExcluded
-                            ? 'border-rose-300/80 dark:border-rose-900/60 bg-slate-50/70 dark:bg-[#10131B]'
-                            : 'border-slate-200 dark:border-[#242938] hover:border-slate-300 dark:hover:border-[#343C52]'
-                      }`}
-                    >
-                      <div className="relative aspect-[3/4] bg-slate-100 dark:bg-[#0D1017] overflow-hidden">
-                        {displayCover && !coverBroken ? (
-                          <img
-                            src={displayCover}
-                            alt={displayTitle}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setFailedCovers((prev) => ({ ...prev, [series.id]: true }))
-                            }
-                            className={`w-full h-full object-cover transition-all duration-200 ${
-                              isExcluded
-                                ? 'opacity-50 grayscale-[55%]'
-                                : 'group-hover:scale-[1.02]'
-                            }`}
-                          />
-                        ) : (
-                          <div
-                            className={`w-full h-full flex flex-col items-center justify-center gap-1.5 text-slate-400 dark:text-slate-600 p-4 text-center ${
-                              isExcluded ? 'opacity-50' : ''
-                            }`}
-                          >
-                            <ImageOff className="w-6 h-6" />
-                            <span className="text-[11px]">No cover preview</span>
-                          </div>
-                        )}
-
-                        {isExcluded && (
-                          <div
-                            aria-hidden="true"
-                            className="absolute inset-0 bg-slate-950/35 pointer-events-none"
-                          />
-                        )}
-
-                        {(mergeSelectMode || batchSelectMode) && (
-                          <div
-                            className={`absolute top-2 left-2 w-5 h-5 rounded flex items-center justify-center border ${
-                              isMergeSelected || isBatchSelected
-                                ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                                : isExcluded && batchSelectMode
-                                  ? 'bg-rose-950/75 border-rose-400/50 text-rose-300'
-                                  : 'bg-black/60 border-white/60 text-transparent'
-                            }`}
-                          >
-                            {isExcluded && batchSelectMode && !isBatchSelected ? (
-                              <Ban className="w-3 h-3" />
-                            ) : (
-                              <Check className="w-3.5 h-3.5" />
-                            )}
-                          </div>
-                        )}
-
-                        <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
-                          {batchItem && <CardBatchBadge item={batchItem} />}
-                          {badge.state === 'uploaded' && badge.mangaId !== undefined && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-600/95 text-white rounded tabular-nums">
-                              Uploaded #{badge.mangaId}
-                            </span>
-                          )}
-                          {badge.state === 'existing' && badge.mangaId !== undefined && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#2563EB]/95 text-white rounded tabular-nums">
-                              On MangaDot #{badge.mangaId}
-                            </span>
-                          )}
-                          {(chapterCount > 1 || uniqueLanguages.length > 1) && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-950/85 text-slate-100 rounded tabular-nums">
-                              {chapterCount} ch · {uniqueLanguages.join('/')}
-                            </span>
-                          )}
-                          {hasCompilation00 && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-purple-700/95 text-white rounded tabular-nums">
-                              00 · Complete
-                            </span>
-                          )}
-                        </div>
-
-                        {/* On-Cover Merge Icon Button (enters merge selection pre-selecting this series) */}
-                        <button
-                          type="button"
-                          aria-pressed={isMergeSelected}
-                          aria-label={
-                            isMergeSelected
-                              ? `Remove ${displayTitle} from merge selection`
-                              : `Select ${displayTitle} to merge with another series`
-                          }
-                          title={
-                            isMergeSelected
-                              ? 'Selected for merge — click to deselect'
-                              : 'Select series for Merge Window'
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCoverMergeClick(series);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation();
-                            }
-                          }}
-                          className={`absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border backdrop-blur-[2px] transition-colors cursor-pointer ${
-                            isMergeSelected
-                              ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white border-blue-300/70 shadow-xs'
-                              : 'bg-slate-950/75 hover:bg-[#2563EB] text-slate-100 hover:text-white border-white/20 hover:border-blue-300/70 opacity-90 group-hover:opacity-100'
-                          }`}
-                        >
-                          <GitMerge className="w-3 h-3 shrink-0" />
-                          <span>{isMergeSelected ? 'Selected' : 'Merge'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          aria-pressed={isExcluded}
-                          aria-label={
-                            isExcluded
-                              ? `Include ${displayTitle} in MangaDot upload`
-                              : `Exclude ${displayTitle} from MangaDot upload`
-                          }
-                          title={
-                            isExcluded
-                              ? 'Excluded from MangaDot upload — click to include again'
-                              : 'Exclude from MangaDot upload'
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleExcludeSeries(series);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation();
-                            }
-                          }}
-                          className={`absolute bottom-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border backdrop-blur-[2px] transition-colors cursor-pointer ${
-                            isExcluded
-                              ? 'bg-rose-600/95 hover:bg-rose-700 text-white border-rose-400/60 shadow-xs'
-                              : 'bg-slate-950/75 hover:bg-rose-600/95 text-slate-100 hover:text-white border-white/20 hover:border-rose-400/60 opacity-90 group-hover:opacity-100'
-                          }`}
-                        >
-                          <Ban className="w-3 h-3 shrink-0" />
-                          <span>{isExcluded ? 'Excluded' : 'Exclude'}</span>
-                        </button>
-                      </div>
-
-                      <div
-                        className={`p-2.5 flex-1 flex flex-col justify-between gap-2 ${
-                          isExcluded ? 'opacity-75' : ''
-                        }`}
-                      >
-                        <div className="space-y-1">
-                          <h2 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] line-clamp-2 leading-snug group-hover:text-[#2563EB] dark:group-hover:text-[#60A5FA] transition-colors">
-                            {displayTitle}
-                          </h2>
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
-                            {coverage.ready ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
-                                <CheckCircle2 className="w-3 h-3 shrink-0" />
-                                <span>
-                                  {coverage.sourced}/{coverage.total} sourced
-                                </span>
-                              </span>
-                            ) : coverage.sourced > 0 ? (
-                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
-                                <AlertTriangle className="w-3 h-3 shrink-0" />
-                                <span>
-                                  {coverage.sourced}/{coverage.total} sourced
-                                </span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
-                                <AlertTriangle className="w-3 h-3 shrink-0 text-amber-500" />
-                                <span>Needs source URL</span>
-                              </span>
-                            )}
-                            {uniqueLanguages.length > 0 && (
-                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                                · {uniqueLanguages.join('/')}
-                              </span>
-                            )}
-                            {isEdited && (
-                              <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
-                                · Edited
-                              </span>
-                            )}
-                            {loadStatus === 'loading' && (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#2563EB] dark:text-[#60A5FA]">
-                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                                <span>Loading</span>
-                              </span>
-                            )}
-                            {loadStatus === 'loaded' && (
-                              <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                                · Loaded
-                              </span>
-                            )}
-                          </div>
-                          {missingReport?.hasMissing && (
-                            <div
-                              title={missingReport.items
-                                .map((i) => `${i.label}: ${i.detail}`)
-                                .join('\n')}
-                              className="flex items-start gap-1 text-[11px] leading-snug text-[#B45309] dark:text-[#FBBF24]"
-                            >
-                              <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
-                              <span className="line-clamp-2">
-                                Missing: {missingReport.items.map((i) => i.label).join(' · ')}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="pt-1.5 border-t border-slate-100 dark:border-[#1E2330] flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                            {dateLabel || series.languages[0] || 'Undated'}
-                          </span>
-                          {isExcluded ? (
-                            <span className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400 whitespace-nowrap shrink-0">
-                              <Ban className="w-3 h-3" />
-                              <span>Excluded</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-[#60A5FA] whitespace-nowrap shrink-0">
-                              <Upload className="w-3 h-3" />
-                              <span>{badge.mangaId !== undefined ? 'Add Ch.' : 'Upload'}</span>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </article>
+                    <CatalogSeriesCard
+                      series={series}
+                      displayTitle={displayTitle}
+                      displayCover={displayCover}
+                      dateLabel={dateLabel}
+                      coverage={coverage}
+                      chapterCount={chapterCount}
+                      uniqueLanguages={uniqueLanguages}
+                      hasCompilation00={hasCompilation00}
+                      isEdited={isEdited}
+                      loadStatus={loadStatus}
+                      missingReport={missingReport}
+                      badge={badge}
+                      batchItem={batchItem}
+                      isExcluded={isExcluded}
+                      isMergeSelected={isMergeSelected}
+                      isBatchSelected={isBatchSelected}
+                      isActive={isActive}
+                      mergeSelectMode={mergeSelectMode}
+                      batchSelectMode={batchSelectMode}
+                      onSelect={handleSelectSeries}
+                      onCoverMergeClick={handleCoverMergeClick}
+                      onToggleExclude={handleToggleExcludeSeries}
+                      onEnterViewport={handleSeriesEnterViewport}
+                    />
                   );
-                })}
-              </div>
+                }}
+              />
             ) : (
               <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg divide-y divide-slate-100 dark:divide-[#1E2330]">
                 {filteredSeriesGroups.map((series) => {

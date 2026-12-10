@@ -1,5 +1,7 @@
 import type {
   ArtistSeriesGroup,
+  BorderlineLinkCandidate,
+  BorderlineLinkDecision,
   ChapterGroupingOverrides,
   ResolvedChapterItem,
   SeriesCustomizationOverride,
@@ -34,7 +36,11 @@ export interface MergeSeriesLane {
   baseTitle: string;
   customTitle: string;
   disposition: MergeSeriesDisposition;
+  /** Default cover URL present when the Merge Window opened */
+  initialCoverUrl: string | null;
   selectedCoverUrl: string | null;
+  /** True ONLY when the user explicitly picks a cover different from initialCoverUrl */
+  coverModified: boolean;
   releaseDate: string | null;
   latestReleaseDate: string | null;
   chapters: MergeChapterItem[];
@@ -50,6 +56,104 @@ export interface MergePlanImpactSummary {
   validationMessage?: string;
 }
 
+/**
+ * Computes a deterministic, order-independent key from a set of member entry IDs.
+ * Short sets are human-readable (`set:a|b`); large sets are hashed with FNV-1a so keys stay compact.
+ */
+export function buildMemberSetKey(entryIds: string[]): string {
+  const sorted = Array.from(
+    new Set(entryIds.map((id) => id.trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+  if (sorted.length === 0) return 'set:empty';
+  const joined = sorted.join('|');
+  if (joined.length <= 160) {
+    return `set:${joined}`;
+  }
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < joined.length; i += 1) {
+    hash ^= joined.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const hex = (hash >>> 0).toString(16).padStart(8, '0');
+  return `set:${sorted[0].slice(0, 60)}#${sorted.length}:${hex}`;
+}
+
+/**
+ * Deterministic pair key for borderline link review candidates.
+ */
+export function buildBorderlinePairId(leftId: string, rightId: string): string {
+  const [a, b] = [leftId.trim(), rightId.trim()].sort((x, y) => x.localeCompare(y));
+  return `pair:${a}::${b}`;
+}
+
+/**
+ * Deterministically resolves the best matching SeriesCustomizationOverride for a group of member IDs:
+ * 1. Exact member-set match wins immediately.
+ * 2. Otherwise, ranks candidates by highest overlap count, then highest Jaccard/coverage ratio,
+ *    then newest `updatedAt`, then deterministic key sort.
+ * Handles both modern `memberIds`-backed entries and legacy single-entryId keys, so reordering
+ * or discarding an anchor chapter never orphans customizations and regrouped collisions are deterministic.
+ */
+export function resolveSeriesCustomization(
+  groupEntryIds: string[],
+  seriesCustomizations?: Record<string, SeriesCustomizationOverride>
+): SeriesCustomizationOverride | undefined {
+  if (!seriesCustomizations || groupEntryIds.length === 0) return undefined;
+  const entries = Object.entries(seriesCustomizations);
+  if (entries.length === 0) return undefined;
+
+  const groupSet = new Set(groupEntryIds);
+  const exactKey = buildMemberSetKey(groupEntryIds);
+  if (seriesCustomizations[exactKey]) {
+    return seriesCustomizations[exactKey];
+  }
+
+  let best: {
+    key: string;
+    custom: SeriesCustomizationOverride;
+    overlapCount: number;
+    jaccard: number;
+    updatedAt: string;
+  } | null = null;
+
+  for (const [key, custom] of entries) {
+    if (!custom) continue;
+    const members =
+      Array.isArray(custom.memberIds) && custom.memberIds.length > 0
+        ? custom.memberIds
+        : key.startsWith('set:')
+          ? key.slice(4).split('|').filter(Boolean)
+          : [key];
+
+    let overlapCount = 0;
+    for (const id of members) {
+      if (groupSet.has(id)) overlapCount += 1;
+    }
+    if (overlapCount === 0) continue;
+
+    const unionSize = groupSet.size + members.length - overlapCount;
+    const jaccard = unionSize > 0 ? overlapCount / unionSize : 0;
+    const updatedAt = custom.updatedAt ?? '';
+
+    if (
+      !best ||
+      overlapCount > best.overlapCount ||
+      (overlapCount === best.overlapCount && jaccard > best.jaccard) ||
+      (overlapCount === best.overlapCount &&
+        jaccard === best.jaccard &&
+        updatedAt > best.updatedAt) ||
+      (overlapCount === best.overlapCount &&
+        jaccard === best.jaccard &&
+        updatedAt === best.updatedAt &&
+        key.localeCompare(best.key) < 0)
+    ) {
+      best = { key, custom, overlapCount, jaccard, updatedAt };
+    }
+  }
+
+  return best?.custom;
+}
+
 function getChapterDisplayNumber(ch: ResolvedChapterItem): string {
   if (ch.chapterKind === 'compilation' && ch.selectedForCh00) return '00';
   if (ch.chapterNumberText && ch.chapterNumberText.trim()) return ch.chapterNumberText.trim();
@@ -61,11 +165,6 @@ function getChapterDisplayNumber(ch: ResolvedChapterItem): string {
 
 /**
  * Builds the initial interactive lane state for the Series Merge Window from the selected series.
- * Default posture: first selected series is marked 'keep'; remaining series start as 'keep' too
- * when multiple series are selected, OR if the user wants to merge & delete they can toggle any
- * lane to 'delete' in one click. To make the most common merge-into-one workflow effortless while
- * supporting multi-series reorganization, we default the first series to 'keep' and additional
- * series to 'keep' as well unless toggled to 'delete'.
  */
 export function buildInitialMergeLanes(
   selectedSeries: ArtistSeriesGroup[],
@@ -120,7 +219,9 @@ export function buildInitialMergeLanes(
       baseTitle: series.baseTitle,
       customTitle: series.baseTitle,
       disposition: 'keep',
+      initialCoverUrl: seriesCover,
       selectedCoverUrl: seriesCover,
+      coverModified: false,
       releaseDate: series.releaseDate,
       latestReleaseDate: series.latestReleaseDate,
       chapters,
@@ -230,7 +331,6 @@ export function sortLaneChapters(
   return lanes.map((lane) => {
     if (lane.id !== laneId) return lane;
     const sorted = [...lane.chapters].sort((a, b) => {
-      // Keep 00 Complete Edition compilations cleanly pinned at the top in chapter-number mode
       if (mode === 'chapter-number') {
         const na = parseSortableChapterNum(a.chapterNumber);
         const nb = parseSortableChapterNum(b.chapterNumber);
@@ -248,7 +348,6 @@ export function sortLaneChapters(
         return parseSortableChapterNum(a.chapterNumber) - parseSortableChapterNum(b.chapterNumber);
       }
 
-      // chronological-desc (newest first, missing dates at the end)
       const da = a.releaseDate || '';
       const db = b.releaseDate || '';
       if (da && !db) return -1;
@@ -339,12 +438,11 @@ export function computeMergeImpactSummary(lanes: MergeSeriesLane[]): MergePlanIm
 }
 
 /**
- * Compiles confirmed Merge Window lanes into updated disk-persistable ChapterGroupingOverrides:
- * - Kept lanes with >= 2 chapters become explicit forcedMerges; kept 1-chapter lanes become forcedSplits
- *   so they don't accidentally re-merge with sibling lanes on the next pass.
- * - Remaining chapters inside 'delete' lanes are added to `discardedEntryIds`.
- * - Each kept lane's chosen cover, chapter order, custom title, and chapter numbers are saved in
- *   `seriesCustomizations` keyed by its first (anchor) chapter entryId.
+ * Compiles confirmed Merge Window lanes into updated persistable ChapterGroupingOverrides:
+ * - Only persists `coverUrl` when the user explicitly picked a concrete non-empty cover that differs
+ *   from `initialCoverUrl` (never pins `coverUrl: null`, so newly discovered covers are never blocked).
+ * - Keys each kept series customization by its stable member-set key (`buildMemberSetKey(laneEntryIds)`)
+ *   and stores `memberIds` so reordering or discarding an anchor chapter never orphans customizations.
  */
 export function applyMergeWindowPlan(
   currentOverrides: ChapterGroupingOverrides,
@@ -366,7 +464,7 @@ export function applyMergeWindowPlan(
     }
   }
 
-  // Strip participating entries from any older forcedMerges, forcedSplits, and seriesCustomizations
+  // Strip participating entries from any older forcedMerges & forcedSplits
   const remainingForcedMerges: string[][] = [];
   for (const group of currentOverrides.forcedMerges) {
     const filtered = group.filter((id) => !participatingEntryIds.has(id));
@@ -383,13 +481,32 @@ export function applyMergeWindowPlan(
     (currentOverrides.discardedEntryIds ?? []).filter((id) => !participatingEntryIds.has(id))
   );
 
+  // Prune participating entry IDs cleanly from older customizations; re-key surviving partial ones
   const nextCustomizations: Record<string, SeriesCustomizationOverride> = {};
   for (const [key, val] of Object.entries(currentOverrides.seriesCustomizations ?? {})) {
-    if (!participatingEntryIds.has(key)) {
+    if (!val) continue;
+    const existingMembers =
+      Array.isArray(val.memberIds) && val.memberIds.length > 0
+        ? val.memberIds
+        : key.startsWith('set:')
+          ? key.slice(4).split('|').filter(Boolean)
+          : [key];
+
+    const survivingMembers = existingMembers.filter((id) => !participatingEntryIds.has(id));
+    if (survivingMembers.length === 0) continue;
+
+    if (survivingMembers.length === existingMembers.length) {
       nextCustomizations[key] = val;
+    } else {
+      const nextKey = buildMemberSetKey(survivingMembers);
+      nextCustomizations[nextKey] = {
+        ...val,
+        memberIds: survivingMembers,
+      };
     }
   }
 
+  const nowIso = new Date().toISOString();
   let primaryAnchorEntryId: string | null = null;
   let discardedCount = 0;
 
@@ -402,7 +519,6 @@ export function applyMergeWindowPlan(
       continue;
     }
 
-    // Kept lane
     const laneEntryIds = lane.chapters.map((c) => c.entryId);
     if (laneEntryIds.length === 0) continue;
 
@@ -413,7 +529,6 @@ export function applyMergeWindowPlan(
     if (laneEntryIds.length >= 2) {
       remainingForcedMerges.push(laneEntryIds);
     } else if (laneEntryIds.length === 1) {
-      // Isolate single-chapter kept lane so automatic grouping doesn't re-absorb it
       nextForcedSplits.add(laneEntryIds[0]);
     }
 
@@ -425,16 +540,28 @@ export function applyMergeWindowPlan(
       }
     }
 
+    // Bug fix #1: ONLY persist coverUrl if user explicitly chose a concrete cover differing from default
+    const explicitCover =
+      lane.coverModified &&
+      typeof lane.selectedCoverUrl === 'string' &&
+      lane.selectedCoverUrl.trim().length > 0 &&
+      lane.selectedCoverUrl.trim() !== (lane.initialCoverUrl ?? '').trim()
+        ? lane.selectedCoverUrl.trim()
+        : undefined;
+
     const custom: SeriesCustomizationOverride = {
-      chapterOrder: laneEntryIds,
+      memberIds: [...laneEntryIds],
+      chapterOrder: [...laneEntryIds],
       ...(Object.keys(chapterNumbers).length > 0 ? { chapterNumbers } : {}),
-      ...(lane.selectedCoverUrl !== undefined ? { coverUrl: lane.selectedCoverUrl } : {}),
+      ...(explicitCover ? { coverUrl: explicitCover } : {}),
       ...(lane.customTitle.trim() && lane.customTitle.trim() !== lane.baseTitle
         ? { title: lane.customTitle.trim() }
         : {}),
+      updatedAt: nowIso,
     };
 
-    nextCustomizations[laneEntryIds[0]] = custom;
+    const stableKey = buildMemberSetKey(laneEntryIds);
+    nextCustomizations[stableKey] = custom;
   }
 
   const nextOverrides: ChapterGroupingOverrides = {
@@ -444,12 +571,74 @@ export function applyMergeWindowPlan(
     ...(Object.keys(nextCustomizations).length > 0
       ? { seriesCustomizations: nextCustomizations }
       : {}),
+    ...(currentOverrides.borderlineDecisions &&
+    Object.keys(currentOverrides.borderlineDecisions).length > 0
+      ? { borderlineDecisions: { ...currentOverrides.borderlineDecisions } }
+      : {}),
   };
 
   return {
     nextOverrides,
     primaryAnchorEntryId,
     discardedCount,
+  };
+}
+
+/**
+ * Applies a user review decision ('confirmed' or 'rejected') for a borderline link candidate:
+ * - 'confirmed' merges left & right into forcedMerges and removes them from forcedSplits.
+ * - 'rejected' ensures left & right are separated (removes any shared forcedMerge and adds rightEntryId to forcedSplits).
+ * Always persists the decision in `borderlineDecisions` so the queue never re-prompts for it.
+ */
+export function applyBorderlineLinkDecision(
+  currentOverrides: ChapterGroupingOverrides,
+  candidate: Pick<BorderlineLinkCandidate, 'id' | 'leftEntryId' | 'rightEntryId'>,
+  decision: BorderlineLinkDecision
+): ChapterGroupingOverrides {
+  const left = candidate.leftEntryId.trim();
+  const right = candidate.rightEntryId.trim();
+
+  const nextDecisions: Record<string, BorderlineLinkDecision> = {
+    ...(currentOverrides.borderlineDecisions ?? {}),
+    [candidate.id]: decision,
+  };
+
+  let nextForcedMerges = currentOverrides.forcedMerges.map((g) => [...g]);
+  let nextForcedSplits = [...currentOverrides.forcedSplits];
+
+  if (decision === 'confirmed') {
+    const mergedBucket = new Set<string>([left, right]);
+    const unaffected: string[][] = [];
+    for (const grp of nextForcedMerges) {
+      if (grp.includes(left) || grp.includes(right)) {
+        grp.forEach((id) => mergedBucket.add(id));
+      } else {
+        unaffected.push(grp);
+      }
+    }
+    nextForcedMerges = [...unaffected, Array.from(mergedBucket)];
+    nextForcedSplits = nextForcedSplits.filter((id) => id !== left && id !== right);
+  } else {
+    // Rejected: split any forced merge containing both, and isolate rightEntryId in forcedSplits
+    nextForcedMerges = nextForcedMerges
+      .map((grp) => (grp.includes(left) && grp.includes(right) ? grp.filter((id) => id !== right) : grp))
+      .filter((grp) => grp.length >= 2);
+    if (!nextForcedSplits.includes(right)) {
+      nextForcedSplits.push(right);
+    }
+  }
+
+  return {
+    forcedMerges: nextForcedMerges,
+    forcedSplits: nextForcedSplits,
+    ...(currentOverrides.discardedEntryIds?.length
+      ? { discardedEntryIds: [...currentOverrides.discardedEntryIds] }
+      : {}),
+    ...(currentOverrides.seriesCustomizations &&
+    Object.keys(currentOverrides.seriesCustomizations).length > 0
+      ? { seriesCustomizations: { ...currentOverrides.seriesCustomizations } }
+      : {}),
+    borderlineDecisions: nextDecisions,
   };
 }
 
@@ -474,6 +663,10 @@ export function restoreDiscardedEntries(
     ...(currentOverrides.seriesCustomizations &&
     Object.keys(currentOverrides.seriesCustomizations).length > 0
       ? { seriesCustomizations: currentOverrides.seriesCustomizations }
+      : {}),
+    ...(currentOverrides.borderlineDecisions &&
+    Object.keys(currentOverrides.borderlineDecisions).length > 0
+      ? { borderlineDecisions: { ...currentOverrides.borderlineDecisions } }
       : {}),
   };
 }

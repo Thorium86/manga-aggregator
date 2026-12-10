@@ -177,6 +177,78 @@ export function extractExplicitSourcesForSeries(series: ArtistSeriesGroup): {
   };
 }
 
+export interface MinimalSourceSelectionContext {
+  explicitSources: ExplicitSourceMap;
+  extraChapterUrls: string[];
+  hasCover: boolean;
+  tagCount: number;
+  hasDescription?: boolean;
+  /** When true, bypasses narrowing and queries all 5 metadata sources. */
+  queryAllSources?: boolean;
+}
+
+/**
+ * Selects ONLY the metadata sources needed to fill missing fields for a work instead of
+ * fanning out to all 5 sourcers on every hydration request (Phase 5).
+ */
+export function selectMinimalSourcesForTarget(
+  ctx: MinimalSourceSelectionContext
+): CatalogSourceName[] {
+  if (ctx.queryAllSources) {
+    return [...ALL_METADATA_SOURCES];
+  }
+
+  const chosen = new Set<CatalogSourceName>();
+  const { explicitSources, extraChapterUrls, hasCover, tagCount, hasDescription = false } = ctx;
+
+  // 1. Always prioritize DLsite when an explicit code/URL exists (best synopsis, cover, tags)
+  if (explicitSources.dlsite) {
+    chosen.add('dlsite');
+  }
+
+  // 2. If description or cover is missing and we have no DLsite ID, check MangaUpdates if known,
+  //    otherwise include DLsite + E-Hentai for discovery.
+  if (!hasDescription && !explicitSources.dlsite) {
+    chosen.add('dlsite');
+    if (explicitSources.mangaupdates) {
+      chosen.add('mangaupdates');
+    }
+  }
+
+  // 3. If explicit E-Hentai / nhentai URLs exist and tags, cover, or acquirable chapter material need enrichment,
+  //    query only the specific gallery provider(s) already matched (or both when nothing acquirable is attached).
+  const needsTagsOrCover = !hasCover || tagCount < 3;
+  const needsChapterMaterial = extraChapterUrls.length === 0;
+
+  if (explicitSources['e-hentai'] && (needsTagsOrCover || !explicitSources.dlsite)) {
+    chosen.add('e-hentai');
+  }
+  if (explicitSources.nhentai && (needsTagsOrCover || (!explicitSources.dlsite && !explicitSources['e-hentai']))) {
+    chosen.add('nhentai');
+  }
+
+  if (needsChapterMaterial && !explicitSources['e-hentai'] && !explicitSources.nhentai) {
+    chosen.add('e-hentai');
+    chosen.add('nhentai');
+  }
+
+  // 4. Only include MangaUpdates / MangaDex when explicitly linked AND still missing tags/cover/description
+  if (explicitSources.mangaupdates && (!hasDescription || !hasCover)) {
+    chosen.add('mangaupdates');
+  }
+  if (explicitSources.mangadex && !hasCover && !explicitSources.dlsite) {
+    chosen.add('mangadex');
+  }
+
+  if (chosen.size === 0) {
+    // Fallback to the first explicit source or DLsite
+    const firstExplicit = ALL_METADATA_SOURCES.find((src) => Boolean(explicitSources[src]));
+    chosen.add(firstExplicit ?? 'dlsite');
+  }
+
+  return ALL_METADATA_SOURCES.filter((src) => chosen.has(src));
+}
+
 /**
  * Builds the ordered list of Load All hydration & material-pull targets for the current catalog view.
  */
@@ -186,8 +258,16 @@ export function buildLoadAllTargetsForCatalog(params: {
   entries: ArtistCatalogEntry[];
   alreadyLoadedIds?: Set<string>;
   forceReload?: boolean;
+  queryAllSources?: boolean;
 }): CatalogLoadAllTarget[] {
-  const { viewMode, seriesGroups, entries, alreadyLoadedIds, forceReload = false } = params;
+  const {
+    viewMode,
+    seriesGroups,
+    entries,
+    alreadyLoadedIds,
+    forceReload = false,
+    queryAllSources = false,
+  } = params;
   const targets: CatalogLoadAllTarget[] = [];
 
   if (viewMode === 'grouped') {
@@ -196,6 +276,15 @@ export function buildLoadAllTargetsForCatalog(params: {
       const { primaryEntry, explicitSources, extraChapterUrls } =
         extractExplicitSourcesForSeries(series);
       if (!primaryEntry) continue;
+
+      const enabledSources = selectMinimalSourcesForTarget({
+        explicitSources,
+        extraChapterUrls,
+        hasCover: Boolean(series.coverUrl || primaryEntry.coverUrl),
+        tagCount: series.mergedTags.length,
+        hasDescription: false,
+        queryAllSources,
+      });
 
       targets.push({
         targetId: series.id,
@@ -206,7 +295,7 @@ export function buildLoadAllTargetsForCatalog(params: {
         query: primaryEntry.resolveInput || series.baseTitle || primaryEntry.displayTitle,
         artist: series.creators.artists[0] || primaryEntry.creators.artists[0],
         circle: series.creators.circle || primaryEntry.creators.circle,
-        enabledSources: [...ALL_METADATA_SOURCES],
+        enabledSources,
         explicitSources,
         extraChapterUrls,
       });
@@ -217,6 +306,15 @@ export function buildLoadAllTargetsForCatalog(params: {
   for (const entry of entries) {
     if (!forceReload && alreadyLoadedIds?.has(entry.id)) continue;
     const { explicitSources, extraChapterUrls } = extractExplicitSourcesForEntry(entry);
+    const enabledSources = selectMinimalSourcesForTarget({
+      explicitSources,
+      extraChapterUrls,
+      hasCover: Boolean(entry.coverUrl),
+      tagCount: entry.previewTags.length,
+      hasDescription: false,
+      queryAllSources,
+    });
+
     targets.push({
       targetId: entry.id,
       editKey: `entry:${entry.id}`,
@@ -226,7 +324,7 @@ export function buildLoadAllTargetsForCatalog(params: {
       query: entry.resolveInput || entry.displayTitle,
       artist: entry.creators.artists[0],
       circle: entry.creators.circle,
-      enabledSources: [...ALL_METADATA_SOURCES],
+      enabledSources,
       explicitSources,
       extraChapterUrls,
     });
@@ -428,4 +526,215 @@ export async function runCatalogLoadAllQueue<TResult>(params: {
     failed,
     cancelled: Boolean(signal?.aborted),
   };
+}
+
+export type HydrationPriority = 'high' | 'low';
+
+export interface TieredHydrationOptions<TResult> {
+  concurrency?: number;
+  executeTarget: (target: CatalogLoadAllTarget, signal: AbortSignal) => Promise<TResult>;
+  onItemStart?: (target: CatalogLoadAllTarget, priority: HydrationPriority) => void;
+  onItemDone?: (target: CatalogLoadAllTarget, result: TResult, priority: HydrationPriority) => void;
+  onItemError?: (target: CatalogLoadAllTarget, message: string, priority: HydrationPriority) => void;
+}
+
+/**
+ * Phase 5 Tiered Hydration Scheduler:
+ * - Tier 2 (`priority: 'high'`): Viewport-visible cards and drawer-opened works preempt queued background tasks.
+ * - Tier 3 (`priority: 'low'`): Optional idle background hydration that pauses on user interaction
+ *   and skips already-hydrated or in-flight targets.
+ */
+export class TieredHydrationScheduler<TResult> {
+  private readonly concurrency: number;
+  private readonly executeTarget: TieredHydrationOptions<TResult>['executeTarget'];
+  private readonly onItemStart?: TieredHydrationOptions<TResult>['onItemStart'];
+  private readonly onItemDone?: TieredHydrationOptions<TResult>['onItemDone'];
+  private readonly onItemError?: TieredHydrationOptions<TResult>['onItemError'];
+
+  private highQueue: CatalogLoadAllTarget[] = [];
+  private lowQueue: CatalogLoadAllTarget[] = [];
+  private queuedIds = new Set<string>();
+  private inFlightIds = new Set<string>();
+  private completedIds = new Set<string>();
+  private activeCount = 0;
+  private backgroundPaused = false;
+  private controller = new AbortController();
+  private idleResolvers: Array<() => void> = [];
+
+  constructor(options: TieredHydrationOptions<TResult>) {
+    this.concurrency = Math.max(
+      1,
+      Math.min(MAX_LOAD_ALL_CONCURRENCY, Math.floor(options.concurrency ?? DEFAULT_LOAD_ALL_CONCURRENCY))
+    );
+    this.executeTarget = options.executeTarget;
+    this.onItemStart = options.onItemStart;
+    this.onItemDone = options.onItemDone;
+    this.onItemError = options.onItemError;
+  }
+
+  public markCompleted(targetId: string): void {
+    this.completedIds.add(targetId);
+  }
+
+  public isCompleted(targetId: string): boolean {
+    return this.completedIds.has(targetId);
+  }
+
+  public isBackgroundPaused(): boolean {
+    return this.backgroundPaused;
+  }
+
+  public pauseBackground(): void {
+    this.backgroundPaused = true;
+  }
+
+  public resumeBackground(): void {
+    if (!this.backgroundPaused) return;
+    this.backgroundPaused = false;
+    this.pump();
+  }
+
+  public enqueue(target: CatalogLoadAllTarget, priority: HydrationPriority = 'low'): boolean {
+    if (this.completedIds.has(target.targetId) || this.inFlightIds.has(target.targetId)) {
+      return false;
+    }
+
+    if (this.queuedIds.has(target.targetId)) {
+      // Promote from low queue to high queue when a card enters viewport or opens
+      if (priority === 'high') {
+        const lowIdx = this.lowQueue.findIndex((t) => t.targetId === target.targetId);
+        if (lowIdx >= 0) {
+          const [promoted] = this.lowQueue.splice(lowIdx, 1);
+          this.highQueue.push(promoted);
+          this.pump();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    this.queuedIds.add(target.targetId);
+    if (priority === 'high') {
+      this.highQueue.push(target);
+    } else {
+      this.lowQueue.push(target);
+    }
+    this.pump();
+    return true;
+  }
+
+  public enqueueMany(targets: CatalogLoadAllTarget[], priority: HydrationPriority = 'low'): number {
+    let added = 0;
+    for (const target of targets) {
+      if (this.enqueue(target, priority)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
+  public cancelAll(): void {
+    this.controller.abort();
+    this.controller = new AbortController();
+    this.highQueue = [];
+    this.lowQueue = [];
+    this.queuedIds.clear();
+    this.inFlightIds.clear();
+    this.activeCount = 0;
+    this.resolveIdleWaiters();
+  }
+
+  public reset(): void {
+    this.cancelAll();
+    this.completedIds.clear();
+    this.backgroundPaused = false;
+  }
+
+  public getStats(): {
+    highQueued: number;
+    lowQueued: number;
+    inFlight: number;
+    completed: number;
+    backgroundPaused: boolean;
+  } {
+    return {
+      highQueued: this.highQueue.length,
+      lowQueued: this.lowQueue.length,
+      inFlight: this.activeCount,
+      completed: this.completedIds.size,
+      backgroundPaused: this.backgroundPaused,
+    };
+  }
+
+  public waitUntilIdle(): Promise<void> {
+    const hasRunnable =
+      this.activeCount > 0 ||
+      this.highQueue.length > 0 ||
+      (!this.backgroundPaused && this.lowQueue.length > 0);
+    if (!hasRunnable) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.idleResolvers.push(resolve);
+    });
+  }
+
+  private resolveIdleWaiters(): void {
+    const hasRunnable =
+      this.activeCount > 0 ||
+      this.highQueue.length > 0 ||
+      (!this.backgroundPaused && this.lowQueue.length > 0);
+    if (hasRunnable) return;
+    const waiters = this.idleResolvers.splice(0, this.idleResolvers.length);
+    for (const resolve of waiters) resolve();
+  }
+
+  private nextTask(): { target: CatalogLoadAllTarget; priority: HydrationPriority } | null {
+    if (this.highQueue.length > 0) {
+      return { target: this.highQueue.shift()!, priority: 'high' };
+    }
+    if (!this.backgroundPaused && this.lowQueue.length > 0) {
+      return { target: this.lowQueue.shift()!, priority: 'low' };
+    }
+    return null;
+  }
+
+  private pump(): void {
+    while (this.activeCount < this.concurrency) {
+      const next = this.nextTask();
+      if (!next) break;
+      const { target, priority } = next;
+      this.queuedIds.delete(target.targetId);
+      if (this.completedIds.has(target.targetId) || this.inFlightIds.has(target.targetId)) {
+        continue;
+      }
+
+      this.inFlightIds.add(target.targetId);
+      this.activeCount += 1;
+      const runSignal = this.controller.signal;
+      this.onItemStart?.(target, priority);
+
+      void (async () => {
+        try {
+          const result = await this.executeTarget(target, runSignal);
+          if (runSignal.aborted) return;
+          this.completedIds.add(target.targetId);
+          this.onItemDone?.(target, result, priority);
+        } catch (err) {
+          if (runSignal.aborted) return;
+          const isAbortErr =
+            err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
+          if (isAbortErr) return;
+          const message = err instanceof Error ? err.message : String(err);
+          this.onItemError?.(target, message, priority);
+        } finally {
+          this.inFlightIds.delete(target.targetId);
+          if (!runSignal.aborted) {
+            this.activeCount = Math.max(0, this.activeCount - 1);
+            this.pump();
+            this.resolveIdleWaiters();
+          }
+        }
+      })();
+    }
+    this.resolveIdleWaiters();
+  }
 }

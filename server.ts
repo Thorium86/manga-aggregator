@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import compression from 'compression';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -36,7 +37,10 @@ import {
   parseAcquisitionInput,
 } from './src/modules/pipeline/AcquisitionEngine.ts';
 import { ChapterAutoFinder } from './src/modules/pipeline/ChapterAutoFinder.ts';
-import { PipelineOrchestrator } from './src/modules/pipeline/PipelineOrchestrator.ts';
+import {
+  PipelineOrchestrator,
+  clampChapterConcurrency,
+} from './src/modules/pipeline/PipelineOrchestrator.ts';
 import {
   CatalogBatchManager,
   DEFAULT_CATALOG_BATCH_CONCURRENCY,
@@ -44,6 +48,8 @@ import {
   MAX_CATALOG_BATCH_ITEMS,
   type CatalogBatchItemInput,
 } from './src/modules/pipeline/CatalogBatchManager.ts';
+import { sharedAliasBridgeStore } from './src/modules/cache/AliasBridgeStore.ts';
+import { sharedResponseCache } from './src/modules/cache/PersistentResponseCache.ts';
 import { ALL_METADATA_SOURCES } from './src/modules/pipeline/SelectiveRegenerator.ts';
 import {
   loadArtistOverrides,
@@ -80,7 +86,14 @@ const artistCatalogAggregator = new ArtistCatalogAggregator(
   ehentaiSourcer,
   mangaUpdatesSourcer,
   nhentaiSourcer,
-  mangaDexSourcer
+  mangaDexSourcer,
+  undefined,
+  undefined,
+  {
+    aliasBridgeStore: sharedAliasBridgeStore,
+    responseCache: sharedResponseCache,
+    enableTimingLogs: true,
+  }
 );
 const master = new MasterClient(parser);
 master.registerSourcer(dlsiteSourcer);
@@ -162,6 +175,21 @@ function extractUploadTokenHeader(req: Request): string | undefined | null {
 
 async function startServer() {
   const app = express();
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.path === '/api/artist/works/stream') return false;
+        const contentType = String(res.getHeader('Content-Type') || '');
+        if (
+          contentType.includes('application/x-ndjson') ||
+          contentType.includes('text/event-stream')
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/info', (_req: Request, res: Response) => {
@@ -440,17 +468,17 @@ async function startServer() {
     }
   });
 
-  app.post('/api/artist/works', async (req: Request, res: Response) => {
+  const parseArtistWorksRequest = (req: Request) => {
     const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
     if (rawQuery.length < 2 || rawQuery.length > 120) {
-      res.status(400).json({
+      return {
         error: 'Artist or circle name must be between 2 and 120 characters.',
-      });
-      return;
+      } as const;
     }
 
     const scope: ArtistSearchScope = req.body?.scope === 'circle' ? 'circle' : 'artist';
     const isLoadMore = req.body?.isLoadMore === true;
+    const forceRefresh = req.body?.forceRefresh === true;
 
     const rawPage = req.body?.dlsitePage !== undefined ? Number(req.body.dlsitePage) : undefined;
     const dlsitePage =
@@ -504,10 +532,12 @@ async function startServer() {
 
     const recordFixture = req.body?.recordFixture === true || req.query.record === '1';
 
-    try {
-      const catalog = await artistCatalogAggregator.searchArtistWorks(rawQuery, {
+    return {
+      rawQuery,
+      options: {
         scope,
         isLoadMore,
+        forceRefresh,
         dlsitePage,
         ehNext,
         nhPage,
@@ -517,7 +547,22 @@ async function startServer() {
         mdAuthorId,
         aliases,
         recordFixture,
-      });
+      },
+    } as const;
+  };
+
+  app.post('/api/artist/works', async (req: Request, res: Response) => {
+    const parsedReq = parseArtistWorksRequest(req);
+    if ('error' in parsedReq) {
+      res.status(400).json({ error: parsedReq.error });
+      return;
+    }
+
+    try {
+      const catalog = await artistCatalogAggregator.searchArtistWorks(
+        parsedReq.rawQuery,
+        parsedReq.options
+      );
       res.json(catalog);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Artist catalog discovery failed.';
@@ -525,7 +570,81 @@ async function startServer() {
     }
   });
 
-  // Disk-persisted manual merge/split overrides per artist (survives pagination & restarts)
+  app.post('/api/artist/works/stream', async (req: Request, res: Response) => {
+    const parsedReq = parseArtistWorksRequest(req);
+    if ('error' in parsedReq) {
+      res.status(400).json({ error: parsedReq.error });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    let streamClosed = false;
+    res.on('close', () => {
+      streamClosed = true;
+      controller.abort();
+    });
+
+    const writeEvent = (event: unknown) => {
+      if (streamClosed || res.writableEnded) return;
+      try {
+        res.write(`${JSON.stringify(event)}\n`);
+      } catch {
+        streamClosed = true;
+        controller.abort();
+      }
+    };
+
+    try {
+      await artistCatalogAggregator.searchArtistWorksStream(
+        parsedReq.rawQuery,
+        parsedReq.options,
+        writeEvent,
+        controller.signal
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Artist catalog stream failed.';
+      writeEvent({ type: 'error', message });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Shared curation registry persisted outside .cache/ (data/catalog-curation.json)
+  // Shared across artist and circle queries and survives clearing .cache/
+  app.get('/api/curation', (_req: Request, res: Response) => {
+    const overrides = loadArtistOverrides('global', 'artist');
+    res.json({ ok: true, overrides });
+  });
+
+  app.put('/api/curation', (req: Request, res: Response) => {
+    const raw = req.body?.overrides;
+    if (!raw || typeof raw !== 'object') {
+      res.status(400).json({ ok: false, error: 'overrides object is required.' });
+      return;
+    }
+    const scopedEntryIds = Array.isArray(req.body?.scopedEntryIds)
+      ? req.body.scopedEntryIds.filter((id: unknown): id is string => typeof id === 'string')
+      : undefined;
+    const saved = saveArtistOverrides(
+      typeof req.body?.artist === 'string' && req.body.artist.trim() ? req.body.artist.trim() : 'global',
+      req.body?.scope === 'circle' ? 'circle' : 'artist',
+      raw as ChapterGroupingOverrides,
+      undefined,
+      scopedEntryIds
+    );
+    res.json({ ok: true, overrides: saved });
+  });
+
+  // Backwards-compatible artist/circle override endpoints backed by the single shared registry
   app.get('/api/artist/overrides', (req: Request, res: Response) => {
     const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
     const scope = req.query.scope === 'circle' ? 'circle' : 'artist';
@@ -549,36 +668,22 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'overrides object is required.' });
       return;
     }
-    const forcedMerges: string[][] = Array.isArray(raw.forcedMerges)
-      ? raw.forcedMerges
-          .slice(0, 200)
-          .filter((g: unknown): g is unknown[] => Array.isArray(g))
-          .map((g: unknown[]) =>
-            g
-              .filter((id: unknown): id is string => typeof id === 'string')
-              .map((id: string) => id.trim().slice(0, 120))
-              .filter(Boolean)
-              .slice(0, 50)
-          )
-          .filter((g: string[]) => g.length >= 2)
-      : [];
-    const forcedSplits: string[] = Array.isArray(raw.forcedSplits)
-      ? raw.forcedSplits
-          .slice(0, 500)
-          .filter((id: unknown): id is string => typeof id === 'string')
-          .map((id: string) => id.trim().slice(0, 120))
-          .filter(Boolean)
-      : [];
+    const scopedEntryIds = Array.isArray(req.body?.scopedEntryIds)
+      ? req.body.scopedEntryIds.filter((id: unknown): id is string => typeof id === 'string')
+      : undefined;
 
     const overrides: ChapterGroupingOverrides = {
-      forcedMerges,
-      forcedSplits,
+      forcedMerges: Array.isArray(raw.forcedMerges) ? raw.forcedMerges : [],
+      forcedSplits: Array.isArray(raw.forcedSplits) ? raw.forcedSplits : [],
       ...(Array.isArray(raw.discardedEntryIds) ? { discardedEntryIds: raw.discardedEntryIds } : {}),
       ...(raw.seriesCustomizations && typeof raw.seriesCustomizations === 'object'
         ? { seriesCustomizations: raw.seriesCustomizations }
         : {}),
+      ...(raw.borderlineDecisions && typeof raw.borderlineDecisions === 'object'
+        ? { borderlineDecisions: raw.borderlineDecisions }
+        : {}),
     };
-    const saved = saveArtistOverrides(artist, scope, overrides);
+    const saved = saveArtistOverrides(artist, scope, overrides, undefined, scopedEntryIds);
     res.json({ ok: true, artist, scope, overrides: saved });
   });
 
@@ -1209,6 +1314,8 @@ async function startServer() {
         return;
       }
 
+      const chapterConcurrency = clampChapterConcurrency(req.body?.chapterConcurrency);
+
       const job = pipelineOrchestrator.startJob({
         targetMode,
         existingMangaId,
@@ -1216,6 +1323,7 @@ async function startServer() {
         coverUpload,
         chapters,
         uploadTokenOverride,
+        chapterConcurrency,
       });
 
       res.json({ ok: true, job });
@@ -1469,8 +1577,11 @@ async function startServer() {
         return;
       }
 
+      const chapterConcurrency = clampChapterConcurrency(req.body?.chapterConcurrency);
+
       const batch = catalogBatchManager.startBatch({
         concurrency,
+        chapterConcurrency,
         items,
         uploadTokenOverride,
       });
@@ -2162,12 +2273,24 @@ async function startServer() {
     viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (normalized.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
       if (!fs.existsSync(distIndexPath)) {
         res.status(503).send('Build output is regenerating. Please refresh in a moment.');
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(distIndexPath, (err) => {
         if (err && !res.headersSent) {
           res.status(503).send('Unable to load application shell. Please refresh in a moment.');

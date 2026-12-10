@@ -1,4 +1,5 @@
 import type {
+  BorderlineLinkCandidate,
   BundleKind,
   CatalogSourceName,
   ChapterGroupingOverrides,
@@ -15,8 +16,13 @@ import {
   synthesizeSeriesFields,
   synthesizeWorkFields,
 } from './fieldPolicy.ts';
+import { buildBorderlinePairId } from '../pipeline/SeriesMergePlanner.ts';
 
 export const SAME_WORK_THRESHOLD = 0.72;
+export const SAME_WORK_BORDERLINE_LOW = 0.44;
+export const SAME_WORK_BORDERLINE_HIGH = 0.84;
+export const SAME_SERIES_BORDERLINE_LOW = 0.50;
+const MAX_BORDERLINE_CANDIDATES = 40;
 
 /**
  * Path-compressed Union-Find (Disjoint Set) used for transitive work and series linking.
@@ -455,12 +461,59 @@ export function scoreSameWork(a: Edition, b: Edition): LinkEvidenceResult {
   };
 }
 
-function worksShareSeries(a: Work, b: Work): boolean {
+interface SeriesLinkEvidence {
+  linked: boolean;
+  borderline: boolean;
+  score: number;
+  reasons: string[];
+}
+
+function editionStableId(ed: Edition): string {
+  return (
+    ed.identifiers.dlsiteId ||
+    (ed.identifiers.ehGalleryId ? `EH-${ed.identifiers.ehGalleryId}` : undefined) ||
+    (ed.identifiers.mangaUpdatesId ? `MU-${ed.identifiers.mangaUpdatesId}` : undefined) ||
+    (ed.identifiers.nhentaiId ? `NH-${ed.identifiers.nhentaiId}` : undefined) ||
+    (ed.identifiers.mangaDexId ? `MD-${ed.identifiers.mangaDexId}` : undefined) ||
+    ed.editionKey
+  );
+}
+
+function worksShareCreator(a: Work, b: Work): boolean {
+  const creatorsA = new Set<string>(
+    a.editions.flatMap((e) => e.creatorsNormalized).filter(Boolean)
+  );
+  if (creatorsA.size === 0) return false;
+  for (const ed of b.editions) {
+    for (const c of ed.creatorsNormalized) {
+      if (creatorsA.has(c)) return true;
+    }
+  }
+  return false;
+}
+
+function extractTitleWords(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function scoreSameSeries(a: Work, b: Work): SeriesLinkEvidence {
   // 1. Authoritative DLsite seriesId
   const seriesIdsA = new Set(a.editions.map((e) => e.seriesId).filter(Boolean));
   const seriesIdsB = new Set(b.editions.map((e) => e.seriesId).filter(Boolean));
   for (const sid of seriesIdsA) {
-    if (seriesIdsB.has(sid)) return true;
+    if (seriesIdsB.has(sid)) {
+      return {
+        linked: true,
+        borderline: false,
+        score: 1.0,
+        reasons: [`Shared DLsite series ID (${sid})`],
+      };
+    }
   }
 
   // 2. Shared normalized base title key (minimum length 3)
@@ -477,11 +530,82 @@ function worksShareSeries(a: Work, b: Work): boolean {
     }
   }
 
+  let matchedKey: string | null = null;
   for (const k of baseKeysA) {
-    if (baseKeysB.has(k)) return true;
+    if (baseKeysB.has(k)) {
+      if (!matchedKey || k.length > matchedKey.length) {
+        matchedKey = k;
+      }
+    }
   }
 
-  return false;
+  if (matchedKey) {
+    const hasMarkers = a.span.hasExplicitMarker || b.span.hasExplicitMarker;
+    const isShortAmbiguous = matchedKey.length < 6 && !hasMarkers;
+    return {
+      linked: true,
+      borderline: isShortAmbiguous,
+      score: isShortAmbiguous ? 0.74 : 0.92,
+      reasons: isShortAmbiguous
+        ? [`Short shared base title ("${matchedKey}") without explicit chapter markers`]
+        : ['Exact normalized base title match'],
+    };
+  }
+
+  // 3. Near-miss fuzzy series overlap (kept separate automatically, queued for user review)
+  const keysArrA = Array.from(baseKeysA);
+  const keysArrB = Array.from(baseKeysB);
+  const reasons: string[] = [];
+  let bestSim = 0;
+
+  for (const ka of keysArrA) {
+    if (ka.length < 4) continue;
+    for (const kb of keysArrB) {
+      if (kb.length < 4) continue;
+      if (ka.includes(kb) || kb.includes(ka)) {
+        const ratio = Math.min(ka.length, kb.length) / Math.max(ka.length, kb.length);
+        if (ratio >= 0.45 && Math.min(ka.length, kb.length) >= 5) {
+          bestSim = Math.max(bestSim, ratio);
+        }
+      }
+    }
+  }
+
+  if (bestSim < 0.5) {
+    const wordsA = new Set(extractTitleWords(a.displayTitle));
+    const wordsB = new Set(extractTitleWords(b.displayTitle));
+    if (wordsA.size >= 2 && wordsB.size >= 2) {
+      let overlap = 0;
+      for (const w of wordsA) {
+        if (wordsB.has(w)) overlap += 1;
+      }
+      const union = wordsA.size + wordsB.size - overlap;
+      const wordJaccard = union > 0 ? overlap / union : 0;
+      if (overlap >= 2 && wordJaccard >= 0.5) {
+        bestSim = Math.max(bestSim, wordJaccard);
+      }
+    }
+  }
+
+  if (bestSim >= SAME_SERIES_BORDERLINE_LOW) {
+    let score = Math.min(0.68, Number((bestSim * 0.65).toFixed(2)));
+    reasons.push(`Similar base title (${Math.round(bestSim * 100)}% overlap)`);
+    if (worksShareCreator(a, b)) {
+      score = Math.min(0.76, Number((score + 0.1).toFixed(2)));
+      reasons.push('Same creator/circle');
+    }
+    if (a.span.hasExplicitMarker || b.span.hasExplicitMarker) {
+      reasons.push(`Chapter markers present (${a.span.label} / ${b.span.label})`);
+    }
+    return {
+      linked: false,
+      borderline: true,
+      score,
+      reasons,
+    };
+  }
+
+  return { linked: false, borderline: false, score: 0, reasons: [] };
 }
 
 function computeSpanWidth(bundle: Bundle, individualChapterNumbers: number[]): number {
@@ -551,6 +675,7 @@ export function linkEditionsIntoSeries(
   works: Work[];
   bundles: Bundle[];
   series: Series[];
+  borderlineLinks: BorderlineLinkCandidate[];
 } {
   const { kept: editions, droppedCount } = filterSupersededEditions(rawEditions);
   if (editions.length === 0) {
@@ -560,11 +685,13 @@ export function linkEditionsIntoSeries(
       works: [],
       bundles: [],
       series: [],
+      borderlineLinks: [],
     };
   }
 
   const forcedSplits = new Set(options?.overrides?.forcedSplits ?? []);
   const forcedMerges = options?.overrides?.forcedMerges ?? [];
+  const borderlineDecisions = options?.overrides?.borderlineDecisions ?? {};
 
   // 1. Constrained Union-Find: link editions representing the same Work (or same Bundle)
   const workDsu = new DisjointSet(editions.length);
@@ -572,14 +699,46 @@ export function linkEditionsIntoSeries(
   const pairKey = (i: number, j: number) => (i < j ? `${i}:${j}` : `${j}:${i}`);
 
   const candidateEdges: Array<{ i: number; j: number; score: number }> = [];
+  const rawWorkBorderlines: Array<{
+    i: number;
+    j: number;
+    pairId: string;
+    score: number;
+    reasons: string[];
+    decision?: 'confirmed' | 'rejected';
+  }> = [];
 
   for (let i = 0; i < editions.length; i++) {
+    const idI = editionStableId(editions[i]);
     for (let j = i + 1; j < editions.length; j++) {
+      const idJ = editionStableId(editions[j]);
+      const pairId = buildBorderlinePairId(idI, idJ);
+      const decision = borderlineDecisions[pairId];
       const res = scoreSameWork(editions[i], editions[j]);
-      if (res.cannotLink) {
+
+      const isBorderlineWork =
+        (res.linked && res.score < SAME_WORK_BORDERLINE_HIGH) ||
+        (!res.linked && !res.cannotLink && res.score >= SAME_WORK_BORDERLINE_LOW);
+
+      if (decision === 'rejected' && isBorderlineWork) {
+        cannotLinkPairs.add(pairKey(i, j));
+      } else if (decision === 'confirmed' && isBorderlineWork && !res.cannotLink) {
+        candidateEdges.push({ i, j, score: Math.max(res.score, 0.99) });
+      } else if (res.cannotLink) {
         cannotLinkPairs.add(pairKey(i, j));
       } else if (res.linked) {
         candidateEdges.push({ i, j, score: res.score });
+      }
+
+      if (isBorderlineWork && idI !== idJ) {
+        rawWorkBorderlines.push({
+          i,
+          j,
+          pairId,
+          score: res.score,
+          reasons: res.reasons,
+          decision,
+        });
       }
     }
   }
@@ -618,6 +777,39 @@ export function linkEditionsIntoSeries(
       componentMembers.delete(ri);
       componentMembers.delete(rj);
       componentMembers.set(newRoot, merged);
+    }
+  }
+
+  const borderlineMap = new Map<string, BorderlineLinkCandidate>();
+  for (const item of rawWorkBorderlines) {
+    const edA = editions[item.i];
+    const edB = editions[item.j];
+    const idA = editionStableId(edA);
+    const idB = editionStableId(edB);
+    const [leftEd, rightEd, leftId, rightId] =
+      idA.localeCompare(idB) <= 0 ? [edA, edB, idA, idB] : [edB, edA, idB, idA];
+
+    const connected = workDsu.connected(item.i, item.j);
+    const candidate: BorderlineLinkCandidate = {
+      id: item.pairId,
+      kind: 'same-work',
+      leftEntryId: leftId,
+      rightEntryId: rightId,
+      leftTitle: leftEd.titleEnglish || leftEd.title,
+      rightTitle: rightEd.titleEnglish || rightEd.title,
+      leftCoverUrl: leftEd.coverUrl ?? null,
+      rightCoverUrl: rightEd.coverUrl ?? null,
+      leftSources: [leftEd.source],
+      rightSources: [rightEd.source],
+      score: item.score,
+      actionTaken: connected ? 'auto-merged' : 'kept-separate',
+      reasons: item.reasons,
+      status: item.decision ?? 'pending',
+    };
+
+    const existing = borderlineMap.get(candidate.id);
+    if (!existing || candidate.score > existing.score) {
+      borderlineMap.set(candidate.id, candidate);
     }
   }
 
@@ -669,15 +861,135 @@ export function linkEditionsIntoSeries(
   }
 
   // Automatic transitive series linking for non-split, non-manually-grouped works
+  const rejectedSeriesPairs = new Set<string>();
+  const seriesComponentMembers = new Map<number, number[]>();
   for (let i = 0; i < allWorks.length; i++) {
-    if (splitWorkIndices.has(i) || manualMergedWorkIndices.has(i)) continue;
+    const root = seriesDsu.find(i);
+    const list = seriesComponentMembers.get(root) ?? [];
+    list.push(i);
+    seriesComponentMembers.set(root, list);
+  }
+
+  const autoSeriesEdges: Array<{ i: number; j: number; score: number }> = [];
+  const rawSeriesBorderlines: Array<{
+    i: number;
+    j: number;
+    pairId: string;
+    score: number;
+    reasons: string[];
+    decision?: 'confirmed' | 'rejected';
+  }> = [];
+
+  for (let i = 0; i < allWorks.length; i++) {
     for (let j = i + 1; j < allWorks.length; j++) {
-      if (splitWorkIndices.has(j) || manualMergedWorkIndices.has(j)) continue;
-      if (worksShareSeries(allWorks[i], allWorks[j])) {
-        seriesDsu.union(i, j);
+      const pairId = buildBorderlinePairId(allWorks[i].id, allWorks[j].id);
+      const decision = borderlineDecisions[pairId];
+
+      if (decision === 'rejected') {
+        rejectedSeriesPairs.add(pairKey(i, j));
+      }
+
+      const ev = scoreSameSeries(allWorks[i], allWorks[j]);
+
+      if (ev.borderline && allWorks[i].id !== allWorks[j].id) {
+        rawSeriesBorderlines.push({
+          i,
+          j,
+          pairId,
+          score: ev.score,
+          reasons: ev.reasons,
+          decision,
+        });
+      }
+
+      if (decision === 'confirmed') {
+        autoSeriesEdges.push({ i, j, score: Math.max(ev.score, 0.99) });
+        continue;
+      }
+
+      if (
+        decision === 'rejected' ||
+        splitWorkIndices.has(i) ||
+        splitWorkIndices.has(j) ||
+        manualMergedWorkIndices.has(i) ||
+        manualMergedWorkIndices.has(j)
+      ) {
+        continue;
+      }
+
+      if (ev.linked) {
+        autoSeriesEdges.push({ i, j, score: ev.score });
       }
     }
   }
+
+  autoSeriesEdges.sort((a, b) => b.score - a.score);
+  for (const edge of autoSeriesEdges) {
+    const ri = seriesDsu.find(edge.i);
+    const rj = seriesDsu.find(edge.j);
+    if (ri === rj) continue;
+
+    const membersI = seriesComponentMembers.get(ri) ?? [ri];
+    const membersJ = seriesComponentMembers.get(rj) ?? [rj];
+    let blocked = false;
+    for (const mi of membersI) {
+      for (const mj of membersJ) {
+        if (rejectedSeriesPairs.has(pairKey(mi, mj))) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+    }
+
+    if (!blocked) {
+      seriesDsu.union(ri, rj);
+      const newRoot = seriesDsu.find(ri);
+      const merged = [...membersI, ...membersJ];
+      seriesComponentMembers.delete(ri);
+      seriesComponentMembers.delete(rj);
+      seriesComponentMembers.set(newRoot, merged);
+    }
+  }
+
+  for (const item of rawSeriesBorderlines) {
+    if (borderlineMap.has(item.pairId)) continue;
+    const workA = allWorks[item.i];
+    const workB = allWorks[item.j];
+    const [leftWork, rightWork] =
+      workA.id.localeCompare(workB.id) <= 0 ? [workA, workB] : [workB, workA];
+
+    const connected = seriesDsu.connected(item.i, item.j);
+    borderlineMap.set(item.pairId, {
+      id: item.pairId,
+      kind: 'same-series',
+      leftEntryId: leftWork.id,
+      rightEntryId: rightWork.id,
+      leftTitle: leftWork.displayTitle,
+      rightTitle: rightWork.displayTitle,
+      leftCoverUrl: leftWork.coverUrl,
+      rightCoverUrl: rightWork.coverUrl,
+      leftSources: [...leftWork.sources],
+      rightSources: [...rightWork.sources],
+      score: item.score,
+      actionTaken: connected ? 'auto-merged' : 'kept-separate',
+      reasons: item.reasons,
+      status: item.decision ?? 'pending',
+    });
+  }
+
+  const borderlineLinks = Array.from(borderlineMap.values())
+    .sort((a, b) => {
+      const aPending = a.status === 'pending' ? 0 : 1;
+      const bPending = b.status === 'pending' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      if (a.actionTaken !== b.actionTaken) {
+        return a.actionTaken === 'auto-merged' ? -1 : 1;
+      }
+      if (b.score !== a.score) return b.score - a.score;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, MAX_BORDERLINE_CANDIDATES);
 
   // Collect series buckets
   const seriesBuckets = new Map<number, Work[]>();
@@ -917,5 +1229,6 @@ export function linkEditionsIntoSeries(
     works: allWorks,
     bundles: allBundles,
     series: allSeries,
+    borderlineLinks,
   };
 }

@@ -363,6 +363,25 @@ export function MangaDotUploadWorkbench({
   const [splitCbzChapters, setSplitCbzChapters] = useState(true);
   const [intakeError, setIntakeError] = useState<string | null>(null);
   const [resolvingMeta, setResolvingMeta] = useState(false);
+  const [chapterConcurrency, setChapterConcurrency] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('mmh_chapter_concurrency'));
+      if (Number.isFinite(saved) && saved >= 1 && saved <= 20) return Math.floor(saved);
+    } catch {
+      // ignore storage errors
+    }
+    return 10;
+  });
+
+  const handleChapterConcurrencyChange = (nextVal: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.floor(nextVal) || 10));
+    setChapterConcurrency(clamped);
+    try {
+      localStorage.setItem('mmh_chapter_concurrency', String(clamped));
+    } catch {
+      // ignore
+    }
+  };
 
   // Per-row inline source attachment, missing-chapter filter & language filter
   const [attachingChapterId, setAttachingChapterId] = useState<string | null>(null);
@@ -1253,6 +1272,7 @@ export function MangaDotUploadWorkbench({
                 }
               : undefined,
           chapters,
+          chapterConcurrency,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; job?: PipelineJobState; error?: string };
@@ -3074,6 +3094,29 @@ export function MangaDotUploadWorkbench({
           <span>{launchError}</span>
         </div>
       )}
+
+      {/* Concurrent Chapter Download Budget Dropdown */}
+      <div className="pt-2 border-t border-slate-100 dark:border-[#1D2230] flex items-center justify-between gap-2">
+        <label
+          htmlFor={`chapter-concurrency-${variant}`}
+          className="text-[11px] font-medium text-slate-700 dark:text-slate-300"
+        >
+          Chapter download concurrency
+        </label>
+        <select
+          id={`chapter-concurrency-${variant}`}
+          disabled={isRunning}
+          value={chapterConcurrency}
+          onChange={(e) => handleChapterConcurrencyChange(Number(e.target.value))}
+          className="h-7 px-2 text-xs font-mono tabular-nums bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] disabled:opacity-50"
+        >
+          {[1, 2, 4, 6, 8, 10, 15, 20].map((n) => (
+            <option key={n} value={n}>
+              {n} {n === 1 ? 'chapter' : 'chapters'} at once{n === 10 ? ' (default)' : ''}
+            </option>
+          ))}
+        </select>
+      </div>
 
       {/* Primary Launch / Cancel / Retry Buttons */}
       <div className="flex flex-wrap gap-2">

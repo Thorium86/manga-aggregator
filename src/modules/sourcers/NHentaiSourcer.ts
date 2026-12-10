@@ -9,6 +9,11 @@ import type {
   SourcerResult,
 } from '../../core/types.ts';
 import { TagNormalizer } from '../normalizers/TagNormalizer.ts';
+import {
+  sharedHostThrottleQueue,
+  sharedHttpAgent,
+  sharedHttpsAgent,
+} from '../http/HostThrottleQueue.ts';
 
 export interface NHentaiSourcerOptions {
   minDelayMs?: number;
@@ -134,8 +139,6 @@ export class NHentaiSourcer implements ISourcerModule {
 
   private client: AxiosInstance;
   private minDelayMs: number;
-  private lastRequestTime = 0;
-  private rateLimitQueue: Promise<void> = Promise.resolve();
   private galleryCache = new Map<string, { data: NHentaiV2Gallery; expiresAt: number }>();
   private readonly galleryCacheTtlMs = 10 * 60 * 1000;
   private readonly galleryCacheMaxEntries = 200;
@@ -154,21 +157,14 @@ export class NHentaiSourcer implements ISourcerModule {
     this.client = axios.create({
       baseURL: NH_API_BASE,
       timeout: options?.timeoutMs ?? 12000,
+      httpAgent: sharedHttpAgent,
+      httpsAgent: sharedHttpsAgent,
       headers,
     });
   }
 
   private rateLimitWait(): Promise<void> {
-    const next = this.rateLimitQueue.then(async () => {
-      const now = Date.now();
-      const elapsed = now - this.lastRequestTime;
-      if (elapsed < this.minDelayMs) {
-        await new Promise((resolve) => setTimeout(resolve, this.minDelayMs - elapsed));
-      }
-      this.lastRequestTime = Date.now();
-    });
-    this.rateLimitQueue = next.catch(() => {});
-    return next;
+    return sharedHostThrottleQueue.schedule('nhentai.net', this.minDelayMs, async () => {});
   }
 
   private async getWithRetry<T = unknown>(
@@ -193,7 +189,6 @@ export class NHentaiSourcer implements ISourcerModule {
               ? Math.min(6000, retryHeader * 1000)
               : 1500 * attempt;
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
-          this.lastRequestTime = Date.now();
           continue;
         }
         throw err;

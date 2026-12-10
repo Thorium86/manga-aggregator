@@ -1,10 +1,13 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { ITranslatorModule } from '../../core/types.ts';
 
 const CJK_REGEX = /[\u3040-\u30ff\u4e00-\u9faf]/;
-const MAX_CACHE_ENTRIES = 500;
+const MAX_CACHE_ENTRIES = 10_000;
 const MAX_CHUNK_CHARS = 180;
 const DEFAULT_LOCAL_MODEL = 'Xenova/opus-mt-ja-en';
+const DEFAULT_DISK_CACHE_FILE = path.resolve(process.cwd(), '.cache', 'translations.json');
 
 export type LocalTranslationRunner = (chunk: string) => Promise<string>;
 
@@ -14,12 +17,15 @@ export interface LocalTranslatorStatus {
   cacheDir: string;
   ready: boolean;
   loading: boolean;
+  diskCacheEntries?: number;
   error?: string;
 }
 
 export interface SynopsisTranslatorOptions {
   modelId?: string;
   cacheDir?: string;
+  /** Optional disk cache file path (defaults to .cache/translations.json unless custom runner is used) */
+  diskCacheFile?: string | null;
   /** Optional override runner for deterministic unit testing. */
   runner?: LocalTranslationRunner;
 }
@@ -119,9 +125,11 @@ export class SynopsisTranslator implements ITranslatorModule {
 
   private readonly modelId: string;
   private readonly cacheDir: string;
+  private readonly diskCacheFile: string | null;
   private readonly customRunner?: LocalTranslationRunner;
 
   private cache = new Map<string, string>();
+  private diskLoaded = false;
   private runnerPromise: Promise<LocalTranslationRunner> | null = null;
   private ready = false;
   private loading = false;
@@ -137,18 +145,82 @@ export class SynopsisTranslator implements ITranslatorModule {
       process.env.LOCAL_TRANSLATOR_CACHE_DIR?.trim() ||
       path.join(process.cwd(), '.cache', 'models');
     this.customRunner = options?.runner;
+    if (options?.diskCacheFile !== undefined) {
+      this.diskCacheFile = options.diskCacheFile ? path.resolve(options.diskCacheFile) : null;
+    } else {
+      // Keep custom unit-test runners isolated unless diskCacheFile is explicitly supplied
+      this.diskCacheFile = this.customRunner ? null : DEFAULT_DISK_CACHE_FILE;
+    }
     if (this.customRunner) {
       this.ready = true;
     }
   }
 
+  private hashCacheKey(normalizedInput: string): string {
+    return crypto
+      .createHash('sha256')
+      .update(`${this.modelId}\0${normalizedInput}`)
+      .digest('hex');
+  }
+
+  private ensureDiskCacheLoaded(): void {
+    if (this.diskLoaded || !this.diskCacheFile) return;
+    this.diskLoaded = true;
+    try {
+      if (!fs.existsSync(this.diskCacheFile)) return;
+      const raw = JSON.parse(fs.readFileSync(this.diskCacheFile, 'utf8')) as {
+        v?: number;
+        entries?: Record<string, string>;
+      };
+      if (raw && raw.entries && typeof raw.entries === 'object') {
+        for (const [k, v] of Object.entries(raw.entries)) {
+          if (typeof v === 'string' && v.trim()) {
+            this.cache.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt translation cache file
+    }
+  }
+
+  private persistDiskCache(): void {
+    if (!this.diskCacheFile) return;
+    try {
+      const entries: Record<string, string> = {};
+      for (const [k, v] of this.cache.entries()) {
+        entries[k] = v;
+      }
+      fs.mkdirSync(path.dirname(this.diskCacheFile), { recursive: true });
+      fs.writeFileSync(
+        this.diskCacheFile,
+        JSON.stringify({ v: 1, model: this.modelId, entries }),
+        'utf8'
+      );
+    } catch {
+      // Non-fatal if cache cannot be written
+    }
+  }
+
+  /** Fast synchronous lookup for already-cached translations without awaiting ONNX. */
+  public getCachedTranslation(text: string): string | null {
+    const normalizedInput = text.replace(/\r\n?/g, '\n').trim();
+    if (!normalizedInput) return null;
+    if (!CJK_REGEX.test(normalizedInput)) return normalizedInput;
+    this.ensureDiskCacheLoaded();
+    const key = this.hashCacheKey(normalizedInput);
+    return this.cache.get(key) ?? null;
+  }
+
   public getStatus(): LocalTranslatorStatus {
+    this.ensureDiskCacheLoaded();
     return {
       engine: 'local-onnx',
       model: this.modelId,
       cacheDir: this.cacheDir,
       ready: this.ready,
       loading: this.loading,
+      diskCacheEntries: this.cache.size,
       error: this.lastError,
     };
   }
@@ -216,8 +288,13 @@ export class SynopsisTranslator implements ITranslatorModule {
       return normalizedInput;
     }
 
-    const cached = this.cache.get(normalizedInput);
+    this.ensureDiskCacheLoaded();
+    const cacheKey = this.hashCacheKey(normalizedInput);
+    const cached = this.cache.get(cacheKey);
     if (cached) {
+      // Refresh LRU position
+      this.cache.delete(cacheKey);
+      this.cache.set(cacheKey, cached);
       return cached;
     }
 
@@ -276,7 +353,8 @@ export class SynopsisTranslator implements ITranslatorModule {
         this.cache.delete(oldestKey);
       }
     }
-    this.cache.set(normalizedInput, finalTranslation);
+    this.cache.set(cacheKey, finalTranslation);
+    this.persistDiskCache();
 
     return finalTranslation;
   }

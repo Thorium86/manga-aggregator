@@ -9,6 +9,16 @@ import type {
   ParsedQuery,
   SourcerResult,
 } from '../../core/types.ts';
+import {
+  sharedHostThrottleQueue,
+  sharedHttpAgent,
+  sharedHttpsAgent,
+} from '../http/HostThrottleQueue.ts';
+import {
+  DISCOVERY_PAGE_TTL_MS,
+  PersistentResponseCache,
+  sharedResponseCache,
+} from '../cache/PersistentResponseCache.ts';
 
 interface EHentaiGMetadataEntry {
   gid?: number | string;
@@ -76,14 +86,21 @@ export class EHentaiSourcer implements ISourcerModule {
   public priority = 2;
 
   private http: AxiosInstance;
-  private lastRequestTime = 0;
   private minDelayMs: number;
   private burstCount = 0;
+  private cache: PersistentResponseCache | null;
 
-  constructor(options?: { minDelayMs?: number; timeoutMs?: number }) {
+  constructor(options?: {
+    minDelayMs?: number;
+    timeoutMs?: number;
+    cache?: PersistentResponseCache | null;
+  }) {
     this.minDelayMs = options?.minDelayMs ?? 1500;
+    this.cache = options?.cache === null ? null : (options?.cache ?? sharedResponseCache);
     this.http = axios.create({
       timeout: options?.timeoutMs ?? 12000,
+      httpAgent: sharedHttpAgent,
+      httpsAgent: sharedHttpsAgent,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -246,20 +263,20 @@ export class EHentaiSourcer implements ISourcerModule {
   }
 
   private async throttle(): Promise<void> {
-    const now = Date.now();
-    const elapsed = now - this.lastRequestTime;
     const requiredDelay = this.burstCount >= 4 ? Math.max(this.minDelayMs, 4500) : this.minDelayMs;
-    if (elapsed < requiredDelay) {
-      await new Promise((r) => setTimeout(r, requiredDelay - elapsed));
-    }
-    this.lastRequestTime = Date.now();
     this.burstCount = this.burstCount >= 4 ? 1 : this.burstCount + 1;
+    await sharedHostThrottleQueue.schedule('e-hentai.org', requiredDelay, async () => {});
   }
 
   private async fetchGalleryMetadata(
     gid: string,
     token: string
   ): Promise<EHentaiGMetadataEntry | null> {
+    const cacheKey = `${gid}/${token.toLowerCase()}`;
+    const cached = this.cache?.get<EHentaiGMetadataEntry>('eh-gdata', cacheKey);
+    if (cached?.hit && cached.value) {
+      return cached.value;
+    }
     await this.throttle();
     const res = await this.http.post<EHentaiGDataResponse>(
       EH_API_URL,
@@ -284,6 +301,7 @@ export class EHentaiSourcer implements ISourcerModule {
       return null;
     }
 
+    this.cache?.set('eh-gdata', cacheKey, entries[0], DISCOVERY_PAGE_TTL_MS);
     return entries[0];
   }
 
@@ -509,6 +527,18 @@ export class EHentaiSourcer implements ISourcerModule {
       };
     }
 
+    const discoveryCacheKey = `v1:${scope}:${safeCursor || 'p1'}:${cleanCreator.toLowerCase()}`;
+    const cachedDiscovery = this.cache?.get<ArtistSourcerDiscovery>(
+      'eh-discovery',
+      discoveryCacheKey
+    );
+    if (cachedDiscovery?.hit && cachedDiscovery.value) {
+      return {
+        ...cachedDiscovery.value,
+        durationMs: Math.round(performance.now() - startedAt),
+      };
+    }
+
     const searchQueries: string[] =
       scope === 'circle'
         ? [`group:"${cleanCreator}"$`, `artist:"${cleanCreator}"$`, cleanCreator]
@@ -652,7 +682,7 @@ export class EHentaiSourcer implements ISourcerModule {
       const items = EHentaiSourcer.filterSupersededGalleries(Array.from(byGid.values()));
       const detectedAliases = EHentaiSourcer.extractJapaneseCreatorAliases(jpnTitles, scope);
 
-      return {
+      const result: ArtistSourcerDiscovery = {
         sourceName: 'e-hentai',
         status: items.length > 0 ? 'ok' : 'empty',
         durationMs: Math.round(performance.now() - startedAt),
@@ -661,6 +691,10 @@ export class EHentaiSourcer implements ISourcerModule {
         nextCursor,
         detectedAliases,
       };
+      if (items.length > 0) {
+        this.cache?.set('eh-discovery', discoveryCacheKey, result, DISCOVERY_PAGE_TTL_MS);
+      }
+      return result;
     } catch (err) {
       return {
         sourceName: 'e-hentai',

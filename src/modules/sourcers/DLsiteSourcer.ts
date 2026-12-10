@@ -10,6 +10,17 @@ import type {
   SourcerResult,
   SourcerSeriesData,
 } from '../../core/types.ts';
+import {
+  sharedHostThrottleQueue,
+  sharedHttpAgent,
+  sharedHttpsAgent,
+} from '../http/HostThrottleQueue.ts';
+import {
+  DISCOVERY_PAGE_TTL_MS,
+  DLSITE_PRODUCT_TTL_MS,
+  PersistentResponseCache,
+  sharedResponseCache,
+} from '../cache/PersistentResponseCache.ts';
 
 export type DLsiteSeriesData = SourcerSeriesData;
 
@@ -240,13 +251,20 @@ export class DLsiteSourcer implements ISourcerModule {
   public priority = 1;
 
   private http: AxiosInstance;
-  private lastRequestTime = 0;
   private minDelayMs: number;
+  private cache: PersistentResponseCache | null;
 
-  constructor(options?: { minDelayMs?: number; timeoutMs?: number }) {
+  constructor(options?: {
+    minDelayMs?: number;
+    timeoutMs?: number;
+    cache?: PersistentResponseCache | null;
+  }) {
     this.minDelayMs = options?.minDelayMs ?? 800;
+    this.cache = options?.cache === null ? null : (options?.cache ?? sharedResponseCache);
     this.http = axios.create({
       timeout: options?.timeoutMs ?? 12000,
+      httpAgent: sharedHttpAgent,
+      httpsAgent: sharedHttpsAgent,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -463,12 +481,7 @@ export class DLsiteSourcer implements ISourcerModule {
   }
 
   private async throttle(): Promise<void> {
-    const now = Date.now();
-    const elapsed = now - this.lastRequestTime;
-    if (elapsed < this.minDelayMs) {
-      await new Promise((r) => setTimeout(r, this.minDelayMs - elapsed));
-    }
-    this.lastRequestTime = Date.now();
+    await sharedHostThrottleQueue.schedule('www.dlsite.com', this.minDelayMs, async () => {});
   }
 
   private getSiteSection(workCode: string): 'maniax' | 'books' | 'pro' {
@@ -483,6 +496,12 @@ export class DLsiteSourcer implements ISourcerModule {
     workCode: string,
     locale: 'ja_JP' | 'en_US'
   ): Promise<DLsiteProductJson | null> {
+    const cacheKey = `${siteSection}:${workCode.toUpperCase()}:${locale}`;
+    const cached = this.cache?.get<DLsiteProductJson>('dlsite-product', cacheKey);
+    if (cached?.hit && cached.value) {
+      return cached.value;
+    }
+
     await this.throttle();
     const url = `https://www.dlsite.com/${siteSection}/api/=/product.json?workno=${encodeURIComponent(
       workCode
@@ -490,7 +509,9 @@ export class DLsiteSourcer implements ISourcerModule {
 
     const res = await this.http.get(url);
     if (Array.isArray(res.data) && res.data.length > 0) {
-      return res.data[0] as DLsiteProductJson;
+      const product = res.data[0] as DLsiteProductJson;
+      this.cache?.set('dlsite-product', cacheKey, product, DLSITE_PRODUCT_TTL_MS);
+      return product;
     }
 
     // Fallback to maniax endpoint if BJ/VJ returned empty on its sub-route
@@ -501,7 +522,9 @@ export class DLsiteSourcer implements ISourcerModule {
       )}&locale=${locale}`;
       const fallbackRes = await this.http.get(fallbackUrl);
       if (Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0) {
-        return fallbackRes.data[0] as DLsiteProductJson;
+        const product = fallbackRes.data[0] as DLsiteProductJson;
+        this.cache?.set('dlsite-product', cacheKey, product, DLSITE_PRODUCT_TTL_MS);
+        return product;
       }
     }
 
@@ -512,12 +535,21 @@ export class DLsiteSourcer implements ISourcerModule {
     siteSection: 'maniax' | 'books' | 'pro',
     workCode: string
   ): Promise<cheerio.CheerioAPI | null> {
+    const cacheKey = `${siteSection}:${workCode.toUpperCase()}`;
+    const cachedHtml = this.cache?.get<string>('dlsite-html', cacheKey);
+    if (cachedHtml?.hit && typeof cachedHtml.value === 'string') {
+      return cheerio.load(cachedHtml.value);
+    }
+
     try {
       await this.throttle();
       const url = `https://www.dlsite.com/${siteSection}/work/=/product_id/${encodeURIComponent(
         workCode
       )}.html`;
       const res = await this.http.get<string>(url);
+      if (typeof res.data === 'string' && res.data.length > 200) {
+        this.cache?.set('dlsite-html', cacheKey, res.data, DLSITE_PRODUCT_TTL_MS);
+      }
       return cheerio.load(res.data);
     } catch {
       return null;
@@ -739,6 +771,18 @@ export class DLsiteSourcer implements ISourcerModule {
       };
     }
 
+    const discoveryCacheKey = `v1:${scope}:${page}:${options?.creatorId || ''}:${candidateTerms.join('|').toLowerCase()}`;
+    const cachedDiscovery = this.cache?.get<ArtistSourcerDiscovery>(
+      'dlsite-discovery',
+      discoveryCacheKey
+    );
+    if (cachedDiscovery?.hit && cachedDiscovery.value) {
+      return {
+        ...cachedDiscovery.value,
+        durationMs: Math.round(performance.now() - startedAt),
+      };
+    }
+
     const byCode = new Map<string, ArtistCatalogListing>();
     let detectedCreatorId: string | undefined = options?.creatorId;
     let hasMore = false;
@@ -803,15 +847,20 @@ export class DLsiteSourcer implements ISourcerModule {
         let firstMatchedWorkForAuthorProbe: { workCode: string; siteSection: 'books' | 'maniax' } | null =
           null;
 
-        for (const target of urlsToQuery) {
-          const parsedPage = await this.fetchCreatorSearchPage(
-            target.url,
-            target.siteSection,
-            target.language,
-            candidateTerms,
-            scope
-          );
+        // Fetch independent DLsite search sections concurrently through the FIFO host throttle queue
+        const parsedPages = await Promise.all(
+          urlsToQuery.map((target) =>
+            this.fetchCreatorSearchPage(
+              target.url,
+              target.siteSection,
+              target.language,
+              candidateTerms,
+              scope
+            )
+          )
+        );
 
+        for (const parsedPage of parsedPages) {
           if (parsedPage.detectedCreatorId && !detectedCreatorId) {
             detectedCreatorId = parsedPage.detectedCreatorId;
           }
@@ -874,7 +923,7 @@ export class DLsiteSourcer implements ISourcerModule {
         return b.sourceId.localeCompare(a.sourceId);
       });
 
-      return {
+      const result: ArtistSourcerDiscovery = {
         sourceName: 'dlsite',
         status: items.length > 0 ? 'ok' : 'empty',
         durationMs: Math.round(performance.now() - startedAt),
@@ -883,6 +932,10 @@ export class DLsiteSourcer implements ISourcerModule {
         nextPage: hasMore ? page + 1 : undefined,
         detectedCreatorId,
       };
+      if (items.length > 0) {
+        this.cache?.set('dlsite-discovery', discoveryCacheKey, result, DISCOVERY_PAGE_TTL_MS);
+      }
+      return result;
     } catch (err) {
       return {
         sourceName: 'dlsite',

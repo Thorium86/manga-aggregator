@@ -1,5 +1,6 @@
 import type {
   ArtistCatalogListing,
+  BorderlineLinkCandidate,
   BundleKind,
   CatalogSourceName,
   ChapterGroupingOverrides,
@@ -181,4 +182,5 @@ export interface CompiledCatalog {
   works: Work[];
   bundles: Bundle[];
   series: Series[];
+  borderlineLinks: BorderlineLinkCandidate[];
 }

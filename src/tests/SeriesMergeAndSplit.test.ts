@@ -23,6 +23,7 @@ import {
   moveAllChaptersToLane,
   moveChapterBetweenLanes,
   reorderLaneChapter,
+  resolveSeriesCustomization,
   restoreDiscardedEntries,
   sortLaneChapters,
 } from '../modules/pipeline/SeriesMergePlanner.ts';
@@ -155,7 +156,12 @@ describe('SeriesMergePlanner & Extended Overrides', () => {
     nextLanes = nextLanes.map((l) =>
       l.id === starlight.id
         ? { ...l, disposition: 'delete' }
-        : { ...l, selectedCoverUrl: 'https://img.example.com/c3.jpg', customTitle: 'Moonlit Cafe Complete' }
+        : {
+            ...l,
+            selectedCoverUrl: 'https://img.example.com/c3.jpg',
+            coverModified: true,
+            customTitle: 'Moonlit Cafe Complete',
+          }
     );
 
     const impact = computeMergeImpactSummary(nextLanes);
@@ -226,12 +232,14 @@ describe('SeriesMergePlanner & Extended Overrides', () => {
 
       assert.deepEqual(reloaded.forcedMerges, [['a1', 'b1']]);
       assert.deepEqual(reloaded.discardedEntryIds, ['c9']);
-      assert.equal(reloaded.seriesCustomizations?.a1?.title, 'Custom Merged Series');
-      assert.equal(reloaded.seriesCustomizations?.a1?.coverUrl, 'https://cdn.example.com/cover.jpg');
-      assert.deepEqual(reloaded.seriesCustomizations?.a1?.chapterOrder, ['b1', 'a1']);
-      assert.deepEqual(reloaded.seriesCustomizations?.a1?.chapterNumbers, { b1: '1', a1: '2' });
+      const matched = resolveSeriesCustomization(['a1', 'b1'], reloaded.seriesCustomizations);
+      assert.ok(matched);
+      assert.equal(matched.title, 'Custom Merged Series');
+      assert.equal(matched.coverUrl, 'https://cdn.example.com/cover.jpg');
+      assert.deepEqual(matched.chapterOrder, ['b1', 'a1']);
+      assert.deepEqual(matched.chapterNumbers, { b1: '1', a1: '2' });
       // Unsafe javascript: cover URL must be stripped
-      assert.equal(reloaded.seriesCustomizations?.bad, undefined);
+      assert.equal(resolveSeriesCustomization(['bad'], reloaded.seriesCustomizations), undefined);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -86,7 +86,18 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
 
   const setLaneCover = (laneId: string, coverUrl: string | null) => {
     setLanes((prev) =>
-      prev.map((lane) => (lane.id === laneId ? { ...lane, selectedCoverUrl: coverUrl } : lane))
+      prev.map((lane) =>
+        lane.id === laneId
+          ? {
+              ...lane,
+              selectedCoverUrl: coverUrl,
+              coverModified:
+                typeof coverUrl === 'string' &&
+                coverUrl.trim().length > 0 &&
+                coverUrl.trim() !== (lane.initialCoverUrl ?? '').trim(),
+            }
+          : lane
+      )
     );
   };
 

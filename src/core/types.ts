@@ -184,6 +184,7 @@ export interface ISourcerModule {
 export interface ITranslatorModule {
   name: string;
   translateToEnglish(text: string): Promise<string | null>;
+  getCachedTranslation?(text: string): string | null;
 }
 
 export type ArtistSearchScope = 'artist' | 'circle';
@@ -342,10 +343,34 @@ export interface SeriesPlaceholderChapter {
 }
 
 export interface SeriesCustomizationOverride {
+  /** Member entry IDs associated with this customization (survives anchor reordering/discarding) */
+  memberIds?: string[];
   title?: string;
-  coverUrl?: string | null;
+  /** Explicitly selected cover URL (only persisted when user picks a concrete non-empty cover) */
+  coverUrl?: string;
   chapterOrder?: string[];
   chapterNumbers?: Record<string, string>;
+  updatedAt?: string;
+}
+
+export type BorderlineLinkDecision = 'confirmed' | 'rejected';
+
+export interface BorderlineLinkCandidate {
+  /** Stable pair key derived from sorted canonical member IDs */
+  id: string;
+  kind: 'same-work' | 'same-series';
+  leftEntryId: string;
+  rightEntryId: string;
+  leftTitle: string;
+  rightTitle: string;
+  leftCoverUrl: string | null;
+  rightCoverUrl: string | null;
+  leftSources: CatalogSourceName[];
+  rightSources: CatalogSourceName[];
+  score: number;
+  actionTaken: 'auto-merged' | 'kept-separate';
+  reasons: string[];
+  status: 'pending' | BorderlineLinkDecision;
 }
 
 export interface ChapterGroupingOverrides {
@@ -353,6 +378,7 @@ export interface ChapterGroupingOverrides {
   forcedSplits: string[];
   discardedEntryIds?: string[];
   seriesCustomizations?: Record<string, SeriesCustomizationOverride>;
+  borderlineDecisions?: Record<string, BorderlineLinkDecision>;
 }
 
 export interface ArtistSeriesGroup {
@@ -382,12 +408,67 @@ export interface ArtistSeriesGroup {
   isManualGroup: boolean;
 }
 
+export interface ArtistCatalogTimings {
+  sourcers: Partial<Record<CatalogSourceName, number>>;
+  aliasBridgeMs: number;
+  dlsiteRecoveryMs: number;
+  compileMs: number;
+  translateMs: number;
+  totalMs: number;
+  cacheHit: boolean;
+  staleSnapshotServed?: boolean;
+  aliasBridgeHit?: boolean;
+}
+
+export interface CatalogTranslationPatch {
+  entryId: string;
+  displayTitle: string;
+  nativeTitle: string;
+  seriesId?: string;
+}
+
+export type ArtistCatalogStreamEvent =
+  | {
+      type: 'snapshot';
+      catalog: ArtistCatalogResponse;
+      stale: boolean;
+      elapsedMs: number;
+    }
+  | {
+      type: 'listings';
+      source: CatalogSourceName;
+      items: ArtistCatalogListing[];
+      sourcerSummary: ArtistSourcerSummary;
+      durationMs: number;
+      elapsedMs: number;
+    }
+  | {
+      type: 'compiled';
+      catalog: ArtistCatalogResponse;
+      elapsedMs: number;
+    }
+  | {
+      type: 'translations';
+      patches: CatalogTranslationPatch[];
+      elapsedMs: number;
+    }
+  | {
+      type: 'done';
+      timings: ArtistCatalogTimings;
+      durationMs: number;
+    }
+  | {
+      type: 'error';
+      message: string;
+    };
+
 export interface ArtistCatalogResponse {
   query: string;
   scope: ArtistSearchScope;
   detectedAliases: string[];
   entries: ArtistCatalogEntry[];
   seriesGroups: ArtistSeriesGroup[];
+  borderlineLinks?: BorderlineLinkCandidate[];
   totalEntries: number;
   totalSeriesGroups: number;
   sourcers: ArtistSourcerSummary[];
@@ -400,4 +481,5 @@ export interface ArtistCatalogResponse {
     mdOffset?: number;
   };
   durationMs: number;
+  timings?: ArtistCatalogTimings;
 }

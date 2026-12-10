@@ -19,6 +19,7 @@ import {
 import { buildFormattedDescription } from '../publishers/MangaDotTagMapper.ts';
 import { parseChapterSpan } from '../compiler/parseChapterSpan.ts';
 import { DisjointSet } from '../compiler/linker.ts';
+import { resolveSeriesCustomization } from '../pipeline/SeriesMergePlanner.ts';
 import type { BundleKind, SeriesBundleItem, SeriesPlaceholderChapter } from '../../core/types.ts';
 
 const SOURCE_PRIORITY_ORDER: readonly CatalogSourceName[] = [
@@ -486,12 +487,11 @@ function synthesizeSeriesGroup(
     }
   }
 
-  // Apply persisted Merge Window customizations (order, chapter numbers, cover, title) if any member matches
-  const matchedCustomization = seriesCustomizations
-    ? groupEntries
-        .map((e) => seriesCustomizations[e.id])
-        .find((c) => Boolean(c))
-    : undefined;
+  // Apply persisted Merge Window customizations via deterministic member-set overlap resolution
+  const matchedCustomization = resolveSeriesCustomization(
+    groupEntries.map((e) => e.id),
+    seriesCustomizations
+  );
 
   if (matchedCustomization?.chapterOrder && matchedCustomization.chapterOrder.length > 0) {
     const orderIndex = new Map<string, number>();
@@ -576,12 +576,16 @@ function synthesizeSeriesGroup(
   const nativeBaseTitle =
     nativeCandidate && nativeCandidate !== baseTitle ? nativeCandidate : undefined;
 
+  const explicitCoverUrl =
+    typeof matchedCustomization?.coverUrl === 'string' && matchedCustomization.coverUrl.trim()
+      ? matchedCustomization.coverUrl.trim()
+      : null;
+
   const coverUrl =
-    matchedCustomization && matchedCustomization.coverUrl !== undefined
-      ? matchedCustomization.coverUrl
-      : primaryChapter.entry.coverUrl ||
-        groupEntries.map((e) => e.coverUrl).find((u): u is string => Boolean(u)) ||
-        null;
+    explicitCoverUrl ||
+    primaryChapter.entry.coverUrl ||
+    groupEntries.map((e) => e.coverUrl).find((u): u is string => Boolean(u)) ||
+    null;
 
   const dates = groupEntries
     .map((e) => e.releaseDate)

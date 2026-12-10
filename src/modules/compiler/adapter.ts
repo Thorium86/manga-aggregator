@@ -2,6 +2,7 @@ import type {
   ArtistCatalogEntry,
   ArtistCatalogListing,
   ArtistSeriesGroup,
+  BorderlineLinkCandidate,
   ChapterKind,
   ResolvedChapterItem,
   SeriesBundleItem,
@@ -152,6 +153,7 @@ export function adaptCompiledCatalog(
 ): {
   entries: ArtistCatalogEntry[];
   seriesGroups: ArtistSeriesGroup[];
+  borderlineLinks: BorderlineLinkCandidate[];
 } {
   const entryByWorkId = new Map<string, ArtistCatalogEntry>();
   for (const w of compiled.works) {
@@ -282,5 +284,9 @@ export function adaptCompiledCatalog(
     };
   });
 
-  return { entries, seriesGroups };
+  return {
+    entries,
+    seriesGroups,
+    borderlineLinks: compiled.borderlineLinks ?? [],
+  };
 }

@@ -10,12 +10,24 @@ import type {
   PipelineTargetMode,
 } from './types.ts';
 
+export const DEFAULT_CHAPTER_CONCURRENCY = 10;
+export const MAX_CHAPTER_CONCURRENCY = 20;
+
+export function clampChapterConcurrency(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_CHAPTER_CONCURRENCY;
+  }
+  return Math.max(1, Math.min(MAX_CHAPTER_CONCURRENCY, Math.floor(raw)));
+}
+
 export interface StartPipelineJobRequest {
   targetMode: PipelineTargetMode;
   existingMangaId?: string;
   draft?: MangaDotCreateDraft;
   coverUpload?: CoverUploadPayload;
   chapters: PipelineChapterDraft[];
+  /** Number of chapters to download/stitch/upload concurrently (default 10, max 20) */
+  chapterConcurrency?: number;
   /** Optional per-request MangaDot upload token override (kept strictly in server memory, never emitted in job state) */
   uploadTokenOverride?: string;
 }
@@ -276,17 +288,29 @@ export class PipelineOrchestrator {
         touch();
       }
 
-      // Step 2: Sequentially acquire, stitch, and upload every chapter
+      // Step 2: Acquire, stitch, and upload chapters concurrently within the configured chapter budget
+      const activeIndices: number[] = [];
       for (let idx = 0; idx < request.chapters.length; idx++) {
         const chapterDraft = request.chapters[idx];
         const chapterRun = state.chapters[idx];
         if (!chapterRun) continue;
         if (onlyChapterIds && !onlyChapterIds.has(chapterDraft.id)) continue;
+        activeIndices.push(idx);
+      }
+
+      const chapterConcurrency = clampChapterConcurrency(request.chapterConcurrency);
+      const workerCount = Math.min(chapterConcurrency, Math.max(1, activeIndices.length));
+      let nextCursor = 0;
+
+      const processSingleChapter = async (idx: number): Promise<void> => {
+        const chapterDraft = request.chapters[idx];
+        const chapterRun = state.chapters[idx];
+        if (!chapterRun) return;
 
         if (signal.aborted) {
           chapterRun.stage = 'cancelled';
           touch();
-          continue;
+          return;
         }
 
         const chapterStart = performance.now();
@@ -376,7 +400,18 @@ export class PipelineOrchestrator {
           }
           touch();
         }
-      }
+      };
+
+      const runChapterWorker = async () => {
+        while (true) {
+          const slot = nextCursor;
+          nextCursor += 1;
+          if (slot >= activeIndices.length) break;
+          await processSingleChapter(activeIndices[slot]);
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runChapterWorker()));
 
       // Finalize job status
       if (signal.aborted) {
