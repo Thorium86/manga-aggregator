@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   CheckSquare,
   Clock,
+  DownloadCloud,
   ExternalLink,
   GitMerge,
   ImageOff,
@@ -50,6 +51,7 @@ import {
   type PipelineChapterDraft,
   type PipelineJobState,
   type ResolveResponse,
+  type SelectiveResolveResponse,
 } from '../types/api';
 import { inferScanlator } from '../modules/parsers/ScanlatorInferrer';
 import {
@@ -66,7 +68,18 @@ import {
   mergeDraftWithRegenerated,
   type SelectiveSourceConfig,
 } from '../modules/pipeline/SelectiveRegenerator';
+import {
+  buildLoadAllTargetsForCatalog,
+  createInitialLoadAllState,
+  DEFAULT_LOAD_ALL_CONCURRENCY,
+  MAX_LOAD_ALL_EXTRA_PAGES,
+  mergeHydratedChaptersIntoBase,
+  runCatalogLoadAllQueue,
+  type CatalogLoadAllState,
+  type CatalogLoadAllTarget,
+} from '../modules/pipeline/CatalogLoadAll';
 import { CatalogBatchUploadPanel } from './CatalogBatchUploadPanel';
+import { CatalogLoadAllBar } from './CatalogLoadAllBar';
 import {
   MangaDotUploadWorkbench,
   type WorkbenchEditSnapshot,
@@ -86,6 +99,7 @@ import {
 const ARTIST_HISTORY_KEY = 'manga-metadata-hub:artist-history:v1';
 const CATALOG_UPLOADS_KEY = 'manga-metadata-hub:catalog-uploads:v1';
 const CATALOG_EXCLUDED_KEY = 'manga-metadata-hub:catalog-excluded:v1';
+const CATALOG_AUTOLOAD_KEY = 'manga-metadata-hub:catalog-autoload:v1';
 
 const ARTIST_PRESETS: Array<{ label: string; query: string; scope: ArtistSearchScope }> = [
   { label: 'Minamoto', query: 'Minamoto', scope: 'artist' },
@@ -508,15 +522,29 @@ function getEntryCoverage(entry: ArtistCatalogEntry): AcquisitionCoverage {
   };
 }
 
-function getCoverageFromSnapshot(snap: WorkbenchEditSnapshot): AcquisitionCoverage {
-  const total = snap.chapters.length;
-  const sourced = snap.chapters.filter((ch) => ch.segments.length > 0).length;
+function getCoverageFromChapters(chapters: PipelineChapterDraft[]): AcquisitionCoverage {
+  const total = chapters.length;
+  const sourced = chapters.filter((ch) => ch.segments.length > 0).length;
   return {
     total,
     sourced,
     missing: Math.max(0, total - sourced),
     ready: total > 0 && sourced === total,
   };
+}
+
+function getCoverageFromSnapshot(snap: WorkbenchEditSnapshot): AcquisitionCoverage {
+  return getCoverageFromChapters(snap.chapters);
+}
+
+function loadAutoLoadPreference(): boolean {
+  try {
+    const raw = localStorage.getItem(CATALOG_AUTOLOAD_KEY);
+    if (raw === null) return true;
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
 }
 
 function getSeriesEditKey(seriesId: string): string {
@@ -802,26 +830,86 @@ export function ArtistCatalogView({
   const [showRegenPanel, setShowRegenPanel] = useState(false);
   const [regenNoticeByKey, setRegenNoticeByKey] = useState<Record<string, string>>({});
 
+  // Load All metadata + chapter material state (auto-runs on artist load when enabled)
+  const [autoLoadOnSearch, setAutoLoadOnSearch] = useState<boolean>(loadAutoLoadPreference);
+  const [loadAllState, setLoadAllState] = useState<CatalogLoadAllState>(createInitialLoadAllState);
+  const [hydratedChaptersByKey, setHydratedChaptersByKey] = useState<
+    Record<string, PipelineChapterDraft[]>
+  >({});
+  const loadAllAbortRef = useRef<AbortController | null>(null);
+  const sessionEditsRef = useRef(sessionEdits);
+  sessionEditsRef.current = sessionEdits;
+  const hydratedChaptersRef = useRef(hydratedChaptersByKey);
+  hydratedChaptersRef.current = hydratedChaptersByKey;
+  const resolvedCacheRef = useRef(resolvedCache);
+  resolvedCacheRef.current = resolvedCache;
+
   const lastHandledNonce = useRef<number>(0);
 
+  useEffect(() => {
+    return () => {
+      loadAllAbortRef.current?.abort();
+    };
+  }, []);
+
+  const toggleAutoLoadOnSearch = () => {
+    setAutoLoadOnSearch((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(CATALOG_AUTOLOAD_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const getSeriesChapters = (series: ArtistSeriesGroup): PipelineChapterDraft[] => {
+    const key = getSeriesEditKey(series.id);
+    return hydratedChaptersByKey[key] ?? buildInitialChaptersForSeries(series);
+  };
+
+  const getEntryChapters = (entry: ArtistCatalogEntry): PipelineChapterDraft[] => {
+    const key = getEntryEditKey(entry.id);
+    return hydratedChaptersByKey[key] ?? buildInitialChaptersForEntry(entry);
+  };
+
   const getEffectiveSeriesCoverage = (series: ArtistSeriesGroup): AcquisitionCoverage => {
-    const saved = sessionEdits[getSeriesEditKey(series.id)];
-    return saved?.isDirty ? getCoverageFromSnapshot(saved) : getSeriesCoverage(series);
+    const key = getSeriesEditKey(series.id);
+    const saved = sessionEdits[key];
+    if (saved?.isDirty) return getCoverageFromSnapshot(saved);
+    const hydrated = hydratedChaptersByKey[key];
+    if (hydrated) return getCoverageFromChapters(hydrated);
+    return getSeriesCoverage(series);
   };
 
   const getEffectiveEntryCoverage = (entry: ArtistCatalogEntry): AcquisitionCoverage => {
-    const saved = sessionEdits[getEntryEditKey(entry.id)];
-    return saved?.isDirty ? getCoverageFromSnapshot(saved) : getEntryCoverage(entry);
+    const key = getEntryEditKey(entry.id);
+    const saved = sessionEdits[key];
+    if (saved?.isDirty) return getCoverageFromSnapshot(saved);
+    const hydrated = hydratedChaptersByKey[key];
+    if (hydrated) return getCoverageFromChapters(hydrated);
+    return getEntryCoverage(entry);
   };
 
   const getEffectiveSeriesTitle = (series: ArtistSeriesGroup): string => {
     const saved = sessionEdits[getSeriesEditKey(series.id)];
-    return saved?.isDirty && saved.draft.title.trim() ? saved.draft.title.trim() : series.baseTitle;
+    if (saved?.isDirty && saved.draft.title.trim()) return saved.draft.title.trim();
+    const primaryMeta = resolvedCache[series.primaryChapterId]?.metadata;
+    if (primaryMeta && !series.isMultiChapter) {
+      const resolvedTitle = primaryMeta.title.english || primaryMeta.title.display;
+      if (resolvedTitle?.trim()) return resolvedTitle.trim();
+    }
+    return series.baseTitle;
   };
 
   const getEffectiveEntryTitle = (entry: ArtistCatalogEntry): string => {
     const saved = sessionEdits[getEntryEditKey(entry.id)];
-    return saved?.isDirty && saved.draft.title.trim() ? saved.draft.title.trim() : entry.displayTitle;
+    if (saved?.isDirty && saved.draft.title.trim()) return saved.draft.title.trim();
+    const resolvedTitle =
+      resolvedCache[entry.id]?.metadata.title.english ||
+      resolvedCache[entry.id]?.metadata.title.display;
+    return resolvedTitle?.trim() || entry.displayTitle;
   };
 
   const getEffectiveSeriesCover = (series: ArtistSeriesGroup): string | null | undefined => {
@@ -830,7 +918,7 @@ export function ArtistCatalogView({
       if (saved.localCover?.previewUrl) return saved.localCover.previewUrl;
       if (saved.draft.coverUrl.trim()) return saved.draft.coverUrl.trim();
     }
-    return series.coverUrl;
+    return series.coverUrl || resolvedCache[series.primaryChapterId]?.metadata.coverUrl || null;
   };
 
   const getEffectiveEntryCover = (entry: ArtistCatalogEntry): string | null | undefined => {
@@ -839,7 +927,7 @@ export function ArtistCatalogView({
       if (saved.localCover?.previewUrl) return saved.localCover.previewUrl;
       if (saved.draft.coverUrl.trim()) return saved.draft.coverUrl.trim();
     }
-    return entry.coverUrl;
+    return entry.coverUrl || resolvedCache[entry.id]?.metadata.coverUrl || null;
   };
 
   const handleSnapshotChange = (editKey: string, snapshot: WorkbenchEditSnapshot) => {
@@ -1002,6 +1090,12 @@ export function ArtistCatalogView({
       return;
     }
 
+    // Cancel any in-flight Load All run for the previous artist
+    loadAllAbortRef.current?.abort();
+    loadAllAbortRef.current = null;
+    setLoadAllState(createInitialLoadAllState());
+    setHydratedChaptersByKey({});
+
     setQueryInput(clean);
     setScope(targetScope);
     setSearching(true);
@@ -1080,6 +1174,17 @@ export function ArtistCatalogView({
         ),
       ].slice(0, 10);
       persistArtistHistory(nextHistory);
+
+      // Automatically load full metadata and pull chapter material on catalog load when enabled
+      if (autoLoadOnSearch && payload.entries.length > 0) {
+        void runLoadAll({
+          fetchRemainingPages: false,
+          forceReload: false,
+          overrideCatalog: payload,
+          overrideSeriesGroups: initialGroups,
+          overrideViewMode: viewMode,
+        });
+      }
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Unable to search artist catalog.');
     } finally {
@@ -1095,81 +1200,430 @@ export function ArtistCatalogView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalRequest]);
 
+  const fetchNextCatalogPage = async (
+    currentCatalog: ArtistCatalogResponse,
+    activeOverrides: ChapterGroupingOverrides,
+    signal?: AbortSignal
+  ): Promise<ArtistCatalogResponse> => {
+    const dlsiteSummary = currentCatalog.sourcers.find((s) => s.sourceName === 'dlsite');
+    const muSummary = currentCatalog.sourcers.find((s) => s.sourceName === 'mangaupdates');
+    const mdSummary = currentCatalog.sourcers.find((s) => s.sourceName === 'mangadex');
+
+    const res = await fetch('/api/artist/works', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        query: currentCatalog.query,
+        scope: currentCatalog.scope,
+        isLoadMore: true,
+        dlsitePage: currentCatalog.nextCursors.dlsitePage,
+        ehNext: currentCatalog.nextCursors.ehNext,
+        nhPage: currentCatalog.nextCursors.nhPage,
+        mdOffset: currentCatalog.nextCursors.mdOffset,
+        dlsiteCreatorId: dlsiteSummary?.detectedCreatorId,
+        muAuthorId: muSummary?.detectedCreatorId,
+        mdAuthorId: mdSummary?.detectedCreatorId,
+        aliases: currentCatalog.detectedAliases,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Pagination failed with status ${res.status}`);
+    }
+
+    const nextPage = data as ArtistCatalogResponse;
+    const mergedEntries = mergePaginatedEntries(currentCatalog.entries, nextPage.entries);
+    const mergedAliases = Array.from(
+      new Set([...currentCatalog.detectedAliases, ...nextPage.detectedAliases])
+    );
+    const nextBySource = new Map(nextPage.sourcers.map((s) => [s.sourceName, s]));
+    const mergedSourcers = currentCatalog.sourcers.map((prevSrc) => {
+      const nextSrc = nextBySource.get(prevSrc.sourceName);
+      if (!nextSrc) {
+        return { ...prevSrc, hasMore: false };
+      }
+      nextBySource.delete(prevSrc.sourceName);
+      return {
+        ...nextSrc,
+        count: prevSrc.count + nextSrc.count,
+        durationMs: prevSrc.durationMs + nextSrc.durationMs,
+        detectedCreatorId: nextSrc.detectedCreatorId || prevSrc.detectedCreatorId,
+      };
+    });
+    for (const extraSrc of nextBySource.values()) {
+      mergedSourcers.push(extraSrc);
+    }
+    const nextSeries = groupEntriesIntoSeries(mergedEntries, activeOverrides);
+
+    return {
+      ...currentCatalog,
+      detectedAliases: mergedAliases,
+      entries: mergedEntries,
+      totalEntries: mergedEntries.length,
+      seriesGroups: nextSeries,
+      totalSeriesGroups: nextSeries.length,
+      sourcers: mergedSourcers,
+      hasMore: nextPage.hasMore,
+      nextCursors: nextPage.nextCursors,
+      durationMs: currentCatalog.durationMs + nextPage.durationMs,
+    };
+  };
+
   const handleLoadMore = async () => {
     if (!catalog || !catalog.hasMore || loadingMore) return;
     setLoadingMore(true);
     setSearchError(null);
 
-    const dlsiteSummary = catalog.sourcers.find((s) => s.sourceName === 'dlsite');
-    const muSummary = catalog.sourcers.find((s) => s.sourceName === 'mangaupdates');
-    const mdSummary = catalog.sourcers.find((s) => s.sourceName === 'mangadex');
     try {
-      const res = await fetch('/api/artist/works', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: catalog.query,
-          scope: catalog.scope,
-          isLoadMore: true,
-          dlsitePage: catalog.nextCursors.dlsitePage,
-          ehNext: catalog.nextCursors.ehNext,
-          nhPage: catalog.nextCursors.nhPage,
-          mdOffset: catalog.nextCursors.mdOffset,
-          dlsiteCreatorId: dlsiteSummary?.detectedCreatorId,
-          muAuthorId: muSummary?.detectedCreatorId,
-          mdAuthorId: mdSummary?.detectedCreatorId,
-          aliases: catalog.detectedAliases,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Pagination failed with status ${res.status}`);
-      }
-
-      const nextPage = data as ArtistCatalogResponse;
-      setCatalog((prev) => {
-        if (!prev) return nextPage;
-        const mergedEntries = mergePaginatedEntries(prev.entries, nextPage.entries);
-        const mergedAliases = Array.from(
-          new Set([...prev.detectedAliases, ...nextPage.detectedAliases])
-        );
-        const nextBySource = new Map(nextPage.sourcers.map((s) => [s.sourceName, s]));
-        const mergedSourcers = prev.sourcers.map((prevSrc) => {
-          const nextSrc = nextBySource.get(prevSrc.sourceName);
-          if (!nextSrc) {
-            return { ...prevSrc, hasMore: false };
-          }
-          nextBySource.delete(prevSrc.sourceName);
-          return {
-            ...nextSrc,
-            count: prevSrc.count + nextSrc.count,
-            durationMs: prevSrc.durationMs + nextSrc.durationMs,
-            detectedCreatorId: nextSrc.detectedCreatorId || prevSrc.detectedCreatorId,
-          };
+      const mergedCatalog = await fetchNextCatalogPage(catalog, overrides);
+      setCatalog(mergedCatalog);
+      if (autoLoadOnSearch) {
+        const nextGroups =
+          mergedCatalog.seriesGroups && mergedCatalog.seriesGroups.length > 0
+            ? mergedCatalog.seriesGroups
+            : groupEntriesIntoSeries(mergedCatalog.entries, overrides);
+        void runLoadAll({
+          fetchRemainingPages: false,
+          forceReload: false,
+          overrideCatalog: mergedCatalog,
+          overrideSeriesGroups: nextGroups,
+          overrideViewMode: viewMode,
         });
-        for (const extraSrc of nextBySource.values()) {
-          mergedSourcers.push(extraSrc);
-        }
-        const nextSeries = groupEntriesIntoSeries(mergedEntries, overrides);
-
-        return {
-          ...prev,
-          detectedAliases: mergedAliases,
-          entries: mergedEntries,
-          totalEntries: mergedEntries.length,
-          seriesGroups: nextSeries,
-          totalSeriesGroups: nextSeries.length,
-          sourcers: mergedSourcers,
-          hasMore: nextPage.hasMore,
-          nextCursors: nextPage.nextCursors,
-          durationMs: prev.durationMs + nextPage.durationMs,
-        };
-      });
+      }
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Unable to load additional pages.');
     } finally {
       setLoadingMore(false);
     }
+  };
+
+  const handleStopLoadAll = () => {
+    loadAllAbortRef.current?.abort();
+    loadAllAbortRef.current = null;
+    setLoadAllState((prev) => ({
+      ...prev,
+      phase: prev.phase === 'idle' ? 'idle' : 'cancelled',
+      activeTitles: [],
+    }));
+  };
+
+  const runLoadAll = async (options?: {
+    fetchRemainingPages?: boolean;
+    forceReload?: boolean;
+    onlyTargetIds?: Set<string>;
+    overrideCatalog?: ArtistCatalogResponse;
+    overrideSeriesGroups?: ArtistSeriesGroup[];
+    overrideViewMode?: ViewMode;
+  }) => {
+    let workingCatalog = options?.overrideCatalog ?? catalog;
+    if (!workingCatalog) return;
+
+    const targetViewMode = options?.overrideViewMode ?? viewMode;
+    const fetchRemainingPages = options?.fetchRemainingPages === true;
+    const forceReload = options?.forceReload === true;
+
+    loadAllAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAllAbortRef.current = controller;
+
+    let pagesFetched = 0;
+    let workingSeriesGroups =
+      options?.overrideSeriesGroups ??
+      (!overridesEditedLocally && workingCatalog.seriesGroups && workingCatalog.seriesGroups.length > 0
+        ? workingCatalog.seriesGroups
+        : groupEntriesIntoSeries(workingCatalog.entries, overrides));
+
+    // Stage 1: Optionally pull every remaining paginated catalog page first
+    if (fetchRemainingPages && workingCatalog.hasMore) {
+      setLoadAllState((prev) => ({
+        ...createInitialLoadAllState(),
+        phase: 'paging',
+        pagesFetched: 0,
+        itemStatusById: forceReload ? {} : prev.itemStatusById,
+      }));
+      setLoadingMore(true);
+
+      try {
+        while (
+          workingCatalog.hasMore &&
+          pagesFetched < MAX_LOAD_ALL_EXTRA_PAGES &&
+          !controller.signal.aborted
+        ) {
+          const prevCount = workingCatalog.entries.length;
+          const nextMerged = await fetchNextCatalogPage(
+            workingCatalog,
+            overrides,
+            controller.signal
+          );
+          pagesFetched += 1;
+          workingCatalog = nextMerged;
+          workingSeriesGroups =
+            nextMerged.seriesGroups && nextMerged.seriesGroups.length > 0
+              ? nextMerged.seriesGroups
+              : groupEntriesIntoSeries(nextMerged.entries, overrides);
+          setCatalog(workingCatalog);
+          setLoadAllState((prev) => ({
+            ...prev,
+            phase: 'paging',
+            pagesFetched,
+          }));
+          if (nextMerged.entries.length <= prevCount) {
+            break;
+          }
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setLoadAllState((prev) => ({
+            ...prev,
+            errorSummary:
+              err instanceof Error
+                ? `Pagination paused early: ${err.message}`
+                : 'Pagination paused early.',
+          }));
+        }
+      } finally {
+        setLoadingMore(false);
+      }
+
+      if (controller.signal.aborted) {
+        setLoadAllState((prev) => ({ ...prev, phase: 'cancelled', activeTitles: [] }));
+        return;
+      }
+    }
+
+    // Build hydration + material pull targets
+    const alreadyLoadedIds = new Set<string>();
+    if (!forceReload && !options?.onlyTargetIds) {
+      if (targetViewMode === 'grouped') {
+        for (const s of workingSeriesGroups) {
+          const key = getSeriesEditKey(s.id);
+          if (resolvedCacheRef.current[s.primaryChapterId] && hydratedChaptersRef.current[key]) {
+            alreadyLoadedIds.add(s.id);
+          }
+        }
+      } else {
+        for (const e of workingCatalog.entries) {
+          const key = getEntryEditKey(e.id);
+          if (resolvedCacheRef.current[e.id] && hydratedChaptersRef.current[key]) {
+            alreadyLoadedIds.add(e.id);
+          }
+        }
+      }
+    }
+
+    let targets = buildLoadAllTargetsForCatalog({
+      viewMode: targetViewMode,
+      seriesGroups: workingSeriesGroups,
+      entries: workingCatalog.entries,
+      alreadyLoadedIds,
+      forceReload: forceReload || Boolean(options?.onlyTargetIds),
+    });
+
+    if (options?.onlyTargetIds && options.onlyTargetIds.size > 0) {
+      targets = targets.filter((t) => options.onlyTargetIds!.has(t.targetId));
+    }
+
+    if (targets.length === 0) {
+      setLoadAllState((prev) => ({
+        ...prev,
+        phase: 'completed',
+        pagesFetched,
+        activeTitles: [],
+        errorSummary: undefined,
+      }));
+      return;
+    }
+
+    const seriesById = new Map(workingSeriesGroups.map((s) => [s.id, s]));
+    const entryById = new Map(workingCatalog.entries.map((e) => [e.id, e]));
+
+    setLoadAllState((prev) => {
+      const nextStatus: Record<string, 'queued' | 'loading' | 'loaded' | 'error'> = forceReload
+        ? {}
+        : { ...prev.itemStatusById };
+      const nextErrors: Record<string, string> = forceReload ? {} : { ...prev.itemErrorById };
+      for (const t of targets) {
+        nextStatus[t.targetId] = 'queued';
+        delete nextErrors[t.targetId];
+      }
+      return {
+        phase: 'hydrating',
+        pagesFetched,
+        totalTargets: targets.length,
+        completedTargets: 0,
+        failedTargets: 0,
+        chaptersPulled: 0,
+        activeTitles: [],
+        itemStatusById: nextStatus,
+        itemErrorById: nextErrors,
+        errorSummary: undefined,
+      };
+    });
+
+    const outcome = await runCatalogLoadAllQueue<SelectiveResolveResponse>({
+      targets,
+      concurrency: DEFAULT_LOAD_ALL_CONCURRENCY,
+      signal: controller.signal,
+      executeTarget: async (target: CatalogLoadAllTarget, signal: AbortSignal) => {
+        const res = await fetch('/api/resolve/selective', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            query: target.query,
+            artist: target.artist,
+            circle: target.circle,
+            enabledSources: target.enabledSources,
+            explicitSources: target.explicitSources,
+            autoFindChapters: true,
+            extraChapterUrls: target.extraChapterUrls,
+          }),
+        });
+        const data = (await res.json()) as SelectiveResolveResponse;
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `Hydration failed (HTTP ${res.status})`);
+        }
+        return data;
+      },
+      onItemStart: (target) => {
+        setLoadAllState((prev) => ({
+          ...prev,
+          activeTitles: Array.from(new Set([...prev.activeTitles, target.title])).slice(0, 4),
+          itemStatusById: {
+            ...prev.itemStatusById,
+            [target.targetId]: 'loading',
+          },
+        }));
+      },
+      onItemDone: (target, data) => {
+        // 1. Cache full 5-source canonical metadata on the primary entry
+        setResolvedCache((prev) => ({
+          ...prev,
+          [target.primaryEntryId]: {
+            metadata: data.metadata,
+            durationMs: data.durationMs,
+          },
+        }));
+        setResolveErrors((prev) => {
+          if (!(target.primaryEntryId in prev)) return prev;
+          const next = { ...prev };
+          delete next[target.primaryEntryId];
+          return next;
+        });
+
+        // 2. Merge pulled chapter material into hydratedChaptersByKey without marking as manually edited
+        const discoveredChapters = data.discoveredChapters ?? [];
+        const baseChapters =
+          hydratedChaptersRef.current[target.editKey] ??
+          (targetViewMode === 'grouped'
+            ? seriesById.has(target.targetId)
+              ? buildInitialChaptersForSeries(seriesById.get(target.targetId)!)
+              : []
+            : entryById.has(target.targetId)
+              ? buildInitialChaptersForEntry(entryById.get(target.targetId)!)
+              : []);
+
+        const mergedMaterial = mergeHydratedChaptersIntoBase(baseChapters, discoveredChapters);
+        const pulledDelta =
+          mergedMaterial.attachedCount + mergedMaterial.addedCount + mergedMaterial.enrichedCount;
+
+        setHydratedChaptersByKey((prev) => ({
+          ...prev,
+          [target.editKey]: mergedMaterial.chapters,
+        }));
+
+        // 3. If the user already manually edited this entry, non-destructively fill only missing fields & chapters
+        const existingEdit = sessionEditsRef.current[target.editKey];
+        if (existingEdit?.isDirty) {
+          const regenDraft = buildMangaDotDraftFromMetadata(data.metadata).draft;
+          const draftMerge = mergeDraftWithRegenerated(
+            existingEdit.draft,
+            regenDraft,
+            'fill-missing'
+          );
+          const editChapterMerge = mergeHydratedChaptersIntoBase(
+            existingEdit.chapters,
+            discoveredChapters
+          );
+          if (
+            draftMerge.updatedFields.length > 0 ||
+            editChapterMerge.attachedCount > 0 ||
+            editChapterMerge.addedCount > 0 ||
+            editChapterMerge.enrichedCount > 0
+          ) {
+            setSessionEdits((prev) => ({
+              ...prev,
+              [target.editKey]: {
+                ...existingEdit,
+                draft: draftMerge.draft,
+                chapters: editChapterMerge.chapters,
+              },
+            }));
+            setEditRevisions((prev) => ({
+              ...prev,
+              [target.editKey]: (prev[target.editKey] ?? 0) + 1,
+            }));
+          }
+        }
+
+        setLoadAllState((prev) => ({
+          ...prev,
+          completedTargets: prev.completedTargets + 1,
+          chaptersPulled:
+            prev.chaptersPulled +
+            (pulledDelta > 0 ? pulledDelta : discoveredChapters.length),
+          activeTitles: prev.activeTitles.filter((t) => t !== target.title),
+          itemStatusById: {
+            ...prev.itemStatusById,
+            [target.targetId]: 'loaded',
+          },
+        }));
+      },
+      onItemError: (target, message) => {
+        setResolveErrors((prev) => ({
+          ...prev,
+          [target.primaryEntryId]: message,
+        }));
+        setLoadAllState((prev) => ({
+          ...prev,
+          failedTargets: prev.failedTargets + 1,
+          activeTitles: prev.activeTitles.filter((t) => t !== target.title),
+          itemStatusById: {
+            ...prev.itemStatusById,
+            [target.targetId]: 'error',
+          },
+          itemErrorById: {
+            ...prev.itemErrorById,
+            [target.targetId]: message,
+          },
+        }));
+      },
+    });
+
+    if (loadAllAbortRef.current === controller) {
+      loadAllAbortRef.current = null;
+    }
+
+    setLoadAllState((prev) => ({
+      ...prev,
+      phase: outcome.cancelled ? 'cancelled' : 'completed',
+      activeTitles: [],
+    }));
+  };
+
+  const handleRetryFailedLoadAll = () => {
+    const failedIds = new Set(
+      Object.entries(loadAllState.itemStatusById)
+        .filter(([, status]) => status === 'error')
+        .map(([id]) => id)
+    );
+    if (failedIds.size === 0) return;
+    void runLoadAll({
+      fetchRemainingPages: false,
+      forceReload: true,
+      onlyTargetIds: failedIds,
+    });
   };
 
   const resolveEntryDeep = async (entry: ArtistCatalogEntry, force = false) => {
@@ -1536,7 +1990,8 @@ export function ArtistCatalogView({
     const map = new Map<string, MissingInfoReport>();
     if (!catalog) return map;
     for (const entry of catalog.entries) {
-      const saved = sessionEdits[getEntryEditKey(entry.id)];
+      const editKey = getEntryEditKey(entry.id);
+      const saved = sessionEdits[editKey];
       if (saved?.isDirty) {
         map.set(
           entry.id,
@@ -1550,7 +2005,7 @@ export function ArtistCatalogView({
           })
         );
       } else {
-        const chapters = buildInitialChaptersForEntry(entry);
+        const chapters = hydratedChaptersByKey[editKey] ?? buildInitialChaptersForEntry(entry);
         map.set(
           entry.id,
           auditCatalogEntryMissingInfo(
@@ -1563,12 +2018,13 @@ export function ArtistCatalogView({
       }
     }
     return map;
-  }, [catalog, resolvedMetaById, failedCovers, sessionEdits]);
+  }, [catalog, resolvedMetaById, failedCovers, sessionEdits, hydratedChaptersByKey]);
 
   const seriesMissingById = useMemo(() => {
     const map = new Map<string, MissingInfoReport>();
     for (const series of seriesGroups) {
-      const saved = sessionEdits[getSeriesEditKey(series.id)];
+      const editKey = getSeriesEditKey(series.id);
+      const saved = sessionEdits[editKey];
       if (saved?.isDirty) {
         map.set(
           series.id,
@@ -1582,7 +2038,7 @@ export function ArtistCatalogView({
           })
         );
       } else {
-        const chapters = buildInitialChaptersForSeries(series);
+        const chapters = hydratedChaptersByKey[editKey] ?? buildInitialChaptersForSeries(series);
         map.set(
           series.id,
           auditSeriesMissingInfo(
@@ -1595,7 +2051,7 @@ export function ArtistCatalogView({
       }
     }
     return map;
-  }, [seriesGroups, resolvedMetaById, failedCovers, sessionEdits]);
+  }, [seriesGroups, resolvedMetaById, failedCovers, sessionEdits, hydratedChaptersByKey]);
 
   const matchesUploadFilter = (
     coverage: AcquisitionCoverage,
@@ -1928,6 +2384,8 @@ export function ArtistCatalogView({
     uploadRecords,
     excludedUploads,
     sessionEdits,
+    hydratedChaptersByKey,
+    resolvedCache,
   ]);
 
   // Active drawer target data for MangaDotUploadWorkbench
@@ -1936,8 +2394,8 @@ export function ArtistCatalogView({
 
     if (viewMode === 'grouped' && selectedSeries) {
       const metadata = buildSeriesCanonicalMetadata(selectedSeries, resolvedCache);
-      const chapters = buildInitialChaptersForSeries(selectedSeries);
       const editKey = getSeriesEditKey(selectedSeries.id);
+      const chapters = getSeriesChapters(selectedSeries);
       const savedSnapshot = sessionEdits[editKey] ?? null;
       const isDirty = Boolean(savedSnapshot?.isDirty);
       const recordKey = normalizeTitleRecordKey(selectedSeries.baseTitle);
@@ -1972,8 +2430,8 @@ export function ArtistCatalogView({
     if (viewMode === 'flat' && selectedEntry) {
       const metadata =
         resolvedCache[selectedEntry.id]?.metadata ?? buildFallbackMetadata(selectedEntry);
-      const chapters = buildInitialChaptersForEntry(selectedEntry);
       const editKey = getEntryEditKey(selectedEntry.id);
+      const chapters = getEntryChapters(selectedEntry);
       const savedSnapshot = sessionEdits[editKey] ?? null;
       const isDirty = Boolean(savedSnapshot?.isDirty);
       const recordKey = normalizeTitleRecordKey(selectedEntry.displayTitle);
@@ -2015,6 +2473,7 @@ export function ArtistCatalogView({
     seriesMissingById,
     entryMissingById,
     sessionEdits,
+    hydratedChaptersByKey,
   ]);
 
   const handleApplySelectiveRegen = (result: SelectiveRegenResultPayload) => {
@@ -2297,12 +2756,16 @@ export function ArtistCatalogView({
           skippedExcluded += 1;
           continue;
         }
-        const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
+        const seriesEditKey = getSeriesEditKey(series.id);
+        const savedEdit = sessionEdits[seriesEditKey];
         const isEdited = Boolean(savedEdit?.isDirty);
         const excludedChapterIds = new Set(
           series.chapters.filter((ch) => isEntryExcluded(ch.entry)).map((ch) => `ch-${ch.entryId}`)
         );
-        const rawChapters = isEdited && savedEdit ? savedEdit.chapters : buildInitialChaptersForSeries(series);
+        const rawChapters =
+          isEdited && savedEdit
+            ? savedEdit.chapters
+            : hydratedChaptersByKey[seriesEditKey] ?? buildInitialChaptersForSeries(series);
         const sourcedChapters = rawChapters.filter(
           (ch) => ch.segments.length > 0 && !excludedChapterIds.has(ch.id)
         );
@@ -2375,9 +2838,13 @@ export function ArtistCatalogView({
           skippedExcluded += 1;
           continue;
         }
-        const savedEdit = sessionEdits[getEntryEditKey(entry.id)];
+        const entryEditKey = getEntryEditKey(entry.id);
+        const savedEdit = sessionEdits[entryEditKey];
         const isEdited = Boolean(savedEdit?.isDirty);
-        const rawChapters = isEdited && savedEdit ? savedEdit.chapters : buildInitialChaptersForEntry(entry);
+        const rawChapters =
+          isEdited && savedEdit
+            ? savedEdit.chapters
+            : hydratedChaptersByKey[entryEditKey] ?? buildInitialChaptersForEntry(entry);
         const sourcedChapters = rawChapters.filter((ch) => ch.segments.length > 0);
         if (sourcedChapters.length === 0) {
           skippedUnsourced += 1;
@@ -2639,6 +3106,18 @@ export function ArtistCatalogView({
             aria-label="Artist or circle name"
             className="flex-1 h-9 px-3 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-xs text-slate-900 dark:text-[#F1F5F9] placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6] transition-colors"
           />
+          <label
+            title="Automatically resolve full 5-source metadata and pull chapter material for every entry whenever an artist catalog loads"
+            className="h-9 px-3 inline-flex items-center gap-2 bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#262C3D] rounded-md text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none whitespace-nowrap shrink-0"
+          >
+            <input
+              type="checkbox"
+              checked={autoLoadOnSearch}
+              onChange={toggleAutoLoadOnSearch}
+              className="w-3.5 h-3.5 accent-[#2563EB] cursor-pointer"
+            />
+            <span>Auto-load all</span>
+          </label>
           <button
             type="submit"
             disabled={searching || queryInput.trim().length < 2}
@@ -2888,6 +3367,44 @@ export function ArtistCatalogView({
                 >
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                   <span>Missing Info ({catalogMetrics.missingInfoCount})</span>
+                </button>
+
+                {/* Load All Metadata & Chapter Material Action */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (loadAllState.phase === 'paging' || loadAllState.phase === 'hydrating') {
+                      handleStopLoadAll();
+                    } else {
+                      void runLoadAll({
+                        fetchRemainingPages: catalog.hasMore,
+                        forceReload: false,
+                      });
+                    }
+                  }}
+                  disabled={catalogMetrics.totalItems === 0}
+                  title="Load remaining catalog pages, hydrate full 5-source metadata, and pull chapter material for every entry"
+                  className={`h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    loadAllState.phase === 'paging' || loadAllState.phase === 'hydrating'
+                      ? 'border-rose-300 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/35 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/55'
+                      : 'border-emerald-500/40 dark:border-emerald-500/40 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50'
+                  }`}
+                >
+                  {loadAllState.phase === 'paging' || loadAllState.phase === 'hydrating' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span className="tabular-nums">
+                        {loadAllState.phase === 'paging'
+                          ? `Paging (${loadAllState.pagesFetched}) · Stop`
+                          : `Loading ${loadAllState.completedTargets}/${loadAllState.totalTargets} · Stop`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <DownloadCloud className="w-3.5 h-3.5" />
+                      <span>{catalog.hasMore ? 'Load All (+Pages)' : 'Load All'}</span>
+                    </>
+                  )}
                 </button>
 
                 {/* Scan MangaDot Presence Action */}
@@ -3257,6 +3774,21 @@ export function ArtistCatalogView({
             )}
           </section>
 
+          {/* Live Load All Progress Bar */}
+          <CatalogLoadAllBar
+            state={loadAllState}
+            hasMorePages={catalog.hasMore}
+            onStop={handleStopLoadAll}
+            onRetryFailed={handleRetryFailedLoadAll}
+            onReloadAll={() =>
+              void runLoadAll({
+                fetchRemainingPages: catalog.hasMore,
+                forceReload: true,
+              })
+            }
+            onDismiss={() => setLoadAllState(createInitialLoadAllState())}
+          />
+
           {/* Live Concurrent Batch Upload Queue */}
           {activeBatch && (
             <CatalogBatchUploadPanel
@@ -3290,9 +3822,8 @@ export function ArtistCatalogView({
                   const displayCover = getEffectiveSeriesCover(series);
                   const coverage = getEffectiveSeriesCoverage(series);
                   const effectiveRows =
-                    isEdited && savedEdit
-                      ? savedEdit.chapters
-                      : buildInitialChaptersForSeries(series);
+                    isEdited && savedEdit ? savedEdit.chapters : getSeriesChapters(series);
+                  const loadStatus = loadAllState.itemStatusById[series.id];
                   const uniqueChapterNumbers = Array.from(
                     new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
                   );
@@ -3485,6 +4016,17 @@ export function ArtistCatalogView({
                                 · Edited
                               </span>
                             )}
+                            {loadStatus === 'loading' && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#2563EB] dark:text-[#60A5FA]">
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                <span>Loading</span>
+                              </span>
+                            )}
+                            {loadStatus === 'loaded' && (
+                              <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                · Loaded
+                              </span>
+                            )}
                           </div>
                           {missingReport?.hasMissing && (
                             <div
@@ -3531,9 +4073,7 @@ export function ArtistCatalogView({
                   const displayCover = getEffectiveSeriesCover(series);
                   const coverage = getEffectiveSeriesCoverage(series);
                   const effectiveRows =
-                    isEdited && savedEdit
-                      ? savedEdit.chapters
-                      : buildInitialChaptersForSeries(series);
+                    isEdited && savedEdit ? savedEdit.chapters : getSeriesChapters(series);
                   const uniqueChapterNumbers = Array.from(
                     new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
                   );
@@ -3730,6 +4270,7 @@ export function ArtistCatalogView({
                 const displayTitle = getEffectiveEntryTitle(entry);
                 const displayCover = getEffectiveEntryCover(entry);
                 const coverage = getEffectiveEntryCoverage(entry);
+                const loadStatus = loadAllState.itemStatusById[entry.id];
                 const missingReport = entryMissingById.get(entry.id);
                 const badge = resolveUploadBadge(getRecordForTitle(entry.displayTitle));
                 const batchItem = batchItemById.get(entry.id);
@@ -3898,6 +4439,17 @@ export function ArtistCatalogView({
                           {isEdited && (
                             <span className="text-[10px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
                               · Edited
+                            </span>
+                          )}
+                          {loadStatus === 'loading' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#2563EB] dark:text-[#60A5FA]">
+                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              <span>Loading</span>
+                            </span>
+                          )}
+                          {loadStatus === 'loaded' && (
+                            <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                              · Loaded
                             </span>
                           )}
                         </div>
@@ -4111,7 +4663,7 @@ export function ArtistCatalogView({
 
           {/* Pagination Footer */}
           {catalog.hasMore && (
-            <div className="flex justify-center pt-1">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={handleLoadMore}
@@ -4126,6 +4678,24 @@ export function ArtistCatalogView({
                 ) : (
                   <span>Load More Catalog Works</span>
                 )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void runLoadAll({
+                    fetchRemainingPages: true,
+                    forceReload: false,
+                  })
+                }
+                disabled={
+                  loadingMore ||
+                  loadAllState.phase === 'paging' ||
+                  loadAllState.phase === 'hydrating'
+                }
+                className="h-9 px-5 inline-flex items-center gap-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] rounded-md transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <DownloadCloud className="w-3.5 h-3.5" />
+                <span>Load All Remaining Pages &amp; Material</span>
               </button>
             </div>
           )}
