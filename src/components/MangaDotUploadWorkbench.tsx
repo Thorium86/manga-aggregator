@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowUp,
   Check,
@@ -55,6 +56,7 @@ import {
   type AcquisitionProbeResult,
   type AcquisitionSegmentDraft,
   type AcquisitionSourceType,
+  type ChapterSplitBackup,
   type MangaDotSearchMatch,
   type MangaDotStatusResponse,
   type PipelineChapterDraft,
@@ -67,6 +69,10 @@ import {
 } from '../types/api';
 
 import { mergeDraftWithRegenerated } from '../modules/pipeline/SelectiveRegenerator';
+import {
+  applyUniversalChapterSplit,
+  revertUniversalChapterSplit,
+} from '../modules/pipeline/ChapterSplitManager';
 import {
   CompilationSplitModal,
   type CompilationSplitTarget,
@@ -85,6 +91,7 @@ export interface WorkbenchEditSnapshot {
   targetMode: PipelineTargetMode;
   existingMangaId: string;
   chapters: PipelineChapterDraft[];
+  splitBackups?: ChapterSplitBackup[];
   localCover: LocalCoverState | null;
   isDirty: boolean;
 }
@@ -328,6 +335,9 @@ export function MangaDotUploadWorkbench({
   const [chapters, setChapters] = useState<PipelineChapterDraft[]>(() =>
     initialSnapshot ? initialSnapshot.chapters.map((c) => ({ ...c })) : initialChapters
   );
+  const [splitBackups, setSplitBackups] = useState<ChapterSplitBackup[]>(() =>
+    initialSnapshot?.splitBackups ? [...initialSnapshot.splitBackups] : []
+  );
   const [selectedChapterIds, setSelectedChapterIds] = useState<string[]>([]);
 
   // Cover & entry form UI state
@@ -361,7 +371,10 @@ export function MangaDotUploadWorkbench({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [showMissingChaptersOnly, setShowMissingChaptersOnly] = useState(false);
   const [chapterLanguageFilter, setChapterLanguageFilter] = useState<string>('all');
-  const [splitModalChapterId, setSplitModalChapterId] = useState<string | null>(null);
+  const [splitModalState, setSplitModalState] = useState<{
+    chapterId?: string;
+    backupId?: string;
+  } | null>(null);
 
   // Duplicate search on MangaDot
   const [searchingDupes, setSearchingDupes] = useState(false);
@@ -428,6 +441,7 @@ export function MangaDotUploadWorkbench({
       setDraft(clonedDraft);
       setAltTitlesText(clonedDraft.alt_titles.join('\n'));
       setChapters(initialSnapshot.chapters.map((ch) => ({ ...ch, segments: ch.segments.map((s) => ({ ...s })) })));
+      setSplitBackups(initialSnapshot.splitBackups ? [...initialSnapshot.splitBackups] : []);
       setTargetMode(initialSnapshot.targetMode);
       setExistingMangaId(initialSnapshot.existingMangaId);
       setLocalCover(initialSnapshot.localCover ? { ...initialSnapshot.localCover } : null);
@@ -448,6 +462,7 @@ export function MangaDotUploadWorkbench({
     setDraft(nextDraft);
     setAltTitlesText(nextDraft.alt_titles.join('\n'));
     setChapters(initialChapters.map((ch) => ({ ...ch, segments: ch.segments.map((s) => ({ ...s })) })));
+    setSplitBackups([]);
     setTargetMode(initialExistingMatch ? 'existing-id' : 'create-new');
     setExistingMangaId(initialExistingMatch ? String(initialExistingMatch.id) : '');
     setLocalCover(null);
@@ -503,10 +518,11 @@ export function MangaDotUploadWorkbench({
       targetMode,
       existingMangaId,
       chapters,
+      splitBackups,
       localCover,
       isDirty: true,
     });
-  }, [draft, targetMode, existingMangaId, chapters, localCover]);
+  }, [draft, targetMode, existingMangaId, chapters, splitBackups, localCover]);
 
   // Persist ad-hoc page queue to localStorage when storageKey is set
   useEffect(() => {
@@ -2566,19 +2582,18 @@ export function MangaDotUploadWorkbench({
 
                   {!isRunning && (
                     <div className="flex items-center gap-2 shrink-0">
-                      {ch.segments.length === 1 &&
-                        (ch.segments[0].sourceUrl || ch.segments[0].cbzToken) &&
-                        (/^(?:0|00)$/.test(ch.chapterNumber.trim()) ||
-                          (ch.segments[0].pageCount ?? 0) >= 60 ||
-                          /complete|omnibus|compilation|総集編|完全版/i.test(ch.title)) && (
+                      {ch.segments.length >= 1 &&
+                        (ch.segments[0].sourceUrl ||
+                          ch.segments[0].cbzToken ||
+                          (ch.segments[0].pageCount ?? 0) > 0) && (
                           <button
                             type="button"
-                            onClick={() => setSplitModalChapterId(ch.id)}
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer whitespace-nowrap"
-                            title="Inspect page boundaries and optionally split into separate chapters"
+                            onClick={() => setSplitModalState({ chapterId: ch.id })}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer whitespace-nowrap"
+                            title="Split this chapter by manual Start → End page ranges and assign new chapter numbers (original is kept as backup)"
                           >
                             <Scissors className="w-3 h-3" />
-                            <span>Inspect &amp; Split</span>
+                            <span>Split Chapter</span>
                           </button>
                         )}
                       {ch.segments.length > 1 && (
@@ -2746,6 +2761,94 @@ export function MangaDotUploadWorkbench({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Dedicated Separate Section: Chapter Splits & Original Backups (with Revert) */}
+      {splitBackups.length > 0 && (
+        <div className="mt-4 pt-3.5 border-t border-slate-200 dark:border-[#242938] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Archive className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
+              <h4 className="text-xs font-semibold text-slate-800 dark:text-[#F1F5F9]">
+                Chapter Splits &amp; Backups
+              </h4>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                · {splitBackups.length} original{splitBackups.length === 1 ? '' : 's'} preserved
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Original chapters are excluded from upload until reverted
+            </span>
+          </div>
+
+          <div className="divide-y divide-slate-200 dark:divide-[#242938] rounded-md border border-slate-200 dark:border-[#242938] bg-slate-50/70 dark:bg-[#0E1119] overflow-hidden">
+            {splitBackups.map((backup) => {
+              const orig = backup.originalChapter;
+              const origPages = orig.segments.reduce((sum, s) => sum + (s.pageCount || 0), 0);
+              const activeChildren = chapters.filter((c) => backup.splitChapterIds.includes(c.id));
+
+              return (
+                <div
+                  key={backup.id}
+                  className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-semibold text-slate-900 dark:text-[#F1F5F9] tabular-nums">
+                        Backup Ch. {orig.chapterNumber || '?'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">
+                        ·
+                      </span>
+                      <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
+                        {orig.title || backup.sourceLabel}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-400">
+                        ·
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {orig.language.toUpperCase()}
+                        {origPages > 0 ? ` · ${origPages}p` : ''}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      Split into{' '}
+                      {activeChildren.length > 0
+                        ? activeChildren
+                            .map((c) => {
+                              const pr = c.segments[0]?.pageRange;
+                              return `Ch. ${c.chapterNumber}${pr ? ` (p.${pr.startPage}-${pr.endPage})` : ''}`;
+                            })
+                            .join(', ')
+                        : `${backup.proposals.length} range(s) (children modified/removed)`}
+                    </p>
+                  </div>
+
+                  {!isRunning && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSplitModalState({ backupId: backup.id })}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#171B26] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-[#2563EB] hover:text-[#2563EB] dark:hover:text-[#60A5FA] transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Scissors className="w-3 h-3" />
+                        <span>Edit Split</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRevertChapterSplit(backup.id)}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-[11px] font-medium text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Revert to Original</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </section>
@@ -3183,14 +3286,24 @@ export function MangaDotUploadWorkbench({
   );
 
   const splitModalTarget: CompilationSplitTarget | null = useMemo(() => {
-    if (!splitModalChapterId) return null;
-    const ch = chapters.find((c) => c.id === splitModalChapterId);
+    if (!splitModalState) return null;
+
+    const editingBackup = splitModalState.backupId
+      ? splitBackups.find((b) => b.id === splitModalState.backupId)
+      : undefined;
+    const ch = editingBackup
+      ? editingBackup.originalChapter
+      : splitModalState.chapterId
+        ? chapters.find((c) => c.id === splitModalState.chapterId)
+        : undefined;
     const seg = ch?.segments[0];
     if (!ch || !seg) return null;
+
     const siblingPageCounts = chapters
       .filter(
         (other) =>
           other.id !== ch.id &&
+          !(editingBackup && editingBackup.splitChapterIds.includes(other.id)) &&
           !/^(?:0|00)$/.test(other.chapterNumber.trim()) &&
           other.segments.reduce((s, x) => s + (x.pageCount || 0), 0) > 0
       )
@@ -3199,56 +3312,62 @@ export function MangaDotUploadWorkbench({
         title: other.title,
         pageCount: other.segments.reduce((s, x) => s + (x.pageCount || 0), 0),
       }));
+
     return {
       label: ch.title || seg.title || `Ch. ${ch.chapterNumber}`,
+      baseChapterNumber: ch.chapterNumber,
       cbzToken: seg.cbzToken,
       sourceUrl: seg.sourceUrl,
       totalPagesHint: seg.pageCount,
       sourceTypeHint: seg.sourceType,
       seriesChapterPageCounts: siblingPageCounts.length >= 2 ? siblingPageCounts : undefined,
+      initialProposals: editingBackup?.proposals,
+      isEditingExistingSplit: Boolean(editingBackup),
     };
-  }, [splitModalChapterId, chapters]);
+  }, [splitModalState, chapters, splitBackups]);
 
   const handleApproveChapterSplit = (proposals: SplitProposalItem[]) => {
-    if (!splitModalChapterId) return;
-    setChapters((prev) => {
-      const idx = prev.findIndex((c) => c.id === splitModalChapterId);
-      if (idx === -1) return prev;
-      const sourceChapter = prev[idx];
-      const baseSeg = sourceChapter.segments[0];
-      if (!baseSeg) return prev;
+    if (!splitModalState) return;
+    const editingBackup = splitModalState.backupId
+      ? splitBackups.find((b) => b.id === splitModalState.backupId)
+      : undefined;
+    const sourceChapter = editingBackup
+      ? editingBackup.originalChapter
+      : splitModalState.chapterId
+        ? chapters.find((c) => c.id === splitModalState.chapterId)
+        : undefined;
 
-      const replacementRows: PipelineChapterDraft[] = proposals.map((p, pIdx) => ({
-        id: `${sourceChapter.id}-split-${pIdx + 1}-${Date.now()}`,
-        chapterNumber: p.chapterNumber.trim() || String(pIdx + 1),
-        volume: sourceChapter.volume,
-        title: p.title.trim() || `Chapter ${p.chapterNumber || pIdx + 1}`,
-        language: sourceChapter.language,
-        scanlationGroup: sourceChapter.scanlationGroup,
-        scanlatorSource: sourceChapter.scanlatorSource,
-        scanlatorCandidates: sourceChapter.scanlatorCandidates,
-        segments: [
-          {
-            ...baseSeg,
-            id: `${baseSeg.id}-part-${pIdx + 1}`,
-            cbzChapterIndex: p.cbzChapterIndex ?? baseSeg.cbzChapterIndex,
-            pageRange: { startPage: p.startPage, endPage: p.endPage },
-            pageCount: p.pageCount,
-          },
-        ],
-      }));
+    if (!sourceChapter) {
+      setSplitModalState(null);
+      return;
+    }
 
-      const next = [...prev];
-      next.splice(idx, 1, ...replacementRows);
-      return next;
+    const applied = applyUniversalChapterSplit({
+      chapters,
+      splitBackups,
+      sourceChapter,
+      proposals,
+      existingBackupId: editingBackup?.id,
     });
-    setSplitModalChapterId(null);
+    setChapters(applied.chapters);
+    setSplitBackups(applied.splitBackups);
+    setSplitModalState(null);
+  };
+
+  const handleRevertChapterSplit = (backupId: string) => {
+    const reverted = revertUniversalChapterSplit({
+      chapters,
+      splitBackups,
+      backupId,
+    });
+    setChapters(reverted.chapters);
+    setSplitBackups(reverted.splitBackups);
   };
 
   const splitModalElement = (
     <CompilationSplitModal
       target={splitModalTarget}
-      onClose={() => setSplitModalChapterId(null)}
+      onClose={() => setSplitModalState(null)}
       onApproveSplit={(proposals) => handleApproveChapterSplit(proposals)}
     />
   );

@@ -341,9 +341,18 @@ export interface SeriesPlaceholderChapter {
   coveredByBundleIds: string[];
 }
 
+export interface SeriesCustomizationOverride {
+  title?: string;
+  coverUrl?: string | null;
+  chapterOrder?: string[];
+  chapterNumbers?: Record<string, string>;
+}
+
 export interface ChapterGroupingOverrides {
   forcedMerges: string[][];
   forcedSplits: string[];
+  discardedEntryIds?: string[];
+  seriesCustomizations?: Record<string, SeriesCustomizationOverride>;
 }
 
 export interface ArtistSeriesGroup {

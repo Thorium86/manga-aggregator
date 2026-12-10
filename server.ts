@@ -570,7 +570,14 @@ async function startServer() {
           .filter(Boolean)
       : [];
 
-    const overrides: ChapterGroupingOverrides = { forcedMerges, forcedSplits };
+    const overrides: ChapterGroupingOverrides = {
+      forcedMerges,
+      forcedSplits,
+      ...(Array.isArray(raw.discardedEntryIds) ? { discardedEntryIds: raw.discardedEntryIds } : {}),
+      ...(raw.seriesCustomizations && typeof raw.seriesCustomizations === 'object'
+        ? { seriesCustomizations: raw.seriesCustomizations }
+        : {}),
+    };
     const saved = saveArtistOverrides(artist, scope, overrides);
     res.json({ ok: true, artist, scope, overrides: saved });
   });

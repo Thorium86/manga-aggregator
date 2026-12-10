@@ -622,10 +622,15 @@ export function linkEditionsIntoSeries(
   }
 
   // 2. Synthesize Work objects for each connected component
+  const discardedIds = new Set(options?.overrides?.discardedEntryIds ?? []);
   const allWorks: Work[] = [];
   for (const memberIndices of componentMembers.values()) {
     const componentEditions = memberIndices.map((idx) => editions[idx]);
-    allWorks.push(synthesizeWorkFields(componentEditions, options?.queryCreator));
+    const work = synthesizeWorkFields(componentEditions, options?.queryCreator);
+    if (discardedIds.size > 0 && Array.from(discardedIds).some((id) => workMatchesId(work, id))) {
+      continue;
+    }
+    allWorks.push(work);
   }
 
   // 3. Constrained Union-Find: group Works (and Bundles) into Series

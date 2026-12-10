@@ -90,6 +90,13 @@ import {
   CompilationSplitModal,
   type CompilationSplitTarget,
 } from './CompilationSplitModal';
+import { SeriesMergeWindowModal } from './SeriesMergeWindowModal';
+import {
+  applyMergeWindowPlan,
+  restoreDiscardedEntries,
+  type MergeSeriesLane,
+} from '../modules/pipeline/SeriesMergePlanner';
+import { applyUniversalChapterSplit } from '../modules/pipeline/ChapterSplitManager';
 import type { SeriesBundleItem, SplitProposalItem } from '../types/api';
 import {
   SelectiveSourceRegenPanel,
@@ -808,6 +815,7 @@ export function ArtistCatalogView({
   const [showChapterSplitPanel, setShowChapterSplitPanel] = useState(false);
   const [mergeSelectMode, setMergeSelectMode] = useState(false);
   const [selectedMergeSeriesIds, setSelectedMergeSeriesIds] = useState<string[]>([]);
+  const [mergeWindowOpen, setMergeWindowOpen] = useState(false);
 
   // Concurrent MangaDot batch upload state (default: 8 simultaneous uploads)
   const [batchSelectMode, setBatchSelectMode] = useState(false);
@@ -1080,8 +1088,15 @@ export function ArtistCatalogView({
     return groupEntriesIntoSeries(catalog.entries, overrides);
   }, [catalog, overrides, overridesEditedLocally]);
 
+  const discardedEntryCount = overrides.discardedEntryIds?.length ?? 0;
+
   const hasManualOverrides =
-    overrides.forcedMerges.length > 0 || overrides.forcedSplits.length > 0;
+    overrides.forcedMerges.length > 0 ||
+    overrides.forcedSplits.length > 0 ||
+    discardedEntryCount > 0 ||
+    Boolean(
+      overrides.seriesCustomizations && Object.keys(overrides.seriesCustomizations).length > 0
+    );
 
   const runArtistSearch = async (targetQuery: string, targetScope: ArtistSearchScope) => {
     const clean = targetQuery.trim();
@@ -1145,7 +1160,14 @@ export function ArtistCatalogView({
         .then((r) => (r.ok ? r.json() : null))
         .then((ovData) => {
           if (ovData?.ok && ovData.overrides) {
-            setOverrides(ovData.overrides as ChapterGroupingOverrides);
+            const loaded = ovData.overrides as ChapterGroupingOverrides;
+            setOverrides(loaded);
+            if (
+              (loaded.discardedEntryIds && loaded.discardedEntryIds.length > 0) ||
+              (loaded.seriesCustomizations && Object.keys(loaded.seriesCustomizations).length > 0)
+            ) {
+              setOverridesEditedLocally(true);
+            }
           }
         })
         .catch(() => {
@@ -1784,14 +1806,60 @@ export function ArtistCatalogView({
 
   const handleMergeSelectedRows = () => {
     if (selectedMergeSeriesIds.length < 2) return;
-    const expandedEntryIds: string[] = [];
-    for (const sid of selectedMergeSeriesIds) {
-      const grp = seriesGroups.find((g) => g.id === sid);
-      if (grp) {
-        grp.chapters.forEach((ch) => expandedEntryIds.push(ch.entryId));
+    setMergeWindowOpen(true);
+  };
+
+  const handleCoverMergeClick = (series: ArtistSeriesGroup) => {
+    setBatchSelectMode(false);
+    setSelectedBatchIds([]);
+    if (!mergeSelectMode) {
+      setMergeSelectMode(true);
+      setSelectedMergeSeriesIds([series.id]);
+      return;
+    }
+    setSelectedMergeSeriesIds((prev) =>
+      prev.includes(series.id) ? prev.filter((id) => id !== series.id) : [...prev, series.id]
+    );
+  };
+
+  const handleApplyMergeWindow = (lanes: MergeSeriesLane[]) => {
+    if (!catalog) return;
+    const { nextOverrides, primaryAnchorEntryId } = applyMergeWindowPlan(overrides, lanes);
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+
+    // Clear stale hydrated/edited caches for affected series so new order, numbers & cover render immediately
+    const affectedSeriesIds = new Set(lanes.map((l) => l.id));
+    setHydratedChaptersByKey((prev) => {
+      const next = { ...prev };
+      for (const sid of affectedSeriesIds) {
+        delete next[getSeriesEditKey(sid)];
+      }
+      return next;
+    });
+
+    setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
+    setMergeWindowOpen(false);
+    setMergeSelectMode(false);
+    setSelectedMergeSeriesIds([]);
+
+    if (primaryAnchorEntryId) {
+      const keptSeries = nextGroups.find((g) =>
+        g.chapters.some((ch) => ch.entryId === primaryAnchorEntryId)
+      );
+      if (keptSeries) {
+        setSelectedSeriesId(keptSeries.id);
       }
     }
-    handleMergeEntryIds(expandedEntryIds);
+  };
+
+  const handleRestoreDiscarded = () => {
+    if (!catalog || discardedEntryCount === 0) return;
+    const nextOverrides = restoreDiscardedEntries(overrides);
+    setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
   };
 
   const handleSplitChapter = (entryId: string) => {
@@ -3646,8 +3714,20 @@ export function ArtistCatalogView({
                         onClick={handleMergeSelectedRows}
                         className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap cursor-pointer tabular-nums"
                       >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Merge {selectedMergeSeriesIds.length} Selected</span>
+                        <GitMerge className="w-3.5 h-3.5" />
+                        <span>Open Merge Window ({selectedMergeSeriesIds.length})</span>
+                      </button>
+                    )}
+
+                    {discardedEntryCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleRestoreDiscarded}
+                        title="Restore chapters discarded when deleting series in the Merge Window"
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55 transition-colors whitespace-nowrap cursor-pointer tabular-nums"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Restore {discardedEntryCount} Discarded</span>
                       </button>
                     )}
 
@@ -3665,6 +3745,44 @@ export function ArtistCatalogView({
                 )}
               </div>
             </div>
+
+            {/* Active Merge Selection Bar */}
+            {mergeSelectMode && viewMode === 'grouped' && (
+              <div className="pt-2.5 border-t border-slate-100 dark:border-[#1E2330] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <GitMerge className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
+                  <span className="font-semibold text-slate-900 dark:text-[#F1F5F9] tabular-nums">
+                    {selectedMergeSeriesIds.length} series selected for merge
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {selectedMergeSeriesIds.length < 2
+                      ? 'Click at least one more series card or cover merge icon to open the Merge Window.'
+                      : 'Ready — open the Merge Window to switch chapters, pick cover art, sort chronologically, and choose kept vs. deleted series.'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMergeSelectMode(false);
+                      setSelectedMergeSeriesIds([]);
+                    }}
+                    className="h-7 px-2.5 rounded border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedMergeSeriesIds.length < 2}
+                    onClick={handleMergeSelectedRows}
+                    className="h-7 px-3 inline-flex items-center gap-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    <span>Open Merge Window ({selectedMergeSeriesIds.length})</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Concurrent Batch Selection Bar */}
             {batchSelectMode && (
@@ -3943,6 +4061,39 @@ export function ArtistCatalogView({
                           )}
                         </div>
 
+                        {/* On-Cover Merge Icon Button (enters merge selection pre-selecting this series) */}
+                        <button
+                          type="button"
+                          aria-pressed={isMergeSelected}
+                          aria-label={
+                            isMergeSelected
+                              ? `Remove ${displayTitle} from merge selection`
+                              : `Select ${displayTitle} to merge with another series`
+                          }
+                          title={
+                            isMergeSelected
+                              ? 'Selected for merge — click to deselect'
+                              : 'Select series for Merge Window'
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCoverMergeClick(series);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.stopPropagation();
+                            }
+                          }}
+                          className={`absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border backdrop-blur-[2px] transition-colors cursor-pointer ${
+                            isMergeSelected
+                              ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white border-blue-300/70 shadow-xs'
+                              : 'bg-slate-950/75 hover:bg-[#2563EB] text-slate-100 hover:text-white border-white/20 hover:border-blue-300/70 opacity-90 group-hover:opacity-100'
+                          }`}
+                        >
+                          <GitMerge className="w-3 h-3 shrink-0" />
+                          <span>{isMergeSelected ? 'Selected' : 'Merge'}</span>
+                        </button>
+
                         <button
                           type="button"
                           aria-pressed={isExcluded}
@@ -4132,7 +4283,7 @@ export function ArtistCatalogView({
                           ) : null}
                         </div>
                       )}
-                      <div className="relative w-10 h-14 rounded overflow-hidden bg-slate-100 dark:bg-[#0D1017] shrink-0">
+                      <div className="relative w-10 h-14 rounded overflow-hidden bg-slate-100 dark:bg-[#0D1017] shrink-0 group/listcover">
                         {displayCover && !coverBroken ? (
                           <img
                             src={displayCover}
@@ -4151,6 +4302,23 @@ export function ArtistCatalogView({
                             <ImageOff className="w-4 h-4" />
                           </div>
                         )}
+                        <button
+                          type="button"
+                          aria-pressed={isMergeSelected}
+                          aria-label={`Select ${displayTitle} for merge`}
+                          title={isMergeSelected ? 'Selected for merge' : 'Select for Merge Window'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCoverMergeClick(series);
+                          }}
+                          className={`absolute bottom-0.5 right-0.5 p-1 rounded border transition-opacity cursor-pointer ${
+                            isMergeSelected
+                              ? 'bg-[#2563EB] text-white border-blue-300 opacity-100'
+                              : 'bg-slate-950/80 text-white border-white/25 opacity-0 group-hover/listcover:opacity-100 focus:opacity-100'
+                          }`}
+                        >
+                          <GitMerge className="w-2.5 h-2.5" />
+                        </button>
                       </div>
 
                       <div className={`min-w-0 flex-1 ${isExcluded ? 'opacity-75' : ''}`}>
@@ -5113,30 +5281,6 @@ export function ArtistCatalogView({
                         : acqEd?.language === 'Korean'
                           ? 'ko'
                           : 'en';
-                  const splitRows: PipelineChapterDraft[] = proposals.map((p, idx) => ({
-                    id: `bundle-split-${bundle.entryId}-${idx + 1}-${Date.now()}`,
-                    chapterNumber: p.chapterNumber.trim() || String(idx + 1),
-                    volume: '',
-                    title: p.title.trim() || `Chapter ${p.chapterNumber || idx + 1}`,
-                    language: langCode,
-                    scanlationGroup: '',
-                    segments: acqEd
-                      ? [
-                          {
-                            id: `seg-split-${bundle.entryId}-${idx + 1}`,
-                            sourceType: acqEd.source === 'nhentai' ? 'nhentai' : 'e-hentai',
-                            sourceId: acqEd.sourceId,
-                            sourceUrl: acqEd.url,
-                            pageRange: { startPage: p.startPage, endPage: p.endPage },
-                            title: acqEd.title,
-                            coverUrl: acqEd.coverUrl ?? null,
-                            pageCount: p.pageCount,
-                            language: acqEd.language,
-                            probeStatus: 'ready',
-                          },
-                        ]
-                      : [],
-                  }));
 
                   const editKey = activeDrawerData.editKey;
                   const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
@@ -5148,21 +5292,53 @@ export function ArtistCatalogView({
                         ? String(activeDrawerData.badge.mangaId)
                         : '',
                     chapters: activeDrawerData.chapters,
+                    splitBackups: [],
                     localCover: null,
                     isDirty: true,
                   };
 
-                  // Replace matching Ch. 00 row if present, otherwise append the split chapters
-                  const filteredExisting = baseSnapshot.chapters.filter(
+                  // Find the matching Ch. 00 chapter or synthesize a clean source chapter backup
+                  const matchingCh00 = baseSnapshot.chapters.find(
                     (c) =>
-                      !(
-                        /^(?:0|00)$/.test(c.chapterNumber.trim()) &&
-                        c.segments.some((s) => acqEd && s.sourceUrl === acqEd.url)
-                      )
+                      /^(?:0|00)$/.test(c.chapterNumber.trim()) &&
+                      c.segments.some((s) => acqEd && s.sourceUrl === acqEd.url)
                   );
+                  const sourceChapter: PipelineChapterDraft = matchingCh00 ?? {
+                    id: `bundle-origin-${bundle.entryId}`,
+                    chapterNumber: '00',
+                    volume: '',
+                    title: 'COMPLETE EDITION',
+                    language: langCode,
+                    scanlationGroup: '',
+                    segments: acqEd
+                      ? [
+                          {
+                            id: `seg-origin-${bundle.entryId}`,
+                            sourceType: acqEd.source === 'nhentai' ? 'nhentai' : 'e-hentai',
+                            sourceId: acqEd.sourceId,
+                            sourceUrl: acqEd.url,
+                            title: acqEd.title,
+                            coverUrl: acqEd.coverUrl ?? null,
+                            pageCount: acqEd.pageCount ?? bundle.entry.pageCount,
+                            language: acqEd.language,
+                            probeStatus: 'ready',
+                          },
+                        ]
+                      : [],
+                  };
+
+                  const applied = applyUniversalChapterSplit({
+                    chapters: baseSnapshot.chapters,
+                    splitBackups: baseSnapshot.splitBackups ?? [],
+                    sourceChapter,
+                    proposals,
+                    sourceLabel: bundle.entry.displayTitle,
+                  });
+
                   handleSnapshotChange(editKey, {
                     ...baseSnapshot,
-                    chapters: [...filteredExisting, ...splitRows],
+                    chapters: applied.chapters,
+                    splitBackups: applied.splitBackups,
                     isDirty: true,
                   });
                   setEditRevisions((prev) => ({ ...prev, [editKey]: (prev[editKey] ?? 0) + 1 }));
@@ -5196,6 +5372,20 @@ export function ArtistCatalogView({
             </div>
           </aside>
         </div>
+      )}
+
+      {/* Interactive Dynamic Series Merge Window Modal */}
+      {mergeWindowOpen && (
+        <SeriesMergeWindowModal
+          selectedSeries={selectedMergeSeriesIds
+            .map((id) => seriesGroups.find((g) => g.id === id))
+            .filter((g): g is ArtistSeriesGroup => Boolean(g))}
+          resolvedCovers={Object.fromEntries(
+            Object.entries(resolvedCache).map(([id, rec]) => [id, rec.metadata.coverUrl])
+          )}
+          onClose={() => setMergeWindowOpen(false)}
+          onApply={handleApplyMergeWindow}
+        />
       )}
     </div>
   );

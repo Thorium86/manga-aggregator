@@ -146,8 +146,13 @@ export function groupEntriesIntoSeries(
 ): ArtistSeriesGroup[] {
   if (entries.length === 0) return [];
 
-  const entryById = new Map<string, ArtistCatalogEntry>(entries.map((e) => [e.id, e]));
-  const descById = new Map(entries.map((e) => [e.id, getEntryDescriptors(e)]));
+  const discardedSet = new Set(overrides?.discardedEntryIds ?? []);
+  const activeEntries =
+    discardedSet.size > 0 ? entries.filter((e) => !discardedSet.has(e.id)) : entries;
+  if (activeEntries.length === 0) return [];
+
+  const entryById = new Map<string, ArtistCatalogEntry>(activeEntries.map((e) => [e.id, e]));
+  const descById = new Map(activeEntries.map((e) => [e.id, getEntryDescriptors(e)]));
 
   const forcedSplitSet = new Set(overrides?.forcedSplits ?? []);
   const assignedIds = new Set<string>();
@@ -170,7 +175,7 @@ export function groupEntriesIntoSeries(
   }
 
   // 2. Isolate entries the user explicitly split out (unless placed into a manual merge above)
-  for (const entry of entries) {
+  for (const entry of activeEntries) {
     if (assignedIds.has(entry.id)) continue;
     if (forcedSplitSet.has(entry.id)) {
       assignedIds.add(entry.id);
@@ -179,7 +184,7 @@ export function groupEntriesIntoSeries(
   }
 
   // 3. Automatic transitive union-find dual-script base-title grouping for remaining entries
-  const remainingEntries = entries.filter((e) => !assignedIds.has(e.id));
+  const remainingEntries = activeEntries.filter((e) => !assignedIds.has(e.id));
   if (remainingEntries.length > 0) {
     const dsu = new DisjointSet(remainingEntries.length);
     const keyToFirstIdx = new Map<string, number>();
@@ -213,7 +218,13 @@ export function groupEntriesIntoSeries(
 
   // 4. Synthesize ordered chapters, typed bundles, placeholders & unified metadata for each group
   const seriesGroups = rawGroups.map((group) =>
-    synthesizeSeriesGroup(group.entryIds, group.isManualGroup, entryById, descById)
+    synthesizeSeriesGroup(
+      group.entryIds,
+      group.isManualGroup,
+      entryById,
+      descById,
+      overrides?.seriesCustomizations
+    )
   );
 
   // Sort: multi-chapter & multi-source works with newest release dates first
@@ -233,7 +244,8 @@ function synthesizeSeriesGroup(
   entryIds: string[],
   isManualGroup: boolean,
   entryById: Map<string, ArtistCatalogEntry>,
-  descById: Map<string, ReturnType<typeof getEntryDescriptors>>
+  descById: Map<string, ReturnType<typeof getEntryDescriptors>>,
+  seriesCustomizations?: ChapterGroupingOverrides['seriesCustomizations']
 ): ArtistSeriesGroup {
   const groupEntries = entryIds
     .map((id) => entryById.get(id))
@@ -474,6 +486,50 @@ function synthesizeSeriesGroup(
     }
   }
 
+  // Apply persisted Merge Window customizations (order, chapter numbers, cover, title) if any member matches
+  const matchedCustomization = seriesCustomizations
+    ? groupEntries
+        .map((e) => seriesCustomizations[e.id])
+        .find((c) => Boolean(c))
+    : undefined;
+
+  if (matchedCustomization?.chapterOrder && matchedCustomization.chapterOrder.length > 0) {
+    const orderIndex = new Map<string, number>();
+    matchedCustomization.chapterOrder.forEach((id, idx) => {
+      if (!orderIndex.has(id)) orderIndex.set(id, idx);
+    });
+    rawChapters.sort((a, b) => {
+      const ia = orderIndex.get(a.entryId);
+      const ib = orderIndex.get(b.entryId);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return a.sortOrder - b.sortOrder;
+    });
+    rawChapters.forEach((ch, idx) => {
+      ch.sortOrder = idx + 1;
+    });
+  }
+
+  if (matchedCustomization?.chapterNumbers) {
+    for (const ch of rawChapters) {
+      const customNum = matchedCustomization.chapterNumbers[ch.entryId]?.trim();
+      if (!customNum) continue;
+      ch.chapterNumberText = customNum;
+      const parsedNum = Number.parseFloat(customNum);
+      if (Number.isFinite(parsedNum)) {
+        ch.chapterNumber = parsedNum;
+      }
+      if (customNum === '00' || customNum === '0') {
+        ch.chapterKind = 'compilation';
+        ch.chapterTitle = ch.chapterTitle || 'COMPLETE EDITION';
+        ch.chapterLabel = 'Ch. 00 — COMPLETE EDITION';
+      } else {
+        ch.chapterLabel = `Ch. ${customNum}`;
+      }
+    }
+  }
+
   // Pick Chapter 1 (earliest main chapter) as the primary anchor for cover and description fallback
   const primaryChapter =
     rawChapters.find((c) => c.chapterKind === 'main') ?? rawChapters[0];
@@ -504,9 +560,11 @@ function synthesizeSeriesGroup(
         (t): t is string => Boolean(t && t.trim() && !isJapaneseOrCjk(t))
       );
 
-  const baseTitle = isMultiChapter
-    ? englishBaseCandidate || primaryDesc.primary.baseTitle || primaryChapter.entry.displayTitle
-    : englishBaseCandidate || primaryChapter.entry.displayTitle;
+  const baseTitle =
+    matchedCustomization?.title?.trim() ||
+    (isMultiChapter
+      ? englishBaseCandidate || primaryDesc.primary.baseTitle || primaryChapter.entry.displayTitle
+      : englishBaseCandidate || primaryChapter.entry.displayTitle);
 
   const nativeCandidate = isMultiChapter
     ? primaryDesc.nativeDesc?.baseTitle ||
@@ -519,9 +577,11 @@ function synthesizeSeriesGroup(
     nativeCandidate && nativeCandidate !== baseTitle ? nativeCandidate : undefined;
 
   const coverUrl =
-    primaryChapter.entry.coverUrl ||
-    groupEntries.map((e) => e.coverUrl).find((u): u is string => Boolean(u)) ||
-    null;
+    matchedCustomization && matchedCustomization.coverUrl !== undefined
+      ? matchedCustomization.coverUrl
+      : primaryChapter.entry.coverUrl ||
+        groupEntries.map((e) => e.coverUrl).find((u): u is string => Boolean(u)) ||
+        null;
 
   const dates = groupEntries
     .map((e) => e.releaseDate)

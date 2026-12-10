@@ -78,6 +78,18 @@ export interface PipelineChapterDraft {
   segments: AcquisitionSegmentDraft[];
 }
 
+export interface ChapterSplitBackup {
+  id: string;
+  createdAt: string;
+  sourceLabel: string;
+  /** Full untouched backup of the original chapter before splitting */
+  originalChapter: PipelineChapterDraft;
+  /** Active split child chapter IDs currently in the upload queue */
+  splitChapterIds: string[];
+  /** Stored proposals so the user can re-open and adjust the split later */
+  proposals: SplitProposalItem[];
+}
+
 export type PipelineTargetMode = 'create-new' | 'existing-id';
 
 export type PipelineChapterRunStage =

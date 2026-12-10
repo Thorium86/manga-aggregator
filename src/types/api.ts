@@ -180,6 +180,7 @@ export type {
   FieldConflict,
   ResolvedChapterItem,
   SeriesBundleItem,
+  SeriesCustomizationOverride,
   SeriesPlaceholderChapter,
 } from '../core/types';
 
@@ -193,6 +194,7 @@ export type {
   CatalogBatchState,
   CatalogBatchStatus,
   CatalogUploadRecord,
+  ChapterSplitBackup,
   InspectSplitResponse,
   PipelineChapterDraft,
   PipelineChapterRunStage,
