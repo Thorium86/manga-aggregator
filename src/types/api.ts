@@ -172,11 +172,15 @@ export type {
   ArtistSearchScope,
   ArtistSeriesGroup,
   ArtistSourcerSummary,
+  BundleKind,
   CatalogSourceName,
   ChapterGroupingOverrides,
   ChapterKind,
   ExternalChapter,
+  FieldConflict,
   ResolvedChapterItem,
+  SeriesBundleItem,
+  SeriesPlaceholderChapter,
 } from '../core/types';
 
 export type {
@@ -189,6 +193,7 @@ export type {
   CatalogBatchState,
   CatalogBatchStatus,
   CatalogUploadRecord,
+  InspectSplitResponse,
   PipelineChapterDraft,
   PipelineChapterRunStage,
   PipelineChapterRunState,
@@ -198,6 +203,8 @@ export type {
   PipelineTargetMode,
   ScanlatorCandidate,
   ScanlatorSourceKind,
+  SplitProposalItem,
+  SplitProposalMethod,
   StageCbzResponse,
   StagedCbzChapterInfo,
 } from '../modules/pipeline/types';

@@ -611,6 +611,31 @@ export function InspectorView({
                 />
               ) : (
                 <div className="space-y-5">
+                  {metadata.conflicts && metadata.conflicts.length > 0 && (
+                    <div className="bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 rounded-md px-3.5 py-2.5 space-y-1.5 text-xs">
+                      <div className="flex items-center gap-1.5 font-semibold text-[#B45309] dark:text-[#FBBF24]">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Needs Review — Source Conflicts ({metadata.conflicts.length})</span>
+                      </div>
+                      <div className="space-y-1">
+                        {metadata.conflicts.map((conflict, idx) => (
+                          <div
+                            key={`${conflict.field}-${idx}`}
+                            className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-amber-900 dark:text-amber-200"
+                          >
+                            <span className="font-mono font-semibold uppercase text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40">
+                              {conflict.field}
+                            </span>
+                            <span>{conflict.reason}:</span>
+                            <span className="font-mono text-amber-800 dark:text-amber-300">
+                              {conflict.values.map((v) => `${v.source}=${v.value}`).join(' vs ')}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Compact Key-Value Attribution Strip */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                     <div className="min-w-0">
@@ -1158,6 +1183,7 @@ function SourceModulesPanel({
 
   const recordTone = (status: SourcerExecutionRecord['status']) => {
     if (status === 'matched') return 'text-[#16A34A] dark:text-[#22C55E]';
+    if (status === 'rejected') return 'text-[#D97706] dark:text-[#F59E0B]';
     if (status === 'error') return 'text-[#DC2626] dark:text-[#EF4444]';
     if (status === 'unmatched') return 'text-[#D97706] dark:text-[#F59E0B]';
     return 'text-slate-500 dark:text-slate-400';
@@ -1165,6 +1191,7 @@ function SourceModulesPanel({
 
   const recordLabel = (status: SourcerExecutionRecord['status']) => {
     if (status === 'matched') return 'Matched';
+    if (status === 'rejected') return 'Rejected';
     if (status === 'error') return 'Error';
     if (status === 'unmatched') return 'No Match';
     return 'Skipped';
@@ -1192,6 +1219,11 @@ function SourceModulesPanel({
                 <span className={`font-semibold ${recordTone(rec.status)}`}>
                   {recordLabel(rec.status)}
                 </span>
+                {rec.recoveredInPass2 && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-[#60A5FA] border border-blue-200/80 dark:border-blue-800/60">
+                    Recovered Pass 2
+                  </span>
+                )}
                 <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
                   ·
                 </span>
@@ -1254,6 +1286,13 @@ function SourceModulesPanel({
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Queried cleanly, no matching work found.
               </p>
+            )}
+
+            {rec.status === 'rejected' && (
+              <div className="text-xs text-[#B45309] dark:text-[#FBBF24] bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded px-3 py-1.5">
+                Excluded from canonical synthesis:{' '}
+                {rec.rejectionReason || 'Failed cross-source work-match validation'}
+              </div>
             )}
 
             {rec.status === 'error' && (

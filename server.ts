@@ -28,8 +28,13 @@ import {
   parseChapterDescriptor,
 } from './src/modules/aggregators/ChapterResolver.ts';
 import { PARSER_TEST_CASES } from './src/tests/parserTestCases.ts';
-import type { ArtistSearchScope, ParsedQuery } from './src/core/types.ts';
-import { AcquisitionEngine, isAllowedAcquisitionUrl, parseAcquisitionInput } from './src/modules/pipeline/AcquisitionEngine.ts';
+import type { ArtistSearchScope, CatalogSourceName, ChapterGroupingOverrides, ParsedQuery } from './src/core/types.ts';
+import {
+  AcquisitionEngine,
+  MAX_CH00_PAGES,
+  isAllowedAcquisitionUrl,
+  parseAcquisitionInput,
+} from './src/modules/pipeline/AcquisitionEngine.ts';
 import { ChapterAutoFinder } from './src/modules/pipeline/ChapterAutoFinder.ts';
 import { PipelineOrchestrator } from './src/modules/pipeline/PipelineOrchestrator.ts';
 import {
@@ -40,12 +45,16 @@ import {
   type CatalogBatchItemInput,
 } from './src/modules/pipeline/CatalogBatchManager.ts';
 import { ALL_METADATA_SOURCES } from './src/modules/pipeline/SelectiveRegenerator.ts';
+import {
+  loadArtistOverrides,
+  saveArtistOverrides,
+} from './src/modules/compiler/overrideStore.ts';
 import type {
   AcquisitionSegmentDraft,
+  AcquisitionSourceType,
   PipelineChapterDraft,
   PipelineTargetMode,
 } from './src/modules/pipeline/types.ts';
-import type { CatalogSourceName } from './src/core/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,6 +125,19 @@ function sanitizeUploadedFilename(headerVal: unknown): string {
   }
   const base = decoded.split(/[\\/]/).pop()?.trim() || 'uploaded_archive.cbz';
   return base.slice(0, MAX_INPUT_LENGTH);
+}
+
+function sanitizePageRange(
+  raw: unknown
+): { startPage: number; endPage: number } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const start = Number(obj.startPage);
+  const end = Number(obj.endPage);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return undefined;
+  const startPage = Math.max(1, Math.min(MAX_CH00_PAGES, Math.floor(start)));
+  const endPage = Math.max(startPage, Math.min(MAX_CH00_PAGES, Math.floor(end)));
+  return { startPage, endPage };
 }
 
 const MAX_UPLOAD_TOKEN_LENGTH = 512;
@@ -480,6 +502,8 @@ async function startServer() {
           .slice(0, 4)
       : undefined;
 
+    const recordFixture = req.body?.recordFixture === true || req.query.record === '1';
+
     try {
       const catalog = await artistCatalogAggregator.searchArtistWorks(rawQuery, {
         scope,
@@ -492,12 +516,63 @@ async function startServer() {
         muAuthorId,
         mdAuthorId,
         aliases,
+        recordFixture,
       });
       res.json(catalog);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Artist catalog discovery failed.';
       res.status(500).json({ error: message });
     }
+  });
+
+  // Disk-persisted manual merge/split overrides per artist (survives pagination & restarts)
+  app.get('/api/artist/overrides', (req: Request, res: Response) => {
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+    const scope = req.query.scope === 'circle' ? 'circle' : 'artist';
+    if (artist.length < 1 || artist.length > 120) {
+      res.status(400).json({ ok: false, error: 'Provide an artist name (1-120 chars).' });
+      return;
+    }
+    const overrides = loadArtistOverrides(artist, scope);
+    res.json({ ok: true, artist, scope, overrides });
+  });
+
+  app.put('/api/artist/overrides', (req: Request, res: Response) => {
+    const artist = typeof req.body?.artist === 'string' ? req.body.artist.trim() : '';
+    const scope = req.body?.scope === 'circle' ? 'circle' : 'artist';
+    if (artist.length < 1 || artist.length > 120) {
+      res.status(400).json({ ok: false, error: 'Provide an artist name (1-120 chars).' });
+      return;
+    }
+    const raw = req.body?.overrides;
+    if (!raw || typeof raw !== 'object') {
+      res.status(400).json({ ok: false, error: 'overrides object is required.' });
+      return;
+    }
+    const forcedMerges: string[][] = Array.isArray(raw.forcedMerges)
+      ? raw.forcedMerges
+          .slice(0, 200)
+          .filter((g: unknown): g is unknown[] => Array.isArray(g))
+          .map((g: unknown[]) =>
+            g
+              .filter((id: unknown): id is string => typeof id === 'string')
+              .map((id: string) => id.trim().slice(0, 120))
+              .filter(Boolean)
+              .slice(0, 50)
+          )
+          .filter((g: string[]) => g.length >= 2)
+      : [];
+    const forcedSplits: string[] = Array.isArray(raw.forcedSplits)
+      ? raw.forcedSplits
+          .slice(0, 500)
+          .filter((id: unknown): id is string => typeof id === 'string')
+          .map((id: string) => id.trim().slice(0, 120))
+          .filter(Boolean)
+      : [];
+
+    const overrides: ChapterGroupingOverrides = { forcedMerges, forcedSplits };
+    const saved = saveArtistOverrides(artist, scope, overrides);
+    res.json({ ok: true, artist, scope, overrides: saved });
   });
 
   app.post('/api/tags/normalize', (req: Request, res: Response) => {
@@ -889,6 +964,91 @@ async function startServer() {
     }
   );
 
+  // Three-tier compilation split boundary inspector (ArchiveInspector -> compiler page offsets -> manual)
+  app.post('/api/pipeline/inspect-split', async (req: Request, res: Response) => {
+    const cbzToken =
+      typeof req.body?.cbzToken === 'string' && /^[a-f0-9]{10,80}$/i.test(req.body.cbzToken.trim())
+        ? req.body.cbzToken.trim()
+        : undefined;
+    const rawSourceUrl = typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl.trim() : '';
+    let sourceUrl: string | undefined;
+    if (rawSourceUrl) {
+      if (rawSourceUrl.length > MAX_INPUT_LENGTH || !isAllowedAcquisitionUrl(rawSourceUrl)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Source URL must be from a trusted acquisition host (nhentai, E-Hentai, ASMHentai, Hitomi).',
+        });
+        return;
+      }
+      sourceUrl = rawSourceUrl;
+    }
+
+    const totalPagesHint =
+      typeof req.body?.totalPagesHint === 'number' && Number.isFinite(req.body.totalPagesHint)
+        ? Math.max(0, Math.min(MAX_CH00_PAGES, Math.floor(req.body.totalPagesHint)))
+        : undefined;
+
+    const validSourceTypes = new Set<AcquisitionSourceType>([
+      'nhentai',
+      'e-hentai',
+      'asmhentai',
+      'hitomi',
+      'local-cbz',
+    ]);
+    const sourceTypeHint =
+      typeof req.body?.sourceTypeHint === 'string' &&
+      validSourceTypes.has(req.body.sourceTypeHint as AcquisitionSourceType)
+        ? (req.body.sourceTypeHint as AcquisitionSourceType)
+        : undefined;
+    const sourceLabelHint =
+      typeof req.body?.sourceLabelHint === 'string'
+        ? req.body.sourceLabelHint.trim().slice(0, 240)
+        : undefined;
+
+    const seriesChapterPageCounts = Array.isArray(req.body?.seriesChapterPageCounts)
+      ? req.body.seriesChapterPageCounts
+          .slice(0, 200)
+          .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item: Record<string, unknown>, idx: number) => ({
+            chapterNumber:
+              typeof item.chapterNumber === 'string' && item.chapterNumber.trim()
+                ? item.chapterNumber.trim().slice(0, 24)
+                : String(idx + 1),
+            title: typeof item.title === 'string' ? item.title.trim().slice(0, 180) : undefined,
+            pageCount:
+              typeof item.pageCount === 'number' && Number.isFinite(item.pageCount)
+                ? Math.max(0, Math.min(MAX_CH00_PAGES, Math.floor(item.pageCount)))
+                : 0,
+          }))
+          .filter((item: { pageCount: number }) => item.pageCount > 0)
+      : undefined;
+
+    if (!cbzToken && !sourceUrl && !totalPagesHint) {
+      res.status(400).json({
+        ok: false,
+        error: 'Provide a staged cbzToken, an acquirable sourceUrl, or a totalPagesHint.',
+      });
+      return;
+    }
+
+    try {
+      const inspection = await acquisitionEngine.inspectSplitCandidates({
+        cbzToken,
+        sourceUrl,
+        totalPagesHint,
+        sourceTypeHint,
+        sourceLabelHint,
+        seriesChapterPageCounts,
+      });
+      res.status(inspection.ok ? 200 : 400).json(inspection);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Split inspection failed.',
+      });
+    }
+  });
+
   // Start automated MangaDot pipeline job (Create Entry / Attach ID -> Acquire -> Stitch -> Upload Chapters)
   app.post(
     '/api/pipeline/start',
@@ -929,6 +1089,7 @@ async function startServer() {
               typeof s.cbzChapterIndex === 'number' && Number.isFinite(s.cbzChapterIndex)
                 ? Math.max(1, Math.floor(s.cbzChapterIndex))
                 : undefined,
+            pageRange: sanitizePageRange(s.pageRange),
             title: typeof s.title === 'string' ? s.title.slice(0, 250) : '',
             coverUrl: typeof s.coverUrl === 'string' ? s.coverUrl.slice(0, 500) : null,
             pageCount:
@@ -1190,6 +1351,7 @@ async function startServer() {
                 typeof s.cbzChapterIndex === 'number' && Number.isFinite(s.cbzChapterIndex)
                   ? Math.max(1, Math.floor(s.cbzChapterIndex))
                   : undefined,
+              pageRange: sanitizePageRange(s.pageRange),
               title: typeof s.title === 'string' ? s.title.slice(0, 250) : '',
               coverUrl: typeof s.coverUrl === 'string' ? s.coverUrl.slice(0, 500) : null,
               pageCount:

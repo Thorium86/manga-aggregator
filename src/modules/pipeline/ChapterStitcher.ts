@@ -1,4 +1,6 @@
 import {
+  MAX_CH00_BYTES,
+  MAX_CH00_PAGES,
   MAX_CHAPTER_BYTES,
   MAX_PAGES_PER_CHAPTER,
   type AcquiredPageImage,
@@ -124,8 +126,12 @@ export function buildCbzArchive(pages: MangaDotChapterPagePayload[]): Buffer {
  * continuously numbered MangaDot chapter payload (`001.jpg`, `002.webp`, ...).
  */
 export function stitchSegmentPages(
-  segmentPageStreams: AcquiredPageImage[][]
+  segmentPageStreams: AcquiredPageImage[][],
+  options?: { isCompilationCh00?: boolean }
 ): StitchedChapterPackage {
+  const maxPages = options?.isCompilationCh00 ? MAX_CH00_PAGES : MAX_PAGES_PER_CHAPTER;
+  const maxBytes = options?.isCompilationCh00 ? MAX_CH00_BYTES : MAX_CHAPTER_BYTES;
+
   const flat: AcquiredPageImage[] = [];
   for (const stream of segmentPageStreams) {
     for (const img of stream) {
@@ -139,9 +145,9 @@ export function stitchSegmentPages(
     throw new Error('Chapter contains 0 acquired image pages after stitching.');
   }
 
-  if (flat.length > MAX_PAGES_PER_CHAPTER) {
+  if (flat.length > maxPages) {
     throw new Error(
-      `Stitched chapter has ${flat.length} pages, exceeding the ${MAX_PAGES_PER_CHAPTER}-page safety cap.`
+      `Stitched chapter has ${flat.length} pages, exceeding the ${maxPages}-page safety cap.`
     );
   }
 
@@ -152,9 +158,9 @@ export function stitchSegmentPages(
   for (let i = 0; i < flat.length; i++) {
     const img = flat[i];
     totalBytes += img.bytes.length;
-    if (totalBytes > MAX_CHAPTER_BYTES) {
+    if (totalBytes > maxBytes) {
       throw new Error(
-        `Stitched chapter exceeds the ${Math.round(MAX_CHAPTER_BYTES / (1024 * 1024))} MB upload safety limit.`
+        `Stitched chapter exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB upload safety limit.`
       );
     }
 

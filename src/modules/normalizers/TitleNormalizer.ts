@@ -576,6 +576,28 @@ export function hasNonEnglishScript(text: string): boolean {
   return Boolean(text && (CJK_REGEX.test(text) || HANGUL_REGEX.test(text)));
 }
 
+export function toHalfWidthDigits(input: string): string {
+  return (input || '').replace(/[０-９]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+  );
+}
+
+/**
+ * Single canonical normalizer for title and series comparison keys across
+ * ArtistCatalogAggregator, ChapterResolver, and the Work-Graph Compiler.
+ */
+export function normalizeSeriesTitleKey(raw: string): string {
+  if (!raw) return '';
+  return toHalfWidthDigits(raw)
+    .replace(/×/g, 'x')
+    .replace(/[\[【][^\]】]*[\]】]/g, ' ')
+    .replace(/[(\（][^()（）]*[)\）]/g, ' ')
+    .replace(/[\{｛][^}｝]*[\}｝]/g, ' ')
+    .replace(/[\s　\-–—_.,!?！？。、「」『』~〜～:：;；・'"`+＋/／]+/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 /**
  * Strips gallery-style noise brackets from a single title string:
  * - Leading event parens `(C102)` and creator brackets `[Circle (Artist)]` / `【Circle】`

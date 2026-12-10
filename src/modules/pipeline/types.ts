@@ -21,6 +21,11 @@ export interface AcquisitionSegmentDraft {
   sourceUrl?: string;
   cbzToken?: string;
   cbzChapterIndex?: number;
+  /** Optional 1-based inclusive page range slice used when splitting a compilation gallery */
+  pageRange?: {
+    startPage: number;
+    endPage: number;
+  };
   title: string;
   rawTitle?: string;
   coverUrl?: string | null;
@@ -32,6 +37,33 @@ export interface AcquisitionSegmentDraft {
   scanlatorCandidates?: ScanlatorCandidate[];
   probeStatus: AcquisitionProbeStatus;
   probeError?: string;
+}
+
+export type SplitProposalMethod =
+  | 'archive-folders'
+  | 'archive-filenames'
+  | 'compiler-offsets'
+  | 'manual';
+
+export interface SplitProposalItem {
+  chapterNumber: string;
+  title: string;
+  startPage: number;
+  endPage: number;
+  pageCount: number;
+  cbzChapterIndex?: number;
+}
+
+export interface InspectSplitResponse {
+  ok: boolean;
+  method: SplitProposalMethod;
+  totalPages: number;
+  sourceType: AcquisitionSourceType;
+  sourceLabel: string;
+  proposals: SplitProposalItem[];
+  notes: string[];
+  exceedsStandardCap: boolean;
+  error?: string;
 }
 
 export interface PipelineChapterDraft {

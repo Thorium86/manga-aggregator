@@ -110,13 +110,21 @@ export interface SourcerResult {
   series?: SourcerSeriesData;
 }
 
+export interface FieldConflict {
+  field: string;
+  values: Array<{ source: string; value: string }>;
+  reason?: string;
+}
+
 export interface SourcerExecutionRecord {
   sourceName: string;
   priority: number;
-  status: 'matched' | 'unmatched' | 'skipped' | 'error';
+  status: 'matched' | 'unmatched' | 'skipped' | 'error' | 'rejected';
   durationMs: number;
   result?: SourcerResult;
   error?: string;
+  rejectionReason?: string;
+  recoveredInPass2?: boolean;
 }
 
 export interface CanonicalMetadata {
@@ -157,6 +165,8 @@ export interface CanonicalMetadata {
   parseContext: ParsedQuery;
   status: 'matched' | 'partial' | 'unmatched';
   errors: Array<{ source: string; message: string }>;
+  conflicts?: FieldConflict[];
+  fieldProvenance?: Record<string, string>;
 }
 
 export interface IParserModule {
@@ -192,8 +202,16 @@ export interface ArtistCatalogListing {
   pageCount?: number;
   authors: string[];
   circle?: string;
+  parodies?: string[];
   tags: string[];
   namespacedTags?: NamespacedTags;
+  seriesId?: string;
+  seriesName?: string;
+  parentGid?: string;
+  firstGid?: string;
+  currentGid?: string;
+  expunged?: boolean;
+  uploader?: string;
   identifiers: {
     dlsiteId?: string;
     ehGalleryId?: string;
@@ -263,6 +281,8 @@ export interface ArtistSourcerSummary {
 
 export type ChapterKind = 'compilation' | 'prologue' | 'main' | 'epilogue' | 'extra' | 'omake';
 
+export type BundleKind = 'official-compilation' | 'ongoing-range' | 'partial-range';
+
 export interface ParsedChapterDescriptor {
   baseTitle: string;
   normalizedBaseKey: string;
@@ -273,6 +293,12 @@ export interface ParsedChapterDescriptor {
   chapterLabel: string;
   sortOrder: number;
   hasExplicitMarker: boolean;
+  rangeStart?: number;
+  rangeEnd?: number;
+  ongoing?: boolean;
+  bundleKind?: BundleKind;
+  ch00Eligible?: boolean;
+  confidence?: number;
 }
 
 export interface ResolvedChapterItem {
@@ -285,6 +311,34 @@ export interface ResolvedChapterItem {
   chapterLabel: string;
   sortOrder: number;
   isPrimary: boolean;
+  rangeStart?: number;
+  rangeEnd?: number;
+  ongoing?: boolean;
+  bundleKind?: BundleKind;
+  ch00Eligible?: boolean;
+  selectedForCh00?: boolean;
+}
+
+export interface SeriesBundleItem {
+  entryId: string;
+  entry: ArtistCatalogEntry;
+  bundleKind: BundleKind;
+  ch00Eligible: boolean;
+  selectedForCh00: boolean;
+  languages: string[];
+  selectedCh00Languages: string[];
+  rangeStart?: number;
+  rangeEnd?: number;
+  ongoing?: boolean;
+  coveredChapterNumbers: number[];
+  label: string;
+  spanSummary: string;
+}
+
+export interface SeriesPlaceholderChapter {
+  chapterNumber: number;
+  chapterLabel: string;
+  coveredByBundleIds: string[];
 }
 
 export interface ChapterGroupingOverrides {
@@ -311,6 +365,9 @@ export interface ArtistSeriesGroup {
   mergedTags: string[];
   mergedNamespacedTags: NamespacedTags;
   chapters: ResolvedChapterItem[];
+  bundles?: SeriesBundleItem[];
+  placeholders?: SeriesPlaceholderChapter[];
+  conflicts?: FieldConflict[];
   primaryChapterId: string;
   isMultiChapter: boolean;
   isManualGroup: boolean;

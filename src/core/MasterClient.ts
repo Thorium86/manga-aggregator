@@ -1,24 +1,24 @@
 import type {
   CanonicalMetadata,
-  ExternalChapter,
   InternalChapter,
   IParserModule,
   ISourcerModule,
   ITranslatorModule,
   ParsedQuery,
-  RelatedWork,
   SourcerExecutionRecord,
   SourcerResult,
 } from './types.ts';
-import { TagNormalizer } from '../modules/normalizers/TagNormalizer.ts';
 import {
   cleanTranslatedTitle,
   isJapaneseOrCjk,
   prepareJapaneseTitleForTranslation,
-  selectCanonicalTitles,
 } from '../modules/normalizers/TitleNormalizer.ts';
 import { ArchiveInspector } from '../modules/inspectors/ArchiveInspector.ts';
 import { buildFormattedDescription } from '../modules/publishers/MangaDotTagMapper.ts';
+import { extractEditionFromSourcerResult } from '../modules/compiler/extractEdition.ts';
+import { scoreSameWork } from '../modules/compiler/linker.ts';
+import { synthesizeCanonicalMetadataFromResults } from '../modules/compiler/fieldPolicy.ts';
+import type { Edition } from '../modules/compiler/types.ts';
 
 const CJK_REGEX = /[\u3040-\u30ff\u4e00-\u9faf]/;
 
@@ -78,7 +78,7 @@ export class MasterClient {
 
   /**
    * Main orchestration pipeline from a raw filename or work code:
-   * Raw Input -> Parser (+ optional explicit source overrides) -> Sourcers (Concurrent) -> TagNormalizer -> Translator -> CanonicalMetadata
+   * Raw Input -> Parser (+ optional explicit source overrides) -> Two-Pass Anchored Sourcers -> Field Policy -> Translator -> CanonicalMetadata
    */
   public async process(
     rawInput: string,
@@ -127,7 +127,8 @@ export class MasterClient {
       const raw = explicit.dlsite.trim();
       const parsed = this.parser.parse(raw);
       const codeMatch = raw.match(/(RJ|RE|BJ|VJ)(\d{6,8})/i);
-      const workCode = parsed.workCode || (codeMatch ? `${codeMatch[1].toUpperCase()}${codeMatch[2]}` : undefined);
+      const workCode =
+        parsed.workCode || (codeMatch ? `${codeMatch[1].toUpperCase()}${codeMatch[2]}` : undefined);
       if (workCode) {
         next.workCode = workCode;
       }
@@ -196,7 +197,7 @@ export class MasterClient {
    * Processes a local archive file by path:
    * 1. Inspects internal archive chapters via random-access ZIP seeking
    * 2. Parses tokens from filename
-   * 3. Queries registered sourcers concurrently
+   * 3. Queries registered sourcers with two-pass anchor validation
    * 4. Normalizes Japanese tags to English, translates Japanese-only title & description, and synthesizes series context
    */
   public async processFile(filePath: string): Promise<CanonicalMetadata> {
@@ -320,6 +321,137 @@ export class MasterClient {
     return metadata;
   }
 
+  private hasExplicitDirectId(sourceName: string, query: ParsedQuery): boolean {
+    switch (sourceName) {
+      case 'dlsite':
+        return Boolean(query.workCode);
+      case 'e-hentai':
+        return Boolean(query.ehGalleryId);
+      case 'mangaupdates':
+        return Boolean(query.mangaUpdatesId);
+      case 'nhentai':
+        return Boolean(query.nhentaiId);
+      case 'mangadex':
+        return Boolean(query.mangaDexId);
+      default:
+        return false;
+    }
+  }
+
+  private selectAnchorRecord(
+    matchedRecords: SourcerExecutionRecord[],
+    query: ParsedQuery
+  ): SourcerExecutionRecord | null {
+    if (matchedRecords.length === 0) return null;
+    const sorted = [...matchedRecords].sort((a, b) => {
+      const aDirect = this.hasExplicitDirectId(a.sourceName, query) ? 1 : 0;
+      const bDirect = this.hasExplicitDirectId(b.sourceName, query) ? 1 : 0;
+      if (bDirect !== aDirect) return bDirect - aDirect;
+
+      const aHigh = (a.result?.confidence ?? 0) >= 0.75 ? 1 : 0;
+      const bHigh = (b.result?.confidence ?? 0) >= 0.75 ? 1 : 0;
+      if (bHigh !== aHigh) return bHigh - aHigh;
+
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return (b.result?.confidence ?? 0) - (a.result?.confidence ?? 0);
+    });
+    return sorted[0] ?? null;
+  }
+
+  private validateCandidateAgainstAnchor(
+    anchorEdition: Edition,
+    anchorSourceName: string,
+    candidate: SourcerResult,
+    originalQuery: ParsedQuery
+  ): { accepted: boolean; reason?: string } {
+    if (candidate.sourceName === anchorSourceName) {
+      return { accepted: true };
+    }
+    // Never reject a source explicitly targeted by direct URL/ID in the user's query
+    if (this.hasExplicitDirectId(candidate.sourceName, originalQuery)) {
+      return { accepted: true };
+    }
+
+    const candidateEdition = extractEditionFromSourcerResult(candidate);
+    const ev = scoreSameWork(anchorEdition, candidateEdition);
+
+    if (ev.cannotLink) {
+      return {
+        accepted: false,
+        reason: ev.cannotLinkReason || 'Conflicting work identifiers or chapter markers',
+      };
+    }
+
+    if (ev.linked || ev.score >= 0.45) {
+      return { accepted: true };
+    }
+
+    // Authoritative / direct high-confidence hits (>= 0.90) with no hard cannot-link conflict are accepted
+    if (candidate.confidence >= 0.9) {
+      return { accepted: true };
+    }
+
+    // Cross-script match where one source is CJK-only and the other is English-only, sharing the same creator
+    const anchorCjkOnly =
+      anchorEdition.nativeTitleKeys.length > 0 && anchorEdition.englishTitleKeys.length === 0;
+    const anchorEngOnly =
+      anchorEdition.englishTitleKeys.length > 0 && anchorEdition.nativeTitleKeys.length === 0;
+    const candCjkOnly =
+      candidateEdition.nativeTitleKeys.length > 0 && candidateEdition.englishTitleKeys.length === 0;
+    const candEngOnly =
+      candidateEdition.englishTitleKeys.length > 0 && candidateEdition.nativeTitleKeys.length === 0;
+    const isDisjointScript = (anchorCjkOnly && candEngOnly) || (anchorEngOnly && candCjkOnly);
+    const hasCreatorOverlap = ev.reasons.includes('Creator/circle overlap');
+
+    if (isDisjointScript && hasCreatorOverlap && candidate.confidence >= 0.8) {
+      return { accepted: true };
+    }
+
+    const scorePct = Math.round(ev.score * 100);
+    const detail = ev.reasons.length > 0 ? `: ${ev.reasons.join(', ')}` : '';
+    return {
+      accepted: false,
+      reason: `Rejected fuzzy mismatch against ${anchorSourceName} anchor (${scorePct}% match${detail})`,
+    };
+  }
+
+  private buildPass2EnrichedQuery(
+    originalQuery: ParsedQuery,
+    anchorResult: SourcerResult,
+    anchorEdition: Edition
+  ): ParsedQuery | null {
+    const discoveredWorkCode =
+      !originalQuery.workCode
+        ? anchorResult.identifiers.dlsiteId?.toUpperCase() || anchorEdition.embeddedDlsiteIds[0]
+        : undefined;
+
+    const originalHasCjk = CJK_REGEX.test(originalQuery.cleanTitle || '');
+    const anchorNativeRaw = anchorResult.titleNative?.trim() || '';
+    const cleanedNative = anchorNativeRaw ? prepareJapaneseTitleForTranslation(anchorNativeRaw) : '';
+    const discoveredNativeTitle =
+      !originalHasCjk && cleanedNative && CJK_REGEX.test(cleanedNative) ? cleanedNative : undefined;
+
+    const discoveredArtist =
+      !originalQuery.artist && anchorResult.artists[0]?.trim()
+        ? anchorResult.artists[0].trim()
+        : undefined;
+    const discoveredCircle =
+      !originalQuery.circle && anchorResult.circle?.trim() ? anchorResult.circle.trim() : undefined;
+
+    if (!discoveredWorkCode && !discoveredNativeTitle && !discoveredArtist && !discoveredCircle) {
+      return null;
+    }
+
+    return {
+      ...originalQuery,
+      flags: [...originalQuery.flags],
+      workCode: discoveredWorkCode || originalQuery.workCode,
+      cleanTitle: discoveredNativeTitle || originalQuery.cleanTitle,
+      artist: discoveredArtist || originalQuery.artist,
+      circle: discoveredCircle || originalQuery.circle,
+    };
+  }
+
   private async executeSourcers(
     parsedQuery: ParsedQuery,
     enabledSources?: Set<string>
@@ -328,13 +460,13 @@ export class MasterClient {
     errors: Array<{ source: string; message: string }>;
     responses: SourcerExecutionRecord[];
   }> {
-    const results: SourcerResult[] = [];
     const errors: Array<{ source: string; message: string }> = [];
-    const responses: SourcerExecutionRecord[] = [];
+    const recordMap = new Map<string, SourcerExecutionRecord>();
 
-    const executions = this.sourcers.map(async (sourcer) => {
+    // Pass 1: Concurrent execution of all enabled sourcers
+    const pass1Executions = this.sourcers.map(async (sourcer) => {
       if (enabledSources && !enabledSources.has(sourcer.name.toLowerCase())) {
-        responses.push({
+        recordMap.set(sourcer.name, {
           sourceName: sourcer.name,
           priority: sourcer.priority,
           status: 'skipped',
@@ -344,7 +476,7 @@ export class MasterClient {
       }
 
       if (!sourcer.canHandle(parsedQuery)) {
-        responses.push({
+        recordMap.set(sourcer.name, {
           sourceName: sourcer.name,
           priority: sourcer.priority,
           status: 'skipped',
@@ -358,8 +490,7 @@ export class MasterClient {
         const result = await sourcer.resolve(parsedQuery);
         const durationMs = Math.round(performance.now() - startedAt);
         if (result) {
-          results.push(result);
-          responses.push({
+          recordMap.set(sourcer.name, {
             sourceName: sourcer.name,
             priority: sourcer.priority,
             status: 'matched',
@@ -367,7 +498,7 @@ export class MasterClient {
             result,
           });
         } else {
-          responses.push({
+          recordMap.set(sourcer.name, {
             sourceName: sourcer.name,
             priority: sourcer.priority,
             status: 'unmatched',
@@ -378,7 +509,7 @@ export class MasterClient {
         const durationMs = Math.round(performance.now() - startedAt);
         const message = err instanceof Error ? err.message : String(err);
         errors.push({ source: sourcer.name, message });
-        responses.push({
+        recordMap.set(sourcer.name, {
           sourceName: sourcer.name,
           priority: sourcer.priority,
           status: 'error',
@@ -388,8 +519,94 @@ export class MasterClient {
       }
     });
 
-    await Promise.allSettled(executions);
-    responses.sort((a, b) => a.priority - b.priority);
+    await Promise.allSettled(pass1Executions);
+
+    // Anchor selection & Pass 1 cross-source validation using Work-Graph scoreSameWork()
+    const pass1Matched = Array.from(recordMap.values()).filter(
+      (r) => r.status === 'matched' && r.result
+    );
+    const anchorRecord = this.selectAnchorRecord(pass1Matched, parsedQuery);
+
+    if (anchorRecord?.result) {
+      const anchorResult = anchorRecord.result;
+      const anchorEdition = extractEditionFromSourcerResult(anchorResult);
+
+      for (const rec of pass1Matched) {
+        if (!rec.result || rec.sourceName === anchorRecord.sourceName) continue;
+        const check = this.validateCandidateAgainstAnchor(
+          anchorEdition,
+          anchorRecord.sourceName,
+          rec.result,
+          parsedQuery
+        );
+        if (!check.accepted) {
+          rec.status = 'rejected';
+          rec.rejectionReason = check.reason;
+        }
+      }
+
+      // Pass 2: Enriched re-query for BOTH 'unmatched' AND Pass-1 'rejected' sourcers
+      // (a sourcer hit rejected in Pass 1 competes again once the anchor reveals the JP title or RJ code)
+      const enrichedQuery = this.buildPass2EnrichedQuery(parsedQuery, anchorResult, anchorEdition);
+      if (enrichedQuery) {
+        const pass2Candidates = this.sourcers.filter((sourcer) => {
+          if (enabledSources && !enabledSources.has(sourcer.name.toLowerCase())) return false;
+          const prev = recordMap.get(sourcer.name);
+          if (!prev) return false;
+          const eligiblePrevStatus =
+            prev.status === 'unmatched' ||
+            prev.status === 'rejected' ||
+            (prev.status === 'skipped' && Boolean(enrichedQuery.workCode || enrichedQuery.cleanTitle));
+          return eligiblePrevStatus && sourcer.canHandle(enrichedQuery);
+        });
+
+        if (pass2Candidates.length > 0) {
+          const pass2Executions = pass2Candidates.map(async (sourcer) => {
+            const prev = recordMap.get(sourcer.name)!;
+            const startedAt = performance.now();
+            try {
+              const pass2Result = await sourcer.resolve(enrichedQuery);
+              const durationMs = Math.round(performance.now() - startedAt);
+              prev.durationMs += durationMs;
+
+              if (!pass2Result) return;
+
+              const check = this.validateCandidateAgainstAnchor(
+                anchorEdition,
+                anchorRecord.sourceName,
+                pass2Result,
+                parsedQuery
+              );
+              if (check.accepted) {
+                prev.status = 'matched';
+                prev.result = pass2Result;
+                prev.rejectionReason = undefined;
+                prev.recoveredInPass2 = true;
+              } else {
+                prev.status = 'rejected';
+                prev.result = pass2Result;
+                prev.rejectionReason = check.reason;
+              }
+            } catch (err) {
+              const durationMs = Math.round(performance.now() - startedAt);
+              prev.durationMs += durationMs;
+              const message = err instanceof Error ? err.message : String(err);
+              errors.push({ source: sourcer.name, message });
+            }
+          });
+
+          await Promise.allSettled(pass2Executions);
+        }
+      }
+    }
+
+    const responses = Array.from(recordMap.values()).sort((a, b) => a.priority - b.priority);
+    const results = responses
+      .filter((r): r is SourcerExecutionRecord & { result: SourcerResult } =>
+        r.status === 'matched' && Boolean(r.result)
+      )
+      .map((r) => r.result);
+
     return { results, errors, responses };
   }
 
@@ -400,256 +617,14 @@ export class MasterClient {
     errors: Array<{ source: string; message: string }>,
     sourcerResponses: SourcerExecutionRecord[]
   ): CanonicalMetadata {
-    const DEFAULT_HENTAI_FLAT_TAGS = ['Adult', 'Hentai', 'Doujinshi'] as const;
-    const emptyNamespaced = { male: [], female: [], mixed: [], other: [] };
-
-    if (results.length === 0) {
-      const fallbackTitle =
-        query.cleanTitle ||
-        (query.ehGalleryId ? `E-Hentai Gallery #${query.ehGalleryId}` : '') ||
-        (query.nhentaiId ? `nhentai Gallery #${query.nhentaiId}` : '') ||
-        (query.mangaUpdatesId ? `MangaUpdates #${query.mangaUpdatesId}` : '') ||
-        (query.mangaDexId ? `MangaDex ${query.mangaDexId}` : '') ||
-        query.rawInput;
-      const fallbackIds: Record<string, string | number> = {};
-      if (query.workCode) fallbackIds.dlsiteId = query.workCode;
-      if (query.ehGalleryId) fallbackIds.ehGalleryId = query.ehGalleryId;
-      if (query.mangaUpdatesId) fallbackIds.mangaUpdatesId = query.mangaUpdatesId;
-      if (query.nhentaiId) fallbackIds.nhentaiId = query.nhentaiId;
-      if (query.mangaDexId) fallbackIds.mangaDexId = query.mangaDexId;
-
-      const fallbackSelected = selectCanonicalTitles(
-        [{ title: fallbackTitle }],
-        fallbackTitle
-      );
-
-      return {
-        identifiers: fallbackIds,
-        title: {
-          display: fallbackSelected.display,
-          native: fallbackSelected.native,
-          english: fallbackSelected.english,
-          altTitles: fallbackSelected.altTitles,
-        },
-        creators: {
-          circle: query.circle,
-          artists: query.artist ? [query.artist] : [],
-        },
-        description: {
-          native: '',
-        },
-        releaseDate: null,
-        ageRating: null,
-        coverUrl: null,
-        taxonomies: {
-          parodies: query.parodyHint ? [query.parodyHint] : [],
-          tags: [...DEFAULT_HENTAI_FLAT_TAGS],
-          namespacedTags: emptyNamespaced,
-          nativeTags: [],
-        },
-        series: {
-          chapters: internalChapters,
-          externalChapters: [],
-          relatedWorks: [],
-        },
-        sourceUrls: [],
-        sourcerResponses,
-        parseContext: query,
-        status: errors.length > 0 ? 'partial' : 'unmatched',
-        errors,
-      };
-    }
-
-    // Sort strictly by provider priority first (DLsite=1, E-Hentai=2, MangaUpdates=3, nhentai=4, MangaDex=5), then confidence
     const priorityMap = new Map(this.sourcers.map((s) => [s.name, s.priority]));
-    results.sort((a, b) => {
-      const prioDiff = (priorityMap.get(a.sourceName) ?? 99) - (priorityMap.get(b.sourceName) ?? 99);
-      if (prioDiff !== 0) return prioDiff;
-      return b.confidence - a.confidence;
-    });
-
-    const primary = results[0];
-
-    const identifiers: Record<string, string | number> = {};
-    const artistSet = new Set<string>(query.artist ? [query.artist] : []);
-    const parodySet = new Set<string>(query.parodyHint ? [query.parodyHint] : []);
-    const mergedFlatTags = new Set<string>();
-    const nativeTagsSet = new Set<string>();
-    const namespaceBuckets = {
-      male: new Set<string>(),
-      female: new Set<string>(),
-      mixed: new Set<string>(),
-      other: new Set<string>(),
-    };
-    const assignedNamespaces = new Set<string>();
-    const unnamespacedEnglishTags: string[] = [];
-    const relatedWorkMap = new Map<string, RelatedWork>();
-    const externalChapterMap = new Map<string, ExternalChapter>();
-
-    // Pass 1: Collect core fields, identifiers, external chapters, and tags in priority order
-    for (const r of results) {
-      for (const [k, v] of Object.entries(r.identifiers)) {
-        if (v !== undefined && identifiers[k] === undefined) {
-          identifiers[k] = v;
-        }
-      }
-      r.artists.forEach((a) => {
-        if (a.trim()) artistSet.add(a.trim());
-      });
-      r.parodies?.forEach((p) => {
-        if (p.trim()) parodySet.add(p.trim());
-      });
-
-      if (r.namespacedTags) {
-        (['male', 'female', 'mixed', 'other'] as const).forEach((ns) => {
-          r.namespacedTags![ns].forEach((t) => {
-            const clean = t.trim().toLowerCase();
-            if (clean) {
-              namespaceBuckets[ns].add(clean);
-              assignedNamespaces.add(clean);
-              mergedFlatTags.add(clean);
-            }
-          });
-        });
-        r.tags.forEach((t) => {
-          const clean = t.trim().toLowerCase();
-          if (clean) {
-            mergedFlatTags.add(clean);
-            unnamespacedEnglishTags.push(clean);
-          }
-        });
-      } else {
-        const normalized = TagNormalizer.normalize(r.tags);
-        normalized.englishTags.forEach((t) => {
-          const clean = t.trim().toLowerCase();
-          if (clean) {
-            mergedFlatTags.add(clean);
-            unnamespacedEnglishTags.push(clean);
-          }
-        });
-        normalized.nativeTags.forEach((t) => nativeTagsSet.add(t));
-      }
-
-      r.series?.relatedWorks?.forEach((rw) => {
-        const key = rw.workCode || `${rw.order ?? 'x'}:${rw.title}`;
-        if (!relatedWorkMap.has(key)) {
-          relatedWorkMap.set(key, rw);
-        }
-      });
-
-      r.series?.externalChapters?.forEach((ch) => {
-        const key = `${ch.volume ?? ''}:${ch.chapterNumber ?? ch.id}`;
-        if (!externalChapterMap.has(key)) {
-          externalChapterMap.set(key, ch);
-        }
-      });
-    }
-
-    // Pass 2: Route every remaining merged flat tag into its namespace bucket
-    for (const tag of unnamespacedEnglishTags) {
-      if (!assignedNamespaces.has(tag)) {
-        const inferred = TagNormalizer.inferNamespace(tag);
-        namespaceBuckets[inferred].add(tag);
-        assignedNamespaces.add(tag);
-      }
-    }
-
-    const firstWith = <K extends keyof SourcerResult>(key: K): SourcerResult[K] | undefined =>
-      results.find((r) => Boolean(r[key]))?.[key];
-
-    const primarySeries = results.find((r) => r.series)?.series;
-    const relatedWorks = Array.from(relatedWorkMap.values()).sort(
-      (a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER)
-    );
-    const externalChapters = Array.from(externalChapterMap.values());
-
-    const selectedTitles = selectCanonicalTitles(
-      results.map((r) => ({
-        source: r.sourceName,
-        titleNative: r.titleNative,
-        titleEnglish: r.titleEnglish,
-        altTitles: r.altTitles,
-      })),
-      query.cleanTitle || primary.titleNative || query.rawInput
-    );
-
-    const ageRating = firstWith('ageRating') || null;
-    const publicationStatus = firstWith('publicationStatus');
-    const originalLanguage = firstWith('originalLanguage');
-
-    // Prepend ['Adult', 'Hentai', 'Doujinshi'] as the first three merged flat tags on every hentai entry
-    const isNonHentai = Boolean(
-      ageRating && /^(all ages|r15|general|safe|suggestive)$/i.test(ageRating.trim())
-    );
-    const isHentaiEntry = !isNonHentai;
-    const defaultPrefixLower = new Set(DEFAULT_HENTAI_FLAT_TAGS.map((t) => t.toLowerCase()));
-    const finalMergedFlatTags = isHentaiEntry
-      ? [
-          ...DEFAULT_HENTAI_FLAT_TAGS,
-          ...Array.from(mergedFlatTags).filter((t) => !defaultPrefixLower.has(t.toLowerCase())),
-        ]
-      : Array.from(mergedFlatTags);
-
-    // Description ALWAYS prioritizes DLsite and strictly excludes MangaDex
-    // (MangaDex descriptions usually contain chapter/release notes instead of work summaries).
-    const eligibleDescriptionResults = results.filter(
-      (r) =>
-        r.sourceName !== 'mangadex' &&
-        Boolean(r.description?.trim() || r.descriptionEnglish?.trim())
-    );
-    const dlsiteDescResult = eligibleDescriptionResults.find((r) => r.sourceName === 'dlsite');
-    const descriptionSource = dlsiteDescResult ?? eligibleDescriptionResults[0];
-    const selectedDescriptionNative = descriptionSource?.description?.trim() || '';
-    const selectedDescriptionEnglish = descriptionSource?.descriptionEnglish?.trim() || undefined;
-
-    return {
-      identifiers,
-      title: {
-        display: selectedTitles.display,
-        native: selectedTitles.native,
-        english: selectedTitles.english,
-        altTitles: selectedTitles.altTitles,
-        sourceName: selectedTitles.winningSource,
-      },
-      creators: {
-        circle: firstWith('circle') || query.circle,
-        artists: Array.from(artistSet),
-      },
-      description: {
-        native: selectedDescriptionNative,
-        english: selectedDescriptionEnglish,
-        sourceName: descriptionSource?.sourceName,
-      },
-      releaseDate: firstWith('releaseDate') || null,
-      ageRating,
-      publicationStatus,
-      originalLanguage,
-      coverUrl: firstWith('coverUrl') || null,
-      taxonomies: {
-        parodies: Array.from(parodySet),
-        tags: finalMergedFlatTags,
-        namespacedTags: {
-          male: Array.from(namespaceBuckets.male),
-          female: Array.from(namespaceBuckets.female),
-          mixed: Array.from(namespaceBuckets.mixed),
-          other: Array.from(namespaceBuckets.other),
-        },
-        nativeTags: Array.from(nativeTagsSet),
-      },
-      series: {
-        seriesId: primarySeries?.seriesId,
-        seriesName: primarySeries?.seriesName,
-        currentOrder: primarySeries?.currentOrder,
-        totalInSeries: primarySeries?.totalInSeries,
-        chapters: internalChapters,
-        externalChapters,
-        relatedWorks,
-      },
-      sourceUrls: results.map((r) => ({ source: r.sourceName, url: r.sourceUrl })),
-      sourcerResponses,
-      parseContext: query,
-      status: 'matched',
+    return synthesizeCanonicalMetadataFromResults({
+      query,
+      results,
+      priorityMap,
+      internalChapters,
       errors,
-    };
+      sourcerResponses,
+    });
   }
 }

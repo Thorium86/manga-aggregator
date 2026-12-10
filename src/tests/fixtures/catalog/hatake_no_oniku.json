@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-12-10T00:00:00.000Z",
+  "query": "Hatake no Oniku",
+  "scope": "circle",
+  "discoveries": [
+    {
+      "sourceName": "dlsite",
+      "status": "ok",
+      "durationMs": 200,
+      "hasMore": false,
+      "items": [
+        {
+          "source": "dlsite",
+          "sourceId": "RJ510001",
+          "title": "夏の秘密 前編",
+          "titleNative": "夏の秘密 前編",
+          "url": "https://www.dlsite.com/maniax/work/=/product_id/RJ510001.html",
+          "coverUrl": "https://img.dlsite.jp/RJ510001.jpg",
+          "releaseDate": "2024-07-01",
+          "language": "Japanese",
+          "category": "Doujinshi",
+          "pageCount": 24,
+          "authors": ["畑のおにく"],
+          "circle": "畑のおにく",
+          "tags": ["学園", "純愛"],
+          "identifiers": { "dlsiteId": "RJ510001" }
+        },
+        {
+          "source": "dlsite",
+          "sourceId": "RJ510002",
+          "title": "夏の秘密 後編",
+          "titleNative": "夏の秘密 後編",
+          "url": "https://www.dlsite.com/maniax/work/=/product_id/RJ510002.html",
+          "coverUrl": "https://img.dlsite.jp/RJ510002.jpg",
+          "releaseDate": "2024-08-01",
+          "language": "Japanese",
+          "category": "Doujinshi",
+          "pageCount": 26,
+          "authors": ["畑のおにく"],
+          "circle": "畑のおにく",
+          "tags": ["学園", "純愛"],
+          "identifiers": { "dlsiteId": "RJ510002" }
+        },
+        {
+          "source": "dlsite",
+          "sourceId": "RJ510099",
+          "title": "夏の秘密 完全版",
+          "titleNative": "夏の秘密 完全版",
+          "url": "https://www.dlsite.com/maniax/work/=/product_id/RJ510099.html",
+          "coverUrl": "https://img.dlsite.jp/RJ510099.jpg",
+          "releaseDate": "2025-01-01",
+          "language": "Japanese",
+          "category": "Doujinshi",
+          "pageCount": 58,
+          "authors": ["畑のおにく"],
+          "circle": "畑のおにく",
+          "tags": ["学園", "純愛"],
+          "identifiers": { "dlsiteId": "RJ510099" }
+        },
+        {
+          "source": "dlsite",
+          "sourceId": "RJ520001",
+          "title": "冬の約束 100%",
+          "titleNative": "冬の約束 100%",
+          "url": "https://www.dlsite.com/maniax/work/=/product_id/RJ520001.html",
+          "coverUrl": "https://img.dlsite.jp/RJ520001.jpg",
+          "releaseDate": "2024-12-20",
+          "language": "Japanese",
+          "category": "Doujinshi",
+          "pageCount": 30,
+          "authors": ["畑のおにく"],
+          "circle": "畑のおにく",
+          "tags": ["純愛"],
+          "identifiers": { "dlsiteId": "RJ520001" }
+        }
+      ]
+    },
+    {
+      "sourceName": "e-hentai",
+      "status": "ok",
+      "durationMs": 280,
+      "hasMore": false,
+      "items": [
+        {
+          "source": "e-hentai",
+          "sourceId": "4000010/aaaaaaaaaa",
+          "title": "[Hatake no Oniku] Summer Secret Complete Edition [English] [GroupA]",
+          "titleNative": "[畑のおにく] 夏の秘密 総集編",
+          "titleEnglish": "[Hatake no Oniku] Summer Secret Complete Edition [English] [GroupA]",
+          "url": "https://e-hentai.org/g/4000010/aaaaaaaaaa/",
+          "coverUrl": "https://ehgt.org/4000010.jpg",
+          "releaseDate": "2025-01-10",
+          "language": "English",
+          "category": "Doujinshi",
+          "pageCount": 50,
+          "authors": ["hatake no oniku"],
+          "circle": "hatake no oniku",
+          "tags": ["schoolgirl uniform"],
+          "namespacedTags": { "male": [], "female": ["schoolgirl uniform"], "mixed": [], "other": [] },
+          "identifiers": { "ehGalleryId": "4000010", "ehGalleryToken": "aaaaaaaaaa" }
+        },
+        {
+          "source": "e-hentai",
+          "sourceId": "4000020/bbbbbbbbbb",
+          "title": "[Hatake no Oniku] Summer Secret Complete Edition [English] [GroupB] [Digital]",
+          "titleNative": "[畑のおにく] 夏の秘密 完全版",
+          "titleEnglish": "[Hatake no Oniku] Summer Secret Complete Edition [English] [GroupB] [Digital]",
+          "url": "https://e-hentai.org/g/4000020/bbbbbbbbbb/",
+          "coverUrl": "https://ehgt.org/4000020.jpg",
+          "releaseDate": "2025-03-01",
+          "language": "English",
+          "category": "Doujinshi",
+          "pageCount": 58,
+          "authors": ["hatake no oniku"],
+          "circle": "hatake no oniku",
+          "tags": ["schoolgirl uniform"],
+          "namespacedTags": { "male": [], "female": ["schoolgirl uniform"], "mixed": [], "other": [] },
+          "identifiers": { "ehGalleryId": "4000020", "ehGalleryToken": "bbbbbbbbbb" }
+        }
+      ]
+    }
+  ]
+}

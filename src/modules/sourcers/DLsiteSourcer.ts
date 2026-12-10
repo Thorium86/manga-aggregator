@@ -1039,6 +1039,13 @@ export class DLsiteSourcer implements ISourcerModule {
     const imgEl = $el.find('img').first();
     const coverUrl = this.extractCardCoverUrl(imgEl);
     const category = $el.find('.work_category a, dd.work_category a').first().text().trim() || undefined;
+    const seriesLink = $el
+      .find('.series_name a, dd.series_name a, a[href*="/series_id/"], a[href*="/title_id/"]')
+      .first();
+    const seriesName = seriesLink.text().trim() || undefined;
+    const seriesHref = seriesLink.attr('href') || '';
+    const seriesIdMatch = seriesHref.match(/(?:series_id|title_id)\/((?:SRI|TITLE)?\d+)/i);
+    const seriesId = seriesIdMatch ? seriesIdMatch[1].toUpperCase() : undefined;
     const workSection = workCode.startsWith('BJ')
       ? 'books'
       : workCode.startsWith('VJ')
@@ -1066,6 +1073,8 @@ export class DLsiteSourcer implements ISourcerModule {
         authors: authors.length > 0 ? authors : maker ? [maker] : [],
         circle: maker,
         tags: category ? [category] : [],
+        ...(seriesId ? { seriesId } : {}),
+        ...(seriesName ? { seriesName } : {}),
         identifiers: {
           dlsiteId: workCode,
         },

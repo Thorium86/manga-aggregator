@@ -1,0 +1,27 @@
+{
+  "fixture": "minamoto",
+  "baselineDuplicates": 3,
+  "expectedSeriesCount": 2,
+  "expectedSeries": [
+    {
+      "baseTitleIncludes": "Night Lesson",
+      "mustContainSourceIds": ["RJ410001", "3000002/bbbbbbbbbb", "3000003/cccccccccc", "501001", "RJ410002", "3000012/dddddddddd", "RJ410010", "3000025/1111111111"],
+      "mustExcludeSourceIds": ["3000001/aaaaaaaaaa"],
+      "expectedIndividualChapterNumbers": [1, 2],
+      "expectedCh00Languages": ["English", "Japanese"],
+      "maxCh00PerLanguage": 1,
+      "expectedPlaceholderChapterNumbers": [3],
+      "expectedBundleCountMin": 3
+    },
+    {
+      "baseTitleIncludes": "Day 365",
+      "mustContainSourceIds": ["RJ420001"],
+      "mustExcludeSourceIds": [],
+      "expectedIndividualChapterNumbers": [1],
+      "expectedCh00Languages": [],
+      "maxCh00PerLanguage": 0,
+      "expectedPlaceholderChapterNumbers": [],
+      "expectedBundleCountMin": 0
+    }
+  ]
+}

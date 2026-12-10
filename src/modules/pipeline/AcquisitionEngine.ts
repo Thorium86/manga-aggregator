@@ -8,6 +8,9 @@ import type {
   AcquisitionProbeResult,
   AcquisitionSegmentDraft,
   AcquisitionSourceType,
+  InspectSplitResponse,
+  SplitProposalItem,
+  SplitProposalMethod,
   StagedCbzChapterInfo,
 } from './types.ts';
 
@@ -49,10 +52,31 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export const MAX_PAGES_PER_CHAPTER = 400;
+export const MAX_CH00_PAGES = 1200;
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 export const MAX_CHAPTER_BYTES = 120 * 1024 * 1024;
+export const MAX_CH00_BYTES = 500 * 1024 * 1024;
 const CBZ_TTL_MS = 30 * 60 * 1000;
 const MAX_STAGED_CBZ_TOTAL_BYTES = 80 * 1024 * 1024;
+
+function resolvePageSliceBounds(
+  availableCount: number,
+  maxPages: number,
+  pageRange?: { startPage: number; endPage: number }
+): { startIdx: number; endIdxExclusive: number } {
+  if (availableCount <= 0) return { startIdx: 0, endIdxExclusive: 0 };
+  if (
+    pageRange &&
+    Number.isFinite(pageRange.startPage) &&
+    Number.isFinite(pageRange.endPage)
+  ) {
+    const startIdx = Math.max(0, Math.min(availableCount - 1, Math.floor(pageRange.startPage) - 1));
+    const requestedEnd = Math.max(startIdx + 1, Math.min(availableCount, Math.floor(pageRange.endPage)));
+    const clampedEnd = Math.min(requestedEnd, startIdx + maxPages);
+    return { startIdx, endIdxExclusive: clampedEnd };
+  }
+  return { startIdx: 0, endIdxExclusive: Math.min(availableCount, maxPages) };
+}
 
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/jpeg',
@@ -568,6 +592,295 @@ export class AcquisitionEngine {
   }
 
   /**
+   * Three-tier compilation split boundary inspector:
+   * 1. ArchiveInspector folder/filename breaks for staged local CBZ archives
+   * 2. Compiler-derived single-chapter page-count offsets for flat E-Hentai/nhentai/Hitomi/ASMHentai galleries
+   * 3. Manual page-range fallback (with helpful chunk suggestions when > 400 pages)
+   */
+  public async inspectSplitCandidates(params: {
+    cbzToken?: string;
+    sourceUrl?: string;
+    totalPagesHint?: number;
+    sourceTypeHint?: AcquisitionSourceType;
+    sourceLabelHint?: string;
+    seriesChapterPageCounts?: Array<{
+      chapterNumber: string;
+      title?: string;
+      pageCount: number;
+    }>;
+  }): Promise<InspectSplitResponse> {
+    this.pruneExpiredCbz();
+    const notes: string[] = [];
+
+    // Tier 1: Staged local CBZ inspected via ArchiveInspector
+    if (params.cbzToken) {
+      const rec = this.stagedCbzs.get(params.cbzToken);
+      if (!rec) {
+        return {
+          ok: false,
+          method: 'manual',
+          totalPages: 0,
+          sourceType: 'local-cbz',
+          sourceLabel: params.sourceLabelHint || 'Local CBZ',
+          proposals: [],
+          notes: [],
+          exceedsStandardCap: false,
+          error: 'Staged CBZ expired from server memory. Re-upload the archive to inspect split points.',
+        };
+      }
+
+      const totalPages = rec.chapters.reduce((sum, ch) => sum + ch.imagePaths.length, 0);
+      if (rec.chapters.length > 1) {
+        const hasFolders = rec.chapters.some((ch) =>
+          ch.imagePaths.some((p) => p.includes('/'))
+        );
+        const method: SplitProposalMethod = hasFolders ? 'archive-folders' : 'archive-filenames';
+        const proposals: SplitProposalItem[] = [];
+        let cursor = 1;
+        for (const ch of rec.chapters) {
+          const count = ch.imagePaths.length;
+          if (count <= 0) continue;
+          const endPage = cursor + count - 1;
+          proposals.push({
+            chapterNumber:
+              ch.chapterNumber !== undefined ? String(ch.chapterNumber) : String(ch.chapterIndex),
+            title: ch.name || `Chapter ${ch.chapterIndex}`,
+            startPage: cursor,
+            endPage,
+            pageCount: count,
+            cbzChapterIndex: ch.chapterIndex,
+          });
+          cursor = endPage + 1;
+        }
+        notes.push(
+          hasFolders
+            ? `ArchiveInspector detected ${proposals.length} chapter folders inside "${rec.filename}".`
+            : `ArchiveInspector detected ${proposals.length} chapters from filename numbering inside "${rec.filename}".`
+        );
+        return {
+          ok: true,
+          method,
+          totalPages,
+          sourceType: 'local-cbz',
+          sourceLabel: rec.filename,
+          proposals,
+          notes,
+          exceedsStandardCap: totalPages > MAX_PAGES_PER_CHAPTER,
+        };
+      }
+
+      notes.push(
+        `ArchiveInspector found flat image paths in "${rec.filename}" with no internal chapter subfolders.`
+      );
+      return this.buildFlatGallerySplitProposal({
+        totalPages,
+        sourceType: 'local-cbz',
+        sourceLabel: rec.filename,
+        seriesChapterPageCounts: params.seriesChapterPageCounts,
+        notes,
+      });
+    }
+
+    // Remote gallery probe (or hint)
+    let totalPages =
+      typeof params.totalPagesHint === 'number' && params.totalPagesHint > 0
+        ? Math.floor(params.totalPagesHint)
+        : 0;
+    let sourceType: AcquisitionSourceType = params.sourceTypeHint || 'e-hentai';
+    let sourceLabel = params.sourceLabelHint || params.sourceUrl || 'Compilation Gallery';
+
+    if (params.sourceUrl) {
+      const parsed = parseAcquisitionInput(params.sourceUrl);
+      if (!parsed) {
+        return {
+          ok: false,
+          method: 'manual',
+          totalPages: 0,
+          sourceType,
+          sourceLabel,
+          proposals: [],
+          notes: [],
+          exceedsStandardCap: false,
+          error: 'Source URL is not from a supported acquisition host.',
+        };
+      }
+      sourceType = parsed.sourceType;
+      if (totalPages <= 0) {
+        const probed = await this.probeUrl(parsed.canonicalUrl);
+        if (!probed.ok) {
+          return {
+            ok: false,
+            method: 'manual',
+            totalPages: 0,
+            sourceType,
+            sourceLabel,
+            proposals: [],
+            notes: [],
+            exceedsStandardCap: false,
+            error: probed.error || 'Failed to probe gallery page count.',
+          };
+        }
+        totalPages = probed.pageCount ?? 0;
+        sourceLabel = probed.title || sourceLabel;
+      }
+    }
+
+    if (totalPages <= 0) {
+      return {
+        ok: false,
+        method: 'manual',
+        totalPages: 0,
+        sourceType,
+        sourceLabel,
+        proposals: [],
+        notes: [],
+        exceedsStandardCap: false,
+        error: 'Unable to determine total page count for split inspection.',
+      };
+    }
+
+    notes.push(
+      `Remote ${sourceType} galleries arrive as flat numbered pages (001.jpg … ${String(totalPages).padStart(3, '0')}.jpg) without folder boundaries.`
+    );
+    return this.buildFlatGallerySplitProposal({
+      totalPages,
+      sourceType,
+      sourceLabel,
+      seriesChapterPageCounts: params.seriesChapterPageCounts,
+      notes,
+    });
+  }
+
+  private buildFlatGallerySplitProposal(params: {
+    totalPages: number;
+    sourceType: AcquisitionSourceType;
+    sourceLabel: string;
+    seriesChapterPageCounts?: Array<{
+      chapterNumber: string;
+      title?: string;
+      pageCount: number;
+    }>;
+    notes: string[];
+  }): InspectSplitResponse {
+    const { totalPages, sourceType, sourceLabel, notes } = params;
+    const validKnown = (params.seriesChapterPageCounts ?? []).filter(
+      (c) => Number.isFinite(c.pageCount) && c.pageCount >= 1
+    );
+
+    // Tier 2: Compiler-derived offsets from sibling single-chapter editions
+    if (validKnown.length >= 2) {
+      const proposals: SplitProposalItem[] = [];
+      let cursor = 1;
+      for (let i = 0; i < validKnown.length; i += 1) {
+        if (cursor > totalPages) break;
+        const ch = validKnown[i];
+        const isLast = i === validKnown.length - 1;
+        const endPage = isLast
+          ? Math.min(totalPages, Math.max(cursor, cursor + Math.floor(ch.pageCount) - 1))
+          : Math.min(totalPages, cursor + Math.floor(ch.pageCount) - 1);
+        proposals.push({
+          chapterNumber: ch.chapterNumber || String(i + 1),
+          title: ch.title?.trim() || `Chapter ${ch.chapterNumber || i + 1}`,
+          startPage: cursor,
+          endPage,
+          pageCount: endPage - cursor + 1,
+        });
+        cursor = endPage + 1;
+      }
+
+      if (cursor <= totalPages) {
+        const remaining = totalPages - cursor + 1;
+        if (remaining <= 6 && proposals.length > 0) {
+          // Small cover/colophon tail: absorb into final chapter by default
+          const last = proposals[proposals.length - 1];
+          last.endPage = totalPages;
+          last.pageCount = last.endPage - last.startPage + 1;
+        } else {
+          proposals.push({
+            chapterNumber: String(proposals.length + 1),
+            title: 'Bonus / Extra Pages',
+            startPage: cursor,
+            endPage: totalPages,
+            pageCount: remaining,
+          });
+        }
+      }
+
+      notes.push(
+        `Proposed ${proposals.length} chapter cuts from known single-chapter page counts in this series. Adjust start/end pages before approving.`
+      );
+      return {
+        ok: true,
+        method: 'compiler-offsets',
+        totalPages,
+        sourceType,
+        sourceLabel,
+        proposals,
+        notes,
+        exceedsStandardCap: totalPages > MAX_PAGES_PER_CHAPTER,
+      };
+    }
+
+    // Tier 3: Manual split fallback
+    const proposals: SplitProposalItem[] = [];
+    if (totalPages > MAX_PAGES_PER_CHAPTER) {
+      const partCount = Math.ceil(totalPages / 250);
+      const chunkSize = Math.ceil(totalPages / partCount);
+      let cursor = 1;
+      for (let i = 0; i < partCount && cursor <= totalPages; i += 1) {
+        const endPage = Math.min(totalPages, cursor + chunkSize - 1);
+        proposals.push({
+          chapterNumber: String(i + 1),
+          title: `Part ${i + 1}`,
+          startPage: cursor,
+          endPage,
+          pageCount: endPage - cursor + 1,
+        });
+        cursor = endPage + 1;
+      }
+      notes.push(
+        `Gallery exceeds the standard ${MAX_PAGES_PER_CHAPTER}-page chapter cap (${totalPages} pages). You can keep uploading as a single Ch. 00 (allowed up to ${MAX_CH00_PAGES} pages / ${Math.round(MAX_CH00_BYTES / (1024 * 1024))} MB) or adjust these manual page-range cuts.`
+      );
+    } else {
+      const mid = Math.max(1, Math.floor(totalPages / 2));
+      if (totalPages >= 2) {
+        proposals.push(
+          { chapterNumber: '1', title: 'Chapter 1', startPage: 1, endPage: mid, pageCount: mid },
+          {
+            chapterNumber: '2',
+            title: 'Chapter 2',
+            startPage: mid + 1,
+            endPage: totalPages,
+            pageCount: totalPages - mid,
+          }
+        );
+      } else {
+        proposals.push({
+          chapterNumber: '1',
+          title: 'Chapter 1',
+          startPage: 1,
+          endPage: totalPages,
+          pageCount: totalPages,
+        });
+      }
+      notes.push(
+        'No sibling chapter page counts were available. Edit the chapter page ranges below or add/remove rows before approving.'
+      );
+    }
+
+    return {
+      ok: true,
+      method: 'manual',
+      totalPages,
+      sourceType,
+      sourceLabel,
+      proposals,
+      notes,
+      exceedsStandardCap: totalPages > MAX_PAGES_PER_CHAPTER,
+    };
+  }
+
+  /**
    * Acquires all ordered page image buffers for a single AcquisitionSegmentDraft.
    */
   public async acquireSegmentPages(
@@ -575,10 +888,18 @@ export class AcquisitionEngine {
     options: {
       onProgress?: (acquired: number, total: number) => void;
       signal?: AbortSignal;
+      isCompilationCh00?: boolean;
     } = {}
   ): Promise<AcquiredPageImage[]> {
+    const maxPages = options.isCompilationCh00 ? MAX_CH00_PAGES : MAX_PAGES_PER_CHAPTER;
+    const maxBytes = options.isCompilationCh00 ? MAX_CH00_BYTES : MAX_CHAPTER_BYTES;
+
     if (segment.sourceType === 'local-cbz') {
-      return this.extractCbzSegmentPages(segment, options.onProgress);
+      return this.extractCbzSegmentPages(segment, {
+        onProgress: options.onProgress,
+        maxPages,
+        maxBytes,
+      });
     }
 
     const parsed = parseAcquisitionInput(segment.sourceUrl || segment.sourceId);
@@ -586,15 +907,22 @@ export class AcquisitionEngine {
       throw new Error(`Invalid acquisition source URL for "${segment.title || segment.id}".`);
     }
 
+    const adapterOpts = {
+      onProgress: options.onProgress,
+      signal: options.signal,
+      maxPages,
+      pageRange: segment.pageRange,
+    };
+
     switch (parsed.sourceType) {
       case 'nhentai':
-        return this.acquireNHentaiPages(parsed, options);
+        return this.acquireNHentaiPages(parsed, adapterOpts);
       case 'e-hentai':
-        return this.acquireEHentaiPages(parsed, options);
+        return this.acquireEHentaiPages(parsed, adapterOpts);
       case 'asmhentai':
-        return this.acquireASMHentaiPages(parsed, options);
+        return this.acquireASMHentaiPages(parsed, adapterOpts);
       case 'hitomi':
-        return this.acquireHitomiPages(parsed, options);
+        return this.acquireHitomiPages(parsed, adapterOpts);
     }
   }
 
@@ -776,18 +1104,29 @@ export class AcquisitionEngine {
 
   private async acquireNHentaiPages(
     target: ParsedAcquisitionTarget,
-    options: { onProgress?: (acquired: number, total: number) => void; signal?: AbortSignal }
+    options: {
+      onProgress?: (acquired: number, total: number) => void;
+      signal?: AbortSignal;
+      maxPages?: number;
+      pageRange?: { startPage: number; endPage: number };
+    }
   ): Promise<AcquiredPageImage[]> {
     const info = await this.fetchNHentaiGalleryJson(target.sourceId);
-    const total = Math.min(info.pagePaths.length, MAX_PAGES_PER_CHAPTER);
-    if (total === 0) {
+    const maxPages = options.maxPages ?? MAX_PAGES_PER_CHAPTER;
+    const { startIdx, endIdxExclusive } = resolvePageSliceBounds(
+      info.pagePaths.length,
+      maxPages,
+      options.pageRange
+    );
+    const total = endIdxExclusive - startIdx;
+    if (total <= 0) {
       throw new Error(`nhentai gallery #${target.sourceId} returned 0 pages.`);
     }
 
     const mirrors = ['https://i3.nhentai.net', 'https://i2.nhentai.net', 'https://i1.nhentai.net', 'https://i4.nhentai.net', 'https://i.nhentai.net'];
     const images: AcquiredPageImage[] = [];
 
-    for (let i = 0; i < total; i++) {
+    for (let i = startIdx; i < endIdxExclusive; i++) {
       if (options.signal?.aborted) throw new Error('Pipeline run cancelled.');
       const pagePath = info.pagePaths[i];
       const candidates = mirrors.map((host) => `${host}/${pagePath}`);
@@ -796,8 +1135,8 @@ export class AcquisitionEngine {
         signal: options.signal,
       });
       images.push(img);
-      options.onProgress?.(i + 1, total);
-      if (i < total - 1) await sleep(120);
+      options.onProgress?.(images.length, total);
+      if (i < endIdxExclusive - 1) await sleep(120);
     }
 
     return images;
@@ -907,11 +1246,20 @@ export class AcquisitionEngine {
 
   private async acquireEHentaiPages(
     target: ParsedAcquisitionTarget,
-    options: { onProgress?: (acquired: number, total: number) => void; signal?: AbortSignal }
+    options: {
+      onProgress?: (acquired: number, total: number) => void;
+      signal?: AbortSignal;
+      maxPages?: number;
+      pageRange?: { startPage: number; endPage: number };
+    }
   ): Promise<AcquiredPageImage[]> {
+    const maxPages = options.maxPages ?? MAX_PAGES_PER_CHAPTER;
+    const neededCount = options.pageRange
+      ? Math.min(MAX_CH00_PAGES, Math.max(maxPages, Math.floor(options.pageRange.endPage)))
+      : maxPages;
     const viewerUrls: string[] = [];
     const seen = new Set<string>();
-    const maxIndexPages = 12;
+    const maxIndexPages = Math.min(35, Math.ceil(neededCount / 20) + 2);
 
     for (let p = 0; p < maxIndexPages; p++) {
       if (options.signal?.aborted) throw new Error('Pipeline run cancelled.');
@@ -939,22 +1287,26 @@ export class AcquisitionEngine {
         }
       });
 
-      if (addedOnPage === 0 || viewerUrls.length >= MAX_PAGES_PER_CHAPTER) break;
-      // Stop if no next-page pagination link exists
+      if (addedOnPage === 0 || viewerUrls.length >= neededCount) break;
       const hasNext = $(`a[href*="?p=${p + 1}"]`).length > 0;
       if (!hasNext) break;
       await sleep(500);
     }
 
-    const total = Math.min(viewerUrls.length, MAX_PAGES_PER_CHAPTER);
-    if (total === 0) {
+    const { startIdx, endIdxExclusive } = resolvePageSliceBounds(
+      viewerUrls.length,
+      maxPages,
+      options.pageRange
+    );
+    const total = endIdxExclusive - startIdx;
+    if (total <= 0) {
       throw new Error(
         `No page links found on E-Hentai gallery ${target.sourceId}. It may be expunged or rate-limited.`
       );
     }
 
     const images: AcquiredPageImage[] = [];
-    for (let i = 0; i < total; i++) {
+    for (let i = startIdx; i < endIdxExclusive; i++) {
       if (options.signal?.aborted) throw new Error('Pipeline run cancelled.');
       const viewerUrl = viewerUrls[i];
       const vRes = await fetch(viewerUrl, {
@@ -976,8 +1328,8 @@ export class AcquisitionEngine {
         signal: options.signal,
       });
       images.push(img);
-      options.onProgress?.(i + 1, total);
-      if (i < total - 1) await sleep(450);
+      options.onProgress?.(images.length, total);
+      if (i < endIdxExclusive - 1) await sleep(450);
     }
 
     return images;
@@ -1036,18 +1388,30 @@ export class AcquisitionEngine {
 
   private async acquireASMHentaiPages(
     target: ParsedAcquisitionTarget,
-    options: { onProgress?: (acquired: number, total: number) => void; signal?: AbortSignal }
+    options: {
+      onProgress?: (acquired: number, total: number) => void;
+      signal?: AbortSignal;
+      maxPages?: number;
+      pageRange?: { startPage: number; endPage: number };
+    }
   ): Promise<AcquiredPageImage[]> {
     const info = await this.fetchASMHentaiInfo(target);
-    const total = Math.min(info.pageCount, MAX_PAGES_PER_CHAPTER);
+    const maxPages = options.maxPages ?? MAX_PAGES_PER_CHAPTER;
+    const { startIdx, endIdxExclusive } = resolvePageSliceBounds(
+      info.pageCount,
+      maxPages,
+      options.pageRange
+    );
+    const total = endIdxExclusive - startIdx;
     if (!info.loadDir || !info.loadId || total <= 0) {
       throw new Error(`Unable to determine ASMHentai image directory/page count for #${target.sourceId}.`);
     }
 
     const images: AcquiredPageImage[] = [];
-    for (let p = 1; p <= total; p++) {
+    for (let idx = startIdx; idx < endIdxExclusive; idx++) {
+      const p = idx + 1;
       if (options.signal?.aborted) throw new Error('Pipeline run cancelled.');
-      const primaryExt = info.pageExtensions[p - 1] || 'jpg';
+      const primaryExt = info.pageExtensions[idx] || 'jpg';
       const fallbackExts = Array.from(new Set([primaryExt, 'jpg', 'png', 'webp']));
       const candidates: string[] = [];
       for (const ext of fallbackExts) {
@@ -1060,8 +1424,8 @@ export class AcquisitionEngine {
         signal: options.signal,
       });
       images.push(img);
-      options.onProgress?.(p, total);
-      if (p < total) await sleep(150);
+      options.onProgress?.(images.length, total);
+      if (idx < endIdxExclusive - 1) await sleep(150);
     }
 
     return images;
@@ -1188,20 +1552,31 @@ export class AcquisitionEngine {
 
   private async acquireHitomiPages(
     target: ParsedAcquisitionTarget,
-    options: { onProgress?: (acquired: number, total: number) => void; signal?: AbortSignal }
+    options: {
+      onProgress?: (acquired: number, total: number) => void;
+      signal?: AbortSignal;
+      maxPages?: number;
+      pageRange?: { startPage: number; endPage: number };
+    }
   ): Promise<AcquiredPageImage[]> {
     const [info, gg] = await Promise.all([
       this.fetchHitomiGalleryInfo(target.sourceId),
       this.getHitomiGgConfig(),
     ]);
 
-    const total = Math.min(info.files.length, MAX_PAGES_PER_CHAPTER);
-    if (total === 0) {
+    const maxPages = options.maxPages ?? MAX_PAGES_PER_CHAPTER;
+    const { startIdx, endIdxExclusive } = resolvePageSliceBounds(
+      info.files.length,
+      maxPages,
+      options.pageRange
+    );
+    const total = endIdxExclusive - startIdx;
+    if (total <= 0) {
       throw new Error(`Hitomi gallery #${target.sourceId} has no files.`);
     }
 
     const images: AcquiredPageImage[] = [];
-    for (let i = 0; i < total; i++) {
+    for (let i = startIdx; i < endIdxExclusive; i++) {
       if (options.signal?.aborted) throw new Error('Pipeline run cancelled.');
       const candidates = buildHitomiImageUrls(info.files[i], gg);
       if (candidates.length === 0) {
@@ -1212,8 +1587,8 @@ export class AcquisitionEngine {
         signal: options.signal,
       });
       images.push(img);
-      options.onProgress?.(i + 1, total);
-      if (i < total - 1) await sleep(120);
+      options.onProgress?.(images.length, total);
+      if (i < endIdxExclusive - 1) await sleep(120);
     }
 
     return images;
@@ -1225,7 +1600,11 @@ export class AcquisitionEngine {
 
   private async extractCbzSegmentPages(
     segment: AcquisitionSegmentDraft,
-    onProgress?: (acquired: number, total: number) => void
+    options: {
+      onProgress?: (acquired: number, total: number) => void;
+      maxPages?: number;
+      maxBytes?: number;
+    } = {}
   ): Promise<AcquiredPageImage[]> {
     this.pruneExpiredCbz();
     if (!segment.cbzToken) {
@@ -1238,27 +1617,45 @@ export class AcquisitionEngine {
       );
     }
 
-    const chapterIdx = segment.cbzChapterIndex ?? 1;
-    const chapter = rec.chapters.find((c) => c.chapterIndex === chapterIdx) || rec.chapters[0];
-    if (!chapter || chapter.imagePaths.length === 0) {
-      throw new Error(`No image entries found in local CBZ chapter #${chapterIdx}.`);
+    const maxPages = options.maxPages ?? MAX_PAGES_PER_CHAPTER;
+    const maxBytes = options.maxBytes ?? MAX_CHAPTER_BYTES;
+
+    let candidatePaths: string[];
+    if (segment.pageRange && rec.chapters.length > 1 && segment.cbzChapterIndex === undefined) {
+      // Slicing across the entire flattened CBZ by pageRange
+      candidatePaths = rec.chapters.flatMap((c) => c.imagePaths);
+    } else {
+      const chapterIdx = segment.cbzChapterIndex ?? 1;
+      const chapter = rec.chapters.find((c) => c.chapterIndex === chapterIdx) || rec.chapters[0];
+      if (!chapter || chapter.imagePaths.length === 0) {
+        throw new Error(`No image entries found in local CBZ chapter #${chapterIdx}.`);
+      }
+      candidatePaths = chapter.imagePaths;
     }
 
-    const wantedSet = new Set(chapter.imagePaths);
+    const { startIdx, endIdxExclusive } = resolvePageSliceBounds(
+      candidatePaths.length,
+      maxPages,
+      segment.pageRange
+    );
+    const slicedPaths = candidatePaths.slice(startIdx, endIdxExclusive);
+    const wantedSet = new Set(slicedPaths);
     const extracted = await this.readSelectedZipImages(rec.buffer, wantedSet);
     const ordered: AcquiredPageImage[] = [];
     let totalBytes = 0;
 
-    for (let i = 0; i < chapter.imagePaths.length && i < MAX_PAGES_PER_CHAPTER; i++) {
-      const p = chapter.imagePaths[i];
+    for (let i = 0; i < slicedPaths.length; i++) {
+      const p = slicedPaths[i];
       const buf = extracted.get(p);
       if (!buf || buf.length === 0) continue;
       if (buf.length > MAX_IMAGE_BYTES) {
         throw new Error(`Page "${p}" exceeds the 15 MB per-image limit.`);
       }
       totalBytes += buf.length;
-      if (totalBytes > MAX_CHAPTER_BYTES) {
-        throw new Error('Chapter total size exceeds the 120 MB safety cap.');
+      if (totalBytes > maxBytes) {
+        throw new Error(
+          `Chapter total size exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB safety cap.`
+        );
       }
       const extMatch = p.match(/\.([a-z0-9]+)$/i);
       const ext = extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
@@ -1268,7 +1665,7 @@ export class AcquisitionEngine {
         ext,
         originalName: p.split('/').pop(),
       });
-      onProgress?.(ordered.length, chapter.imagePaths.length);
+      options.onProgress?.(ordered.length, slicedPaths.length);
     }
 
     return ordered;

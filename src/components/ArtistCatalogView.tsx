@@ -72,6 +72,12 @@ import {
   type WorkbenchEditSnapshot,
 } from './MangaDotUploadWorkbench';
 import { MetadataSourcesPanel } from './MetadataSourcesPanel';
+import { SeriesBundleStrip } from './SeriesBundleStrip';
+import {
+  CompilationSplitModal,
+  type CompilationSplitTarget,
+} from './CompilationSplitModal';
+import type { SeriesBundleItem, SplitProposalItem } from '../types/api';
 import {
   SelectiveSourceRegenPanel,
   type SelectiveRegenResultPayload,
@@ -958,10 +964,33 @@ export function ArtistCatalogView({
     return key ? uploadRecords[key] : undefined;
   };
 
+  const [overridesEditedLocally, setOverridesEditedLocally] = useState(false);
+  const [bundleSplitContext, setBundleSplitContext] = useState<{
+    bundle: SeriesBundleItem;
+    target: CompilationSplitTarget;
+  } | null>(null);
+
+  const persistArtistOverridesToDisk = (
+    artistQuery: string,
+    nextOverrides: ChapterGroupingOverrides
+  ) => {
+    if (!artistQuery.trim()) return;
+    fetch('/api/artist/overrides', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist: artistQuery.trim(), overrides: nextOverrides }),
+    }).catch(() => {
+      // Non-fatal if disk persistence fails
+    });
+  };
+
   const seriesGroups = useMemo<ArtistSeriesGroup[]>(() => {
     if (!catalog) return [];
+    if (!overridesEditedLocally && catalog.seriesGroups && catalog.seriesGroups.length > 0) {
+      return catalog.seriesGroups;
+    }
     return groupEntriesIntoSeries(catalog.entries, overrides);
-  }, [catalog, overrides]);
+  }, [catalog, overrides, overridesEditedLocally]);
 
   const hasManualOverrides =
     overrides.forcedMerges.length > 0 || overrides.forcedSplits.length > 0;
@@ -1012,10 +1041,27 @@ export function ArtistCatalogView({
 
       const payload = data as ArtistCatalogResponse;
       setCatalog(payload);
+      setOverridesEditedLocally(false);
       if (payload.entries.length > 0) {
         setSelectedId(payload.entries[0].id);
       }
-      const initialGroups = groupEntriesIntoSeries(payload.entries, EMPTY_OVERRIDES);
+
+      // Sync persisted disk overrides for this artist so UI state matches server compilation
+      fetch(`/api/artist/overrides?artist=${encodeURIComponent(clean)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((ovData) => {
+          if (ovData?.ok && ovData.overrides) {
+            setOverrides(ovData.overrides as ChapterGroupingOverrides);
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
+
+      const initialGroups =
+        payload.seriesGroups && payload.seriesGroups.length > 0
+          ? payload.seriesGroups
+          : groupEntriesIntoSeries(payload.entries, EMPTY_OVERRIDES);
       if (initialGroups.length > 0) {
         setSelectedSeriesId(initialGroups[0].id);
       }
@@ -1104,7 +1150,7 @@ export function ArtistCatalogView({
         for (const extraSrc of nextBySource.values()) {
           mergedSourcers.push(extraSrc);
         }
-        const nextSeries = groupEntriesIntoSeries(mergedEntries);
+        const nextSeries = groupEntriesIntoSeries(mergedEntries, overrides);
 
         return {
           ...prev,
@@ -1272,6 +1318,8 @@ export function ArtistCatalogView({
     );
 
     setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
     setMergeSelectMode(false);
     setSelectedMergeSeriesIds([]);
     if (createdSeries) {
@@ -1309,6 +1357,8 @@ export function ArtistCatalogView({
 
     const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
     setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
 
     if (siblingEntryId) {
       const parentGroup = nextGroups.find((g) =>
@@ -1331,6 +1381,8 @@ export function ArtistCatalogView({
       seriesGroups.find((g) => g.id === selectedSeriesId)?.primaryChapterId || selectedId;
 
     setOverrides(EMPTY_OVERRIDES);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, EMPTY_OVERRIDES);
     setMergeSelectMode(false);
     setSelectedMergeSeriesIds([]);
 
@@ -4396,6 +4448,54 @@ export function ArtistCatalogView({
                 </div>
               )}
 
+              {activeDrawerData.series &&
+                ((activeDrawerData.series.bundles && activeDrawerData.series.bundles.length > 0) ||
+                  (activeDrawerData.series.placeholders &&
+                    activeDrawerData.series.placeholders.length > 0) ||
+                  (activeDrawerData.series.conflicts &&
+                    activeDrawerData.series.conflicts.length > 0)) && (
+                  <SeriesBundleStrip
+                    bundles={activeDrawerData.series.bundles}
+                    placeholders={activeDrawerData.series.placeholders}
+                    conflicts={activeDrawerData.series.conflicts}
+                    onInspectSplit={(bundle) => {
+                      const acqEd =
+                        bundle.entry.editions.find(
+                          (ed) =>
+                            (ed.source === 'e-hentai' || ed.source === 'nhentai') &&
+                            ed.language === 'English'
+                        ) ||
+                        bundle.entry.editions.find(
+                          (ed) => ed.source === 'e-hentai' || ed.source === 'nhentai'
+                        );
+                      const siblingCounts = activeDrawerData.series!.chapters
+                        .filter(
+                          (c) =>
+                            c.chapterKind === 'main' &&
+                            typeof c.entry.pageCount === 'number' &&
+                            c.entry.pageCount > 0
+                        )
+                        .map((c) => ({
+                          chapterNumber:
+                            c.chapterNumber !== undefined ? String(c.chapterNumber) : '1',
+                          title: c.entry.displayTitle,
+                          pageCount: c.entry.pageCount!,
+                        }));
+                      setBundleSplitContext({
+                        bundle,
+                        target: {
+                          label: bundle.entry.displayTitle,
+                          sourceUrl: acqEd?.url,
+                          totalPagesHint: acqEd?.pageCount ?? bundle.entry.pageCount,
+                          sourceTypeHint: acqEd?.source === 'nhentai' ? 'nhentai' : 'e-hentai',
+                          seriesChapterPageCounts:
+                            siblingCounts.length >= 2 ? siblingCounts : undefined,
+                        },
+                      });
+                    }}
+                  />
+                )}
+
               <div className={drawerTab === 'upload' ? '' : 'hidden'}>
                 <MangaDotUploadWorkbench
                   variant="drawer"
@@ -4419,6 +4519,87 @@ export function ArtistCatalogView({
                   onJobUpdate={handleDrawerJobUpdate}
                 />
               </div>
+
+              <CompilationSplitModal
+                target={bundleSplitContext?.target ?? null}
+                onClose={() => setBundleSplitContext(null)}
+                onApproveSplit={(proposals: SplitProposalItem[]) => {
+                  if (!bundleSplitContext || !activeDrawerData) return;
+                  const { bundle } = bundleSplitContext;
+                  const acqEd =
+                    bundle.entry.editions.find(
+                      (ed) =>
+                        (ed.source === 'e-hentai' || ed.source === 'nhentai') &&
+                        ed.language === 'English'
+                    ) ||
+                    bundle.entry.editions.find(
+                      (ed) => ed.source === 'e-hentai' || ed.source === 'nhentai'
+                    );
+                  const langCode =
+                    acqEd?.language === 'Japanese'
+                      ? 'ja'
+                      : acqEd?.language === 'Chinese'
+                        ? 'zh'
+                        : acqEd?.language === 'Korean'
+                          ? 'ko'
+                          : 'en';
+                  const splitRows: PipelineChapterDraft[] = proposals.map((p, idx) => ({
+                    id: `bundle-split-${bundle.entryId}-${idx + 1}-${Date.now()}`,
+                    chapterNumber: p.chapterNumber.trim() || String(idx + 1),
+                    volume: '',
+                    title: p.title.trim() || `Chapter ${p.chapterNumber || idx + 1}`,
+                    language: langCode,
+                    scanlationGroup: '',
+                    segments: acqEd
+                      ? [
+                          {
+                            id: `seg-split-${bundle.entryId}-${idx + 1}`,
+                            sourceType: acqEd.source === 'nhentai' ? 'nhentai' : 'e-hentai',
+                            sourceId: acqEd.sourceId,
+                            sourceUrl: acqEd.url,
+                            pageRange: { startPage: p.startPage, endPage: p.endPage },
+                            title: acqEd.title,
+                            coverUrl: acqEd.coverUrl ?? null,
+                            pageCount: p.pageCount,
+                            language: acqEd.language,
+                            probeStatus: 'ready',
+                          },
+                        ]
+                      : [],
+                  }));
+
+                  const editKey = activeDrawerData.editKey;
+                  const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
+                    draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata),
+                    targetMode:
+                      activeDrawerData.badge.mangaId !== undefined ? 'existing-id' : 'create-new',
+                    existingMangaId:
+                      activeDrawerData.badge.mangaId !== undefined
+                        ? String(activeDrawerData.badge.mangaId)
+                        : '',
+                    chapters: activeDrawerData.chapters,
+                    localCover: null,
+                    isDirty: true,
+                  };
+
+                  // Replace matching Ch. 00 row if present, otherwise append the split chapters
+                  const filteredExisting = baseSnapshot.chapters.filter(
+                    (c) =>
+                      !(
+                        /^(?:0|00)$/.test(c.chapterNumber.trim()) &&
+                        c.segments.some((s) => acqEd && s.sourceUrl === acqEd.url)
+                      )
+                  );
+                  handleSnapshotChange(editKey, {
+                    ...baseSnapshot,
+                    chapters: [...filteredExisting, ...splitRows],
+                    isDirty: true,
+                  });
+                  setEditRevisions((prev) => ({ ...prev, [editKey]: (prev[editKey] ?? 0) + 1 }));
+                  setBundleSplitContext(null);
+                  setDrawerTab('upload');
+                }}
+              />
 
               {drawerTab === 'sources' && (
                 <MetadataSourcesPanel

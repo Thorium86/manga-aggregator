@@ -13,9 +13,13 @@ import type {
 import {
   cleanSingleDisplayTitle,
   isJapaneseOrCjk,
+  normalizeSeriesTitleKey,
   splitCompoundTitle,
 } from '../normalizers/TitleNormalizer.ts';
 import { buildFormattedDescription } from '../publishers/MangaDotTagMapper.ts';
+import { parseChapterSpan } from '../compiler/parseChapterSpan.ts';
+import { DisjointSet } from '../compiler/linker.ts';
+import type { BundleKind, SeriesBundleItem, SeriesPlaceholderChapter } from '../../core/types.ts';
 
 const SOURCE_PRIORITY_ORDER: readonly CatalogSourceName[] = [
   'dlsite',
@@ -27,322 +31,46 @@ const SOURCE_PRIORITY_ORDER: readonly CatalogSourceName[] = [
 
 const DEFAULT_HENTAI_TAGS = ['Adult', 'Hentai', 'Doujinshi'] as const;
 
-const CIRCLED_NUMERALS: Record<string, number> = {
-  '①': 1,
-  '②': 2,
-  '③': 3,
-  '④': 4,
-  '⑤': 5,
-  '⑥': 6,
-  '⑦': 7,
-  '⑧': 8,
-  '⑨': 9,
-  '⑩': 10,
-  '⑪': 11,
-  '⑫': 12,
-  '⑬': 13,
-  '⑭': 14,
-  '⑮': 15,
-  '⑯': 16,
-  '⑰': 17,
-  '⑱': 18,
-  '⑲': 19,
-  '⑳': 20,
-};
-
-const KANJI_NUMERALS: Record<string, number> = {
-  一: 1,
-  壱: 1,
-  二: 2,
-  弐: 2,
-  三: 3,
-  参: 3,
-  四: 4,
-  五: 5,
-  六: 6,
-  七: 7,
-  八: 8,
-  九: 9,
-  十: 10,
-};
-
-const ROMAN_NUMERALS: Record<string, number> = {
-  I: 1,
-  II: 2,
-  III: 3,
-  IV: 4,
-  V: 5,
-  VI: 6,
-  VII: 7,
-  VIII: 8,
-  IX: 9,
-  X: 10,
-  XI: 11,
-  XII: 12,
-  XIII: 13,
-  XIV: 14,
-  XV: 15,
-  XVI: 16,
-  XVII: 17,
-  XVIII: 18,
-  XIX: 19,
-  XX: 20,
-};
-
-function toHalfWidthDigits(input: string): string {
-  return input.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
-}
-
-function normalizeSeriesKey(raw: string): string {
-  return toHalfWidthDigits(raw)
-    .replace(/×/g, 'x')
-    .replace(/[\[【][^\]】]*[\]】]/g, ' ')
-    .replace(/[(\（][^()（）]*[)\）]/g, ' ')
-    .replace(/[\s　\-–—_.,!?！？。、「」『』~〜:：;；・'"`+＋/／]+/g, '')
-    .toLowerCase()
-    .trim();
-}
-
-function stripOuterNoise(rawTitle: string): string {
-  return cleanSingleDisplayTitle(rawTitle) || rawTitle.trim();
-}
-
-function trimTrailingSeparators(raw: string): string {
-  return raw.replace(/[\s　\-–—:：~〜・,，/／]+$/g, '').trim();
-}
-
-function isLikelyCalendarYear(num: number): boolean {
-  return Number.isInteger(num) && num >= 1980 && num <= 2039;
-}
-
-function formatChapterNumberLabel(num: number, prefix = 'Ch.'): string {
-  const formatted = Number.isInteger(num) ? String(num) : String(num);
-  return `${prefix} ${formatted}`;
-}
-
 /**
- * Extracts a series base title and chapter/volume/part/epilogue/compilation descriptor from a single work title.
- * Uses bounded linear regexes and guards against calendar years (e.g. "HOT LIMIT 2020").
+ * Extracts a series base title and chapter/volume/part/epilogue/compilation/range descriptor
+ * via the unified Work-Graph `parseChapterSpan` parser.
  */
 export function parseChapterDescriptor(rawTitle: string): ParsedChapterDescriptor {
-  const stripped = stripOuterNoise(rawTitle);
-  const working = toHalfWidthDigits(stripped).trim();
+  const span = parseChapterSpan(rawTitle);
 
-  const makeResult = (
-    baseCandidate: string,
-    chapterKind: ChapterKind,
-    sortOrder: number,
-    chapterLabel: string,
-    hasExplicitMarker: boolean,
-    chapterNumber?: number,
-    chapterNumberText?: string,
-    chapterTitle?: string
-  ): ParsedChapterDescriptor => {
-    const cleanBase = trimTrailingSeparators(baseCandidate) || stripped;
-    const key = normalizeSeriesKey(cleanBase);
-    // Reject stripping if it leaves an unusably tiny base title (< 3 normalized chars)
-    if (hasExplicitMarker && key.length < 3) {
-      return {
-        baseTitle: stripped,
-        normalizedBaseKey: normalizeSeriesKey(stripped),
-        chapterKind: 'main',
-        chapterNumber: 1,
-        chapterLabel: 'Ch. 1',
-        sortOrder: 1,
-        hasExplicitMarker: false,
-      };
-    }
-    return {
-      baseTitle: cleanBase,
-      normalizedBaseKey: key,
-      chapterKind,
-      chapterNumber,
-      ...(chapterNumberText !== undefined ? { chapterNumberText } : {}),
-      ...(chapterTitle !== undefined ? { chapterTitle } : {}),
-      chapterLabel,
-      sortOrder,
-      hasExplicitMarker,
-    };
-  };
-
-  // 0. Compilation / Omnibus / Complete Edition / Multi-Chapter Range (e.g. Complete Edition, 総集編, 完全版, 合本, Ch. 1-3, 1~4)
-  const compilationKeywordMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(?:complete\s*(?:edition|collection|version|works)|complete|compilation|omnibus|anthology|full\s*edition|all\s*chapters|総集編(?:\s*\d+)?|総集本|完全版|合本版?|合冊版?|まとめ本?)(?:[\]】)）])?$/i
-  );
-  if (compilationKeywordMatch && compilationKeywordMatch.index !== undefined) {
-    const base = working.slice(0, compilationKeywordMatch.index);
-    return makeResult(
-      base,
-      'compilation',
-      -1,
-      'Ch. 00 — COMPLETE EDITION',
-      true,
-      0,
-      '00',
-      'COMPLETE EDITION'
-    );
+  let chapterKind: ChapterKind = 'main';
+  if (span.kind === 'compilation' || span.kind === 'range') {
+    chapterKind = 'compilation';
+  } else if (
+    span.kind === 'prologue' ||
+    span.kind === 'epilogue' ||
+    span.kind === 'extra' ||
+    span.kind === 'omake'
+  ) {
+    chapterKind = span.kind;
   }
 
-  const compilationRangeMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(?:(?:vol\.?|volume|ch\.?|chapter|part|pt\.?|ep\.?|episode|#)\s*(\d+(?:\.\d+)?)\s*(?:[-~〜～]|to)\s*(\d+(?:\.\d+)?)|第?\s*(\d+)\s*[-~〜～]\s*(\d+)\s*[話巻部章編回]|(\d{1,2})\s*[-~〜～]\s*(\d{1,2}))(?:[\]】)）])?$/i
-  );
-  if (compilationRangeMatch && compilationRangeMatch.index !== undefined) {
-    const startRaw =
-      compilationRangeMatch[1] || compilationRangeMatch[3] || compilationRangeMatch[5] || '';
-    const endRaw =
-      compilationRangeMatch[2] || compilationRangeMatch[4] || compilationRangeMatch[6] || '';
-    const startNum = Number(startRaw);
-    const endNum = Number(endRaw);
-    if (
-      Number.isFinite(startNum) &&
-      Number.isFinite(endNum) &&
-      startNum >= 1 &&
-      endNum > startNum &&
-      endNum <= 500 &&
-      !isLikelyCalendarYear(startNum) &&
-      !isLikelyCalendarYear(endNum)
-    ) {
-      const base = working.slice(0, compilationRangeMatch.index);
-      return makeResult(
-        base,
-        'compilation',
-        -1,
-        'Ch. 00 — COMPLETE EDITION',
-        true,
-        0,
-        '00',
-        'COMPLETE EDITION'
-      );
-    }
-  }
+  const isOfficialCh00 = span.kind === 'compilation' && span.ch00Eligible;
 
-  // 1. Prologue / Epilogue / After Story / Extra / Omake suffixes
-  const specialPatterns: Array<{
-    re: RegExp;
-    kind: ChapterKind;
-    baseOrder: number;
-    label: string;
-  }> = [
-    {
-      re: /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(?:prologue|プロローグ|序章)(?:\s*(\d+(?:\.\d+)?))?$/i,
-      kind: 'prologue',
-      baseOrder: 0,
-      label: 'Prologue',
-    },
-    {
-      re: /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(?:epilogue|エピローグ|終章)(?:\s*(\d+(?:\.\d+)?))?$/i,
-      kind: 'epilogue',
-      baseOrder: 9000,
-      label: 'Epilogue',
-    },
-    {
-      re: /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(?:after\s*story|アフターストーリー|アフター)(?:\s*(\d+(?:\.\d+)?))?$/i,
-      kind: 'epilogue',
-      baseOrder: 9100,
-      label: 'After Story',
-    },
-    {
-      re: /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(?:side\s*story|extra|エクストラ|番外編|外伝)(?:\s*(\d+(?:\.\d+)?))?$/i,
-      kind: 'extra',
-      baseOrder: 9200,
-      label: 'Extra',
-    },
-    {
-      re: /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(?:omake|おまけ)(?:\s*(\d+(?:\.\d+)?))?$/i,
-      kind: 'omake',
-      baseOrder: 9300,
-      label: 'Omake',
-    },
-  ];
-
-  for (const sp of specialPatterns) {
-    const m = working.match(sp.re);
-    if (m && m.index !== undefined) {
-      const subNum = m[1] ? Number(m[1]) : undefined;
-      const base = working.slice(0, m.index);
-      const label = subNum !== undefined ? `${sp.label} ${subNum}` : sp.label;
-      const order = sp.baseOrder + (subNum ?? 0);
-      return makeResult(base, sp.kind, order, label, true);
-    }
-  }
-
-  // 2. Japanese part markers: 前編 / 中編 / 後編 / 完結編 and 上巻 / 中巻 / 下巻 / (上)/(中)/(下)
-  const jpPartMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(?:(前編|中編|後編|完結編)|(上巻|中巻|下巻)|[\[【(（]?(上|中|下)[\]】)）]?)(?:[\]】)）])?$/
-  );
-  if (jpPartMatch && jpPartMatch.index !== undefined) {
-    const token = jpPartMatch[1] || jpPartMatch[2] || jpPartMatch[3];
-    const base = working.slice(0, jpPartMatch.index);
-    if (token === '前編' || token === '上巻' || token === '上') {
-      return makeResult(base, 'main', 1, `Ch. 1 (${token})`, true, 1);
-    }
-    if (token === '中編' || token === '中巻' || token === '中') {
-      return makeResult(base, 'main', 2, `Ch. 2 (${token})`, true, 2);
-    }
-    if (token === '後編' || token === '下巻' || token === '下') {
-      return makeResult(base, 'main', 3, `Ch. 3 (${token})`, true, 3);
-    }
-    if (token === '完結編') {
-      return makeResult(base, 'epilogue', 8900, 'Final Part (完結編)', true);
-    }
-  }
-
-  // 3. Explicit Volume / Chapter / Part / Episode / # / 第N話 / N巻 markers (including trailing subtitles or brackets)
-  const explicitMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(?:(?:vol\.?|volume|ch\.?|chapter|part|pt\.?|ep\.?|episode|#)\s*(\d+(?:\.\d+)?)|第\s*(\d+(?:\.\d+)?)\s*[話巻部章編回]|(\d+(?:\.\d+)?)\s*[話巻部章編]|其[のノ]?\s*([0-9]+|[一二三四五六七八九十壱弐参]))(?:[\]】)）])?(?:[\s　]*[:：\-–—~〜][\s　]*\S.*|[\s　]*[「『（(][^」』）)]+[」』）)])?$/i
-  );
-  if (explicitMatch && explicitMatch.index !== undefined) {
-    const rawNum =
-      explicitMatch[1] || explicitMatch[2] || explicitMatch[3] || explicitMatch[4] || '';
-    const parsedNum = KANJI_NUMERALS[rawNum] ?? Number(rawNum);
-    if (Number.isFinite(parsedNum) && parsedNum >= 0 && parsedNum <= 5000) {
-      const base = working.slice(0, explicitMatch.index);
-      return makeResult(base, 'main', parsedNum, formatChapterNumberLabel(parsedNum), true, parsedNum);
-    }
-  }
-
-  // 4. Circled numerals at end (①..⑳)
-  const lastChar = working.slice(-1);
-  if (CIRCLED_NUMERALS[lastChar] !== undefined) {
-    const num = CIRCLED_NUMERALS[lastChar];
-    const base = working.slice(0, -1);
-    return makeResult(base, 'main', num, formatChapterNumberLabel(num), true, num);
-  }
-
-  // 5. Trailing Roman numerals (uppercase, space/separator delimited)
-  const romanMatch = working.match(
-    /[\s　\-–—:：]+(XX|XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|X|IX|VIII|VII|VI|V|IV|III|II|I)$/
-  );
-  if (romanMatch && romanMatch.index !== undefined) {
-    const romanToken = romanMatch[1];
-    const num = ROMAN_NUMERALS[romanToken];
-    if (num !== undefined) {
-      const base = working.slice(0, romanMatch.index);
-      return makeResult(base, 'main', num, formatChapterNumberLabel(num), true, num);
-    }
-  }
-
-  // 6. Trailing bare numbers (e.g. "Title 2", "Title 2.5", "タイトル2") with year protection
-  const bareNumMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf]))(\d{1,3}(?:\.\d+)?)$/
-  );
-  if (bareNumMatch && bareNumMatch.index !== undefined) {
-    const num = Number(bareNumMatch[1]);
-    if (Number.isFinite(num) && num >= 1 && num <= 500 && !isLikelyCalendarYear(num)) {
-      const base = working.slice(0, bareNumMatch.index);
-      return makeResult(base, 'main', num, formatChapterNumberLabel(num), true, num);
-    }
-  }
-
-  // No chapter marker found -> treat as standalone / potential Chapter 1 base title
   return {
-    baseTitle: stripped,
-    normalizedBaseKey: normalizeSeriesKey(stripped),
-    chapterKind: 'main',
-    chapterNumber: 1,
-    chapterLabel: 'Ch. 1',
-    sortOrder: 1,
-    hasExplicitMarker: false,
+    baseTitle: span.baseTitle,
+    normalizedBaseKey: span.normalizedBaseKey || normalizeSeriesTitleKey(cleanSingleDisplayTitle(rawTitle) || rawTitle),
+    chapterKind,
+    chapterNumber: isOfficialCh00 ? 0 : span.start,
+    ...(isOfficialCh00 ? { chapterNumberText: '00', chapterTitle: 'COMPLETE EDITION' } : {}),
+    chapterLabel: span.label,
+    sortOrder: span.sortOrder,
+    hasExplicitMarker: span.hasExplicitMarker,
+    ...(span.kind === 'range' || span.kind === 'compilation'
+      ? {
+          ...(span.start !== undefined ? { rangeStart: span.start } : {}),
+          ...(span.end !== undefined ? { rangeEnd: span.end } : {}),
+        }
+      : {}),
+    ongoing: span.ongoing,
+    ...(span.bundleKind ? { bundleKind: span.bundleKind } : {}),
+    ch00Eligible: span.ch00Eligible,
+    confidence: span.confidence,
   };
 }
 
@@ -450,38 +178,40 @@ export function groupEntriesIntoSeries(
     }
   }
 
-  // 3. Automatic dual-script base-title grouping for remaining entries
-  const keyToGroup = new Map<string, RawGroup>();
-  for (const entry of entries) {
-    if (assignedIds.has(entry.id)) continue;
-    const { baseKeys } = descById.get(entry.id)!;
+  // 3. Automatic transitive union-find dual-script base-title grouping for remaining entries
+  const remainingEntries = entries.filter((e) => !assignedIds.has(e.id));
+  if (remainingEntries.length > 0) {
+    const dsu = new DisjointSet(remainingEntries.length);
+    const keyToFirstIdx = new Map<string, number>();
 
-    let targetGroup: RawGroup | undefined;
-    for (const k of baseKeys) {
-      const hit = keyToGroup.get(k);
-      if (hit) {
-        targetGroup = hit;
-        break;
+    for (let i = 0; i < remainingEntries.length; i += 1) {
+      const entry = remainingEntries[i];
+      const { baseKeys } = descById.get(entry.id)!;
+      for (const k of baseKeys) {
+        const prevIdx = keyToFirstIdx.get(k);
+        if (prevIdx !== undefined) {
+          dsu.union(prevIdx, i);
+        } else {
+          keyToFirstIdx.set(k, i);
+        }
       }
     }
 
-    if (targetGroup) {
-      targetGroup.entryIds.push(entry.id);
-      assignedIds.add(entry.id);
-      for (const k of baseKeys) {
-        keyToGroup.set(k, targetGroup);
-      }
-    } else {
-      const created: RawGroup = { entryIds: [entry.id], isManualGroup: false };
-      rawGroups.push(created);
-      assignedIds.add(entry.id);
-      for (const k of baseKeys) {
-        keyToGroup.set(k, created);
-      }
+    const clusters = new Map<number, string[]>();
+    for (let i = 0; i < remainingEntries.length; i += 1) {
+      const root = dsu.find(i);
+      const list = clusters.get(root) ?? [];
+      list.push(remainingEntries[i].id);
+      clusters.set(root, list);
+      assignedIds.add(remainingEntries[i].id);
+    }
+
+    for (const ids of clusters.values()) {
+      rawGroups.push({ entryIds: ids, isManualGroup: false });
     }
   }
 
-  // 4. Synthesize ordered chapters & unified metadata for each group
+  // 4. Synthesize ordered chapters, typed bundles, placeholders & unified metadata for each group
   const seriesGroups = rawGroups.map((group) =>
     synthesizeSeriesGroup(group.entryIds, group.isManualGroup, entryById, descById)
   );
@@ -509,7 +239,19 @@ function synthesizeSeriesGroup(
     .map((id) => entryById.get(id))
     .filter((e): e is ArtistCatalogEntry => Boolean(e));
 
-  const rawChapters: ResolvedChapterItem[] = groupEntries.map((entry) => {
+  const individualEntries: ArtistCatalogEntry[] = [];
+  const bundleEntries: Array<{ entry: ArtistCatalogEntry; desc: ParsedChapterDescriptor }> = [];
+
+  for (const entry of groupEntries) {
+    const desc = descById.get(entry.id)!.primary;
+    if (desc.chapterKind === 'compilation') {
+      bundleEntries.push({ entry, desc });
+    } else {
+      individualEntries.push(entry);
+    }
+  }
+
+  const individualChapters: ResolvedChapterItem[] = individualEntries.map((entry) => {
     const desc = descById.get(entry.id)!.primary;
     return {
       entryId: entry.id,
@@ -524,8 +266,7 @@ function synthesizeSeriesGroup(
     };
   });
 
-  // Sort chapters chronologically / numerically (compilation sortOrder = -1 comes first)
-  rawChapters.sort((a, b) => {
+  individualChapters.sort((a, b) => {
     if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
     const dateA = a.entry.releaseDate || '9999-99-99';
     const dateB = b.entry.releaseDate || '9999-99-99';
@@ -534,10 +275,10 @@ function synthesizeSeriesGroup(
   });
 
   // Normalize 前編 / 後編 without 中編 so 後編 cleanly labels as Ch. 2 instead of Ch. 3
-  const hasZenpen = rawChapters.some((c) => c.chapterLabel.includes('前編'));
-  const hasChuhen = rawChapters.some((c) => c.chapterLabel.includes('中編'));
+  const hasZenpen = individualChapters.some((c) => c.chapterLabel.includes('前編'));
+  const hasChuhen = individualChapters.some((c) => c.chapterLabel.includes('中編'));
   if (hasZenpen && !hasChuhen) {
-    for (const ch of rawChapters) {
+    for (const ch of individualChapters) {
       if (ch.chapterLabel.includes('後編')) {
         ch.chapterNumber = 2;
         ch.sortOrder = 2;
@@ -546,9 +287,9 @@ function synthesizeSeriesGroup(
     }
   }
 
-  // If a manual merge has multiple unnumbered works all defaulting to Ch. 1, assign sequential Ch. 1, Ch. 2...
-  if (rawChapters.length > 1) {
-    const mainChapters = rawChapters.filter((c) => c.chapterKind === 'main');
+  // Strictly restrict sequential Ch. 1, Ch. 2 renumbering to explicit user manual merges ONLY
+  if (isManualGroup && individualChapters.length > 1) {
+    const mainChapters = individualChapters.filter((c) => c.chapterKind === 'main');
     const allDefaultOne = mainChapters.every(
       (c) => !descById.get(c.entryId)?.primary.hasExplicitMarker
     );
@@ -561,13 +302,187 @@ function synthesizeSeriesGroup(
     }
   }
 
+  // Build typed SeriesBundleItem list and enforce AT MOST ONE uploadable Ch. 00 per series per language
+  const bundles: SeriesBundleItem[] = bundleEntries.map(({ entry, desc }) => {
+    const bundleKind: BundleKind =
+      desc.bundleKind ??
+      (desc.ch00Eligible
+        ? 'official-compilation'
+        : desc.ongoing
+          ? 'ongoing-range'
+          : 'partial-range');
+    const ch00Eligible = Boolean(desc.ch00Eligible && bundleKind === 'official-compilation');
+    const covered: number[] = [];
+    if (
+      desc.rangeStart !== undefined &&
+      desc.rangeEnd !== undefined &&
+      desc.rangeEnd >= desc.rangeStart &&
+      desc.rangeEnd - desc.rangeStart <= 50
+    ) {
+      for (let n = Math.floor(desc.rangeStart); n <= Math.floor(desc.rangeEnd); n += 1) {
+        covered.push(n);
+      }
+    }
+    const spanSummary =
+      bundleKind === 'official-compilation'
+        ? desc.rangeStart !== undefined && desc.rangeEnd !== undefined
+          ? `Complete Edition (Ch. ${desc.rangeStart}–${desc.rangeEnd})`
+          : 'Complete Edition'
+        : bundleKind === 'ongoing-range'
+          ? desc.rangeStart !== undefined && desc.rangeEnd !== undefined
+            ? `Ch. ${desc.rangeStart}–${desc.rangeEnd} [Ongoing]`
+            : 'Ongoing Range'
+          : desc.rangeStart !== undefined && desc.rangeEnd !== undefined
+            ? `Ch. ${desc.rangeStart}–${desc.rangeEnd} Range`
+            : desc.chapterLabel;
+
+    return {
+      entryId: entry.id,
+      entry,
+      bundleKind,
+      ch00Eligible,
+      selectedForCh00: false,
+      languages: entry.languages.length > 0 ? [...entry.languages] : ['Unknown'],
+      selectedCh00Languages: [],
+      ...(desc.rangeStart !== undefined ? { rangeStart: desc.rangeStart } : {}),
+      ...(desc.rangeEnd !== undefined ? { rangeEnd: desc.rangeEnd } : {}),
+      ongoing: Boolean(desc.ongoing),
+      coveredChapterNumbers: covered,
+      label: ch00Eligible ? 'Ch. 00 — COMPLETE EDITION' : spanSummary,
+      spanSummary,
+    };
+  });
+
+  // Sort bundles: official compilations first, then widest span, newest release date, highest page count
+  const bundleRank = (b: SeriesBundleItem): [number, number, string, number] => {
+    const officialScore = b.ch00Eligible ? 1 : 0;
+    const spanWidth =
+      b.rangeStart !== undefined && b.rangeEnd !== undefined
+        ? b.rangeEnd - b.rangeStart + 1
+        : b.bundleKind === 'official-compilation'
+          ? 1000
+          : 0;
+    const date = b.entry.releaseDate ?? '';
+    const pages = b.entry.pageCount ?? 0;
+    return [officialScore, spanWidth, date, pages];
+  };
+
+  bundles.sort((a, b) => {
+    const ra = bundleRank(a);
+    const rb = bundleRank(b);
+    if (rb[0] !== ra[0]) return rb[0] - ra[0];
+    if (rb[1] !== ra[1]) return rb[1] - ra[1];
+    if (rb[2] !== ra[2]) return rb[2].localeCompare(ra[2]);
+    return rb[3] - ra[3];
+  });
+
+  const claimedCh00Langs = new Set<string>();
+  const ch00Chapters: ResolvedChapterItem[] = [];
+
+  for (const bundle of bundles) {
+    if (!bundle.ch00Eligible) continue;
+    const winningLangs: string[] = [];
+    for (const lang of bundle.languages) {
+      if (!claimedCh00Langs.has(lang)) {
+        claimedCh00Langs.add(lang);
+        winningLangs.push(lang);
+      }
+    }
+    if (winningLangs.length > 0) {
+      bundle.selectedForCh00 = true;
+      bundle.selectedCh00Languages = winningLangs;
+      const winSet = new Set(winningLangs);
+      const scopedEditions = bundle.entry.editions.filter((ed) => winSet.has(ed.language));
+      const ch00Entry: ArtistCatalogEntry = {
+        ...bundle.entry,
+        languages: winningLangs,
+        editions: scopedEditions.length > 0 ? scopedEditions : bundle.entry.editions,
+      };
+      ch00Chapters.push({
+        entryId: bundle.entryId,
+        entry: ch00Entry,
+        chapterKind: 'compilation',
+        chapterNumber: 0,
+        chapterNumberText: '00',
+        chapterTitle: 'COMPLETE EDITION',
+        chapterLabel: 'Ch. 00 — COMPLETE EDITION',
+        sortOrder: -1,
+        isPrimary: false,
+        ...(bundle.rangeStart !== undefined ? { rangeStart: bundle.rangeStart } : {}),
+        ...(bundle.rangeEnd !== undefined ? { rangeEnd: bundle.rangeEnd } : {}),
+        ongoing: bundle.ongoing,
+        bundleKind: bundle.bundleKind,
+        ch00Eligible: true,
+        selectedForCh00: true,
+      });
+    }
+  }
+
+  const rawChapters: ResolvedChapterItem[] = [...ch00Chapters, ...individualChapters];
+
+  // Fallback if series contains ONLY ongoing/partial range galleries
+  if (rawChapters.length === 0 && bundles.length > 0) {
+    const fallbackBundle = bundles[0];
+    rawChapters.push({
+      entryId: fallbackBundle.entryId,
+      entry: fallbackBundle.entry,
+      chapterKind: 'compilation',
+      chapterNumber: fallbackBundle.rangeStart ?? 1,
+      chapterLabel: fallbackBundle.label,
+      sortOrder: fallbackBundle.rangeStart ?? 1,
+      isPrimary: true,
+      ...(fallbackBundle.rangeStart !== undefined ? { rangeStart: fallbackBundle.rangeStart } : {}),
+      ...(fallbackBundle.rangeEnd !== undefined ? { rangeEnd: fallbackBundle.rangeEnd } : {}),
+      ongoing: fallbackBundle.ongoing,
+      bundleKind: fallbackBundle.bundleKind,
+      ch00Eligible: false,
+      selectedForCh00: false,
+    });
+  }
+
+  // Infer missing chapter placeholders covered by bundles or gaps in numbering
+  const presentNumbers = new Set<number>();
+  let maxNumber = 0;
+  for (const ch of individualChapters) {
+    if (ch.chapterKind === 'main' && typeof ch.chapterNumber === 'number' && ch.chapterNumber >= 1) {
+      const intNum = Math.floor(ch.chapterNumber);
+      presentNumbers.add(intNum);
+      if (intNum > maxNumber) maxNumber = intNum;
+    }
+  }
+  const bundleCoverage = new Map<number, string[]>();
+  for (const b of bundles) {
+    for (const num of b.coveredChapterNumbers) {
+      if (num > maxNumber) maxNumber = num;
+      const list = bundleCoverage.get(num) ?? [];
+      list.push(b.entryId);
+      bundleCoverage.set(num, list);
+    }
+  }
+  const placeholders: SeriesPlaceholderChapter[] = [];
+  if (maxNumber >= 2 && maxNumber <= 50) {
+    for (let n = 1; n <= maxNumber; n += 1) {
+      if (presentNumbers.has(n)) continue;
+      const coveredBy = bundleCoverage.get(n) ?? [];
+      if (coveredBy.length > 0 || presentNumbers.size >= 2) {
+        placeholders.push({
+          chapterNumber: n,
+          chapterLabel: `Ch. ${n}`,
+          coveredByBundleIds: coveredBy,
+        });
+      }
+    }
+  }
+
   // Pick Chapter 1 (earliest main chapter) as the primary anchor for cover and description fallback
   const primaryChapter =
     rawChapters.find((c) => c.chapterKind === 'main') ?? rawChapters[0];
   primaryChapter.isPrimary = true;
 
   const isMultiChapter =
-    rawChapters.length > 1 || rawChapters.some((c) => c.chapterKind === 'compilation');
+    rawChapters.length > 1 ||
+    bundles.length > 0 ||
+    rawChapters.some((c) => c.chapterKind === 'compilation');
   const primaryDesc = descById.get(primaryChapter.entryId)!;
 
   // Base title: prioritize clean English / non-CJK base title over Japanese native markers
@@ -582,8 +497,8 @@ function synthesizeSeriesGroup(
 
   const englishBaseCandidate = isMultiChapter
     ? pickNonCjkBase(primaryDesc) ||
-      rawChapters
-        .map((c) => pickNonCjkBase(descById.get(c.entryId)!))
+      groupEntries
+        .map((e) => pickNonCjkBase(descById.get(e.id)!))
         .find((t): t is string => Boolean(t))
     : [primaryChapter.entry.englishTitle, primaryChapter.entry.displayTitle].find(
         (t): t is string => Boolean(t && t.trim() && !isJapaneseOrCjk(t))
@@ -595,8 +510,8 @@ function synthesizeSeriesGroup(
 
   const nativeCandidate = isMultiChapter
     ? primaryDesc.nativeDesc?.baseTitle ||
-      rawChapters
-        .map((c) => descById.get(c.entryId)?.nativeDesc?.baseTitle)
+      groupEntries
+        .map((e) => descById.get(e.id)?.nativeDesc?.baseTitle)
         .find((t): t is string => Boolean(t))
     : primaryChapter.entry.nativeTitle;
 
@@ -605,11 +520,11 @@ function synthesizeSeriesGroup(
 
   const coverUrl =
     primaryChapter.entry.coverUrl ||
-    rawChapters.map((c) => c.entry.coverUrl).find((u): u is string => Boolean(u)) ||
+    groupEntries.map((e) => e.coverUrl).find((u): u is string => Boolean(u)) ||
     null;
 
-  const dates = rawChapters
-    .map((c) => c.entry.releaseDate)
+  const dates = groupEntries
+    .map((e) => e.releaseDate)
     .filter((d): d is string => Boolean(d))
     .sort();
   const releaseDate = dates[0] ?? null;
@@ -631,8 +546,7 @@ function synthesizeSeriesGroup(
   const flatSet = new Set<string>();
   const defaultPrefixLower = new Set(DEFAULT_HENTAI_TAGS.map((t) => t.toLowerCase()));
 
-  for (const ch of rawChapters) {
-    const e = ch.entry;
+  for (const e of groupEntries) {
     e.sources.forEach((s) => sourcesSet.add(s));
     e.languages.forEach((l) => languageSet.add(l));
     e.creators.artists.forEach((a) => artistSet.add(a));
@@ -661,7 +575,7 @@ function synthesizeSeriesGroup(
     }
   }
 
-  const category = primaryChapter.entry.category || rawChapters.find((c) => c.entry.category)?.entry.category;
+  const category = primaryChapter.entry.category || groupEntries.find((e) => e.category)?.category;
   const isNonHentai = Boolean(category && /^non-h$/i.test(category.trim()));
   const mergedTags = isNonHentai
     ? Array.from(flatSet)
@@ -683,7 +597,7 @@ function synthesizeSeriesGroup(
     baseTitle,
     nativeBaseTitle,
     titleTranslated: Boolean(
-      primaryChapter.entry.titleTranslated || rawChapters.some((c) => c.entry.titleTranslated)
+      primaryChapter.entry.titleTranslated || groupEntries.some((e) => e.titleTranslated)
     ),
     coverUrl,
     releaseDate,
@@ -704,6 +618,8 @@ function synthesizeSeriesGroup(
       other: Array.from(nsBuckets.other),
     },
     chapters: rawChapters,
+    bundles,
+    placeholders,
     primaryChapterId: primaryChapter.entryId,
     isMultiChapter,
     isManualGroup,

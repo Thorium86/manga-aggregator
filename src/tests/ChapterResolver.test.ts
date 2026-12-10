@@ -165,8 +165,16 @@ describe('ChapterResolver — parseChapterDescriptor', () => {
     const rangeCh = parseChapterDescriptor('Midnight Club Ch. 1-3');
     assert.equal(rangeCh.baseTitle, 'Midnight Club');
     assert.equal(rangeCh.chapterKind, 'compilation');
-    assert.equal(rangeCh.chapterNumberText, '00');
-    assert.equal(rangeCh.chapterTitle, 'COMPLETE EDITION');
+    assert.equal(rangeCh.rangeStart, 1);
+    assert.equal(rangeCh.rangeEnd, 3);
+    assert.equal(rangeCh.bundleKind, 'partial-range');
+    assert.equal(rangeCh.ch00Eligible, false);
+
+    const ongoingRange = parseChapterDescriptor('Midnight Club Ch. 1-3 [Ongoing]');
+    assert.equal(ongoingRange.baseTitle, 'Midnight Club');
+    assert.equal(ongoingRange.ongoing, true);
+    assert.equal(ongoingRange.bundleKind, 'ongoing-range');
+    assert.equal(ongoingRange.ch00Eligible, false);
   });
 });
 

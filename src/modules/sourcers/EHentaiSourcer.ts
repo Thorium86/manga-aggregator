@@ -24,6 +24,12 @@ interface EHentaiGMetadataEntry {
   expunged?: boolean;
   rating?: string;
   tags?: string[];
+  parent_gid?: number | string;
+  parent_key?: string;
+  first_gid?: number | string;
+  first_key?: string;
+  current_gid?: number | string;
+  current_key?: string;
   error?: string;
 }
 
@@ -512,11 +518,13 @@ export class EHentaiSourcer implements ISourcerModule {
       let pairs: Array<{ gid: string; token: string }> = [];
       let nextCursor: string | undefined;
 
+      let matchedQuery: string | undefined;
       for (const q of searchQueries) {
         const pageResult = await this.fetchCreatorSearchPairs(q, safeCursor);
         if (pageResult.pairs.length > 0) {
           pairs = pageResult.pairs;
           nextCursor = pageResult.nextCursor;
+          matchedQuery = q;
           break;
         }
         // Only fall back to alternate queries on the first page (never on cursor pagination)
@@ -533,55 +541,115 @@ export class EHentaiSourcer implements ISourcerModule {
         };
       }
 
-      const hydrated = await this.fetchGalleryMetadataBatch(pairs.slice(0, 25));
-      const items: ArtistCatalogListing[] = [];
-      const jpnTitles: string[] = [];
+      const hydratePairs = async (
+        batchPairs: Array<{ gid: string; token: string }>
+      ): Promise<{ listings: ArtistCatalogListing[]; jpnTitles: string[] }> => {
+        const hydrated = await this.fetchGalleryMetadataBatch(batchPairs.slice(0, 25));
+        const batchListings: ArtistCatalogListing[] = [];
+        const batchJpnTitles: string[] = [];
 
-      for (const entry of hydrated) {
-        if (!entry || entry.error || entry.expunged || !entry.gid || !entry.token) continue;
-        const gid = String(entry.gid);
-        const token = String(entry.token).toLowerCase();
-        const rawTags = Array.isArray(entry.tags) ? entry.tags : [];
-        const classified = EHentaiSourcer.classifyTags(rawTags);
-        const language = EHentaiSourcer.detectLanguageFromTags(rawTags, entry.title || '');
+        for (const entry of hydrated) {
+          if (!entry || entry.error || entry.expunged || !entry.gid || !entry.token) continue;
+          const gid = String(entry.gid);
+          const token = String(entry.token).toLowerCase();
+          const rawTags = Array.isArray(entry.tags) ? entry.tags : [];
+          const classified = EHentaiSourcer.classifyTags(rawTags);
+          const language = EHentaiSourcer.detectLanguageFromTags(rawTags, entry.title || '');
 
-        const postedEpoch = entry.posted ? Number(entry.posted) : NaN;
-        const releaseDate =
-          Number.isFinite(postedEpoch) && postedEpoch > 0
-            ? new Date(postedEpoch * 1000).toISOString().split('T')[0]
-            : undefined;
+          const postedEpoch = entry.posted ? Number(entry.posted) : NaN;
+          const releaseDate =
+            Number.isFinite(postedEpoch) && postedEpoch > 0
+              ? new Date(postedEpoch * 1000).toISOString().split('T')[0]
+              : undefined;
 
-        const fileCountNum = entry.filecount !== undefined ? Number(entry.filecount) : NaN;
-        const pageCount =
-          Number.isFinite(fileCountNum) && fileCountNum > 0 ? fileCountNum : undefined;
+          const fileCountNum = entry.filecount !== undefined ? Number(entry.filecount) : NaN;
+          const pageCount =
+            Number.isFinite(fileCountNum) && fileCountNum > 0 ? fileCountNum : undefined;
 
-        const titleEnglish = entry.title?.trim() || `E-Hentai Gallery #${gid}`;
-        const titleNative = entry.title_jpn?.trim() || undefined;
-        if (titleNative) jpnTitles.push(titleNative);
+          const titleEnglish = entry.title?.trim() || `E-Hentai Gallery #${gid}`;
+          const titleNative = entry.title_jpn?.trim() || undefined;
+          if (titleNative) batchJpnTitles.push(titleNative);
 
-        items.push({
-          source: 'e-hentai',
-          sourceId: `${gid}/${token}`,
-          title: titleEnglish,
-          titleNative,
-          titleEnglish,
-          url: `https://e-hentai.org/g/${encodeURIComponent(gid)}/${encodeURIComponent(token)}/`,
-          coverUrl: toSafeHttpsUrl(entry.thumb),
-          releaseDate,
-          language,
-          category: entry.category?.trim() || undefined,
-          pageCount,
-          authors: classified.artists,
-          circle: classified.circle,
-          tags: classified.flatTags,
-          namespacedTags: classified.namespacedTags,
-          identifiers: {
-            ehGalleryId: gid,
-            ehGalleryToken: token,
-          },
-        });
+          const parentGid =
+            entry.parent_gid !== undefined && String(entry.parent_gid).trim()
+              ? String(entry.parent_gid).trim()
+              : undefined;
+          const firstGid =
+            entry.first_gid !== undefined && String(entry.first_gid).trim()
+              ? String(entry.first_gid).trim()
+              : undefined;
+          const currentGid =
+            entry.current_gid !== undefined && String(entry.current_gid).trim()
+              ? String(entry.current_gid).trim()
+              : undefined;
+
+          batchListings.push({
+            source: 'e-hentai',
+            sourceId: `${gid}/${token}`,
+            title: titleEnglish,
+            titleNative,
+            titleEnglish,
+            url: `https://e-hentai.org/g/${encodeURIComponent(gid)}/${encodeURIComponent(token)}/`,
+            coverUrl: toSafeHttpsUrl(entry.thumb),
+            releaseDate,
+            language,
+            category: entry.category?.trim() || undefined,
+            pageCount,
+            authors: classified.artists,
+            circle: classified.circle,
+            parodies: classified.parodies,
+            tags: classified.flatTags,
+            namespacedTags: classified.namespacedTags,
+            ...(parentGid ? { parentGid } : {}),
+            ...(firstGid ? { firstGid } : {}),
+            ...(currentGid ? { currentGid } : {}),
+            expunged: Boolean(entry.expunged),
+            ...(entry.uploader?.trim() ? { uploader: entry.uploader.trim() } : {}),
+            identifiers: {
+              ehGalleryId: gid,
+              ehGalleryToken: token,
+            },
+          });
+        }
+
+        return { listings: batchListings, jpnTitles: batchJpnTitles };
+      };
+
+      const firstBatch = await hydratePairs(pairs);
+      const byGid = new Map<string, ArtistCatalogListing>();
+      for (const item of firstBatch.listings) {
+        const gid = item.identifiers.ehGalleryId || item.sourceId;
+        if (!byGid.has(gid)) byGid.set(gid, item);
+      }
+      const jpnTitles = [...firstBatch.jpnTitles];
+
+      // On initial search (page 1), if other translation languages (Chinese/Korean/etc.) fill
+      // a large slice of the first 25 slots, page one step further (up to 50 hydrated galleries)
+      // so older English/Japanese works aren't crowded out while keeping every language intact.
+      const enJaCount = firstBatch.listings.filter(
+        (item) => item.language === 'English' || item.language === 'Japanese'
+      ).length;
+      if (!safeCursor && nextCursor && matchedQuery && enJaCount < 18) {
+        try {
+          const secondPage = await this.fetchCreatorSearchPairs(matchedQuery, nextCursor);
+          if (secondPage.pairs.length > 0) {
+            const unseenPairs = secondPage.pairs.filter((p) => !byGid.has(p.gid));
+            if (unseenPairs.length > 0) {
+              const secondBatch = await hydratePairs(unseenPairs);
+              for (const item of secondBatch.listings) {
+                const gid = item.identifiers.ehGalleryId || item.sourceId;
+                if (!byGid.has(gid)) byGid.set(gid, item);
+              }
+              jpnTitles.push(...secondBatch.jpnTitles);
+            }
+            nextCursor = secondPage.nextCursor;
+          }
+        } catch {
+          // Keep page 1 items if the extra page hits a transient rate limit
+        }
       }
 
+      const items = EHentaiSourcer.filterSupersededGalleries(Array.from(byGid.values()));
       const detectedAliases = EHentaiSourcer.extractJapaneseCreatorAliases(jpnTitles, scope);
 
       return {
@@ -603,6 +671,59 @@ export class EHentaiSourcer implements ISourcerModule {
         error: err instanceof Error ? err.message : 'E-Hentai creator search failed',
       };
     }
+  }
+
+  /**
+   * Drops older E-Hentai galleries superseded by a newer version present in the same batch
+   * using E-Hentai's `parent_gid`, `first_gid`, and `current_gid` version-chain metadata.
+   */
+  public static filterSupersededGalleries(items: ArtistCatalogListing[]): ArtistCatalogListing[] {
+    const presentGids = new Set<string>();
+    const supersededGids = new Set<string>();
+    const byFirstGidAndLang = new Map<string, ArtistCatalogListing[]>();
+
+    for (const item of items) {
+      const gid = item.identifiers.ehGalleryId;
+      if (gid) presentGids.add(gid);
+    }
+
+    for (const item of items) {
+      const gid = item.identifiers.ehGalleryId;
+      if (!gid) continue;
+      if (item.parentGid && presentGids.has(item.parentGid) && item.parentGid !== gid) {
+        supersededGids.add(item.parentGid);
+      }
+      if (item.currentGid && item.currentGid !== gid && presentGids.has(item.currentGid)) {
+        supersededGids.add(gid);
+      }
+      if (item.firstGid) {
+        const chainKey = `${item.firstGid}:${item.language.toLowerCase()}`;
+        const list = byFirstGidAndLang.get(chainKey) ?? [];
+        list.push(item);
+        byFirstGidAndLang.set(chainKey, list);
+      }
+    }
+
+    for (const chain of byFirstGidAndLang.values()) {
+      if (chain.length <= 1) continue;
+      // Keep the single newest version in the same (first_gid, language) chain
+      const sorted = [...chain].sort((a, b) => {
+        const aIsCurrent = a.currentGid && a.currentGid === a.identifiers.ehGalleryId ? 1 : 0;
+        const bIsCurrent = b.currentGid && b.currentGid === b.identifiers.ehGalleryId ? 1 : 0;
+        if (bIsCurrent !== aIsCurrent) return bIsCurrent - aIsCurrent;
+        return Number(b.identifiers.ehGalleryId || 0) - Number(a.identifiers.ehGalleryId || 0);
+      });
+      for (let i = 1; i < sorted.length; i++) {
+        const olderGid = sorted[i].identifiers.ehGalleryId;
+        if (olderGid) supersededGids.add(olderGid);
+      }
+    }
+
+    return items.filter((item) => {
+      if (item.expunged) return false;
+      const gid = item.identifiers.ehGalleryId;
+      return !gid || !supersededGids.has(gid);
+    });
   }
 
   private async fetchCreatorSearchPairs(

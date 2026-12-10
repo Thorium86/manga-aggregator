@@ -1,0 +1,27 @@
+{
+  "fixture": "hatake_no_oniku",
+  "baselineDuplicates": 2,
+  "expectedSeriesCount": 2,
+  "expectedSeries": [
+    {
+      "baseTitleIncludes": "Summer Secret",
+      "mustContainSourceIds": ["RJ510001", "RJ510002", "RJ510099", "4000010/aaaaaaaaaa", "4000020/bbbbbbbbbb"],
+      "mustExcludeSourceIds": [],
+      "expectedIndividualChapterNumbers": [1, 2],
+      "expectedCh00Languages": ["English", "Japanese"],
+      "maxCh00PerLanguage": 1,
+      "expectedPlaceholderChapterNumbers": [],
+      "expectedBundleCountMin": 1
+    },
+    {
+      "baseTitleIncludes": "100%",
+      "mustContainSourceIds": ["RJ520001"],
+      "mustExcludeSourceIds": [],
+      "expectedIndividualChapterNumbers": [1],
+      "expectedCh00Languages": [],
+      "maxCh00PerLanguage": 0,
+      "expectedPlaceholderChapterNumbers": [],
+      "expectedBundleCountMin": 0
+    }
+  ]
+}

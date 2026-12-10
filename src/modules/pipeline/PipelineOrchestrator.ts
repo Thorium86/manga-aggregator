@@ -300,6 +300,7 @@ export class PipelineOrchestrator {
           chapterRun.pagesAcquired = 0;
           touch();
 
+          const isCompilationCh00 = /^(?:0|00)$/.test(chapterDraft.chapterNumber.trim());
           const segmentStreams = [];
           let acquiredBeforeSegment = 0;
 
@@ -308,6 +309,7 @@ export class PipelineOrchestrator {
 
             const pages = await this.acquisition.acquireSegmentPages(segment, {
               signal,
+              isCompilationCh00,
               onProgress: (segAcquired, segTotal) => {
                 chapterRun.pagesAcquired = acquiredBeforeSegment + segAcquired;
                 const estimatedTotal = Math.max(
@@ -329,7 +331,7 @@ export class PipelineOrchestrator {
           // Stitch segments into continuously numbered 001..NNN chapter payload
           chapterRun.stage = 'stitching';
           touch();
-          const stitched = stitchSegmentPages(segmentStreams);
+          const stitched = stitchSegmentPages(segmentStreams, { isCompilationCh00 });
           chapterRun.totalPages = stitched.pageCount;
           chapterRun.pagesAcquired = stitched.pageCount;
           chapterRun.bytesUploaded = stitched.totalBytes;

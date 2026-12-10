@@ -7,6 +7,7 @@ import {
   Loader2,
   MinusCircle,
   RefreshCw,
+  ShieldAlert,
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
@@ -241,6 +242,31 @@ export function MetadataSourcesPanel({
         </div>
       )}
 
+      {metadata.conflicts && metadata.conflicts.length > 0 && (
+        <div className="bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 rounded-md px-3.5 py-2.5 space-y-1.5 text-xs">
+          <div className="flex items-center gap-1.5 font-semibold text-[#B45309] dark:text-[#FBBF24]">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Needs Review — Source Field Conflicts ({metadata.conflicts.length})</span>
+          </div>
+          <div className="space-y-1">
+            {metadata.conflicts.map((conflict, idx) => (
+              <div
+                key={`${conflict.field}-${idx}`}
+                className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-amber-900 dark:text-amber-200"
+              >
+                <span className="font-mono font-semibold uppercase text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40">
+                  {conflict.field}
+                </span>
+                <span>{conflict.reason}:</span>
+                <span className="font-mono text-amber-800 dark:text-amber-300">
+                  {conflict.values.map((v) => `${formatSourceLabel(v.source)}=${v.value}`).join(' vs ')}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* 1. Field Winners Matrix */}
       <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md overflow-hidden">
         <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#242938] flex items-center justify-between gap-2">
@@ -325,9 +351,21 @@ export function MetadataSourcesPanel({
 
                     {rec ? (
                       rec.status === 'matched' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16A34A] dark:text-[#22C55E]">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Matched</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16A34A] dark:text-[#22C55E]">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Matched</span>
+                          </span>
+                          {rec.recoveredInPass2 && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-[#60A5FA] border border-blue-200/80 dark:border-blue-800/60">
+                              Recovered Pass 2
+                            </span>
+                          )}
+                        </span>
+                      ) : rec.status === 'rejected' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B]">
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          <span>Rejected</span>
                         </span>
                       ) : rec.status === 'error' ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#DC2626] dark:text-[#F87171]">
@@ -388,6 +426,12 @@ export function MetadataSourcesPanel({
 
                 {rec?.error && (
                   <p className="text-[11px] text-[#DC2626] dark:text-[#F87171]">{rec.error}</p>
+                )}
+
+                {rec?.status === 'rejected' && rec.rejectionReason && (
+                  <p className="text-[11px] text-[#B45309] dark:text-[#FBBF24] bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 rounded px-2.5 py-1">
+                    Excluded from synthesis: {rec.rejectionReason}
+                  </p>
                 )}
 
                 {rec?.result && (

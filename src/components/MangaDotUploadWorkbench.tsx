@@ -23,6 +23,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Scissors,
   Search,
   Split,
   Square,
@@ -61,10 +62,15 @@ import {
   type PipelineTargetMode,
   type ResolveResponse,
   type ScanlatorCandidate,
+  type SplitProposalItem,
   type StageCbzResponse,
 } from '../types/api';
 
 import { mergeDraftWithRegenerated } from '../modules/pipeline/SelectiveRegenerator';
+import {
+  CompilationSplitModal,
+  type CompilationSplitTarget,
+} from './CompilationSplitModal';
 
 export interface LocalCoverState {
   filename: string;
@@ -355,6 +361,7 @@ export function MangaDotUploadWorkbench({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [showMissingChaptersOnly, setShowMissingChaptersOnly] = useState(false);
   const [chapterLanguageFilter, setChapterLanguageFilter] = useState<string>('all');
+  const [splitModalChapterId, setSplitModalChapterId] = useState<string | null>(null);
 
   // Duplicate search on MangaDot
   const [searchingDupes, setSearchingDupes] = useState(false);
@@ -2533,6 +2540,11 @@ export function MangaDotUploadWorkbench({
                                 </span>
                               </>
                             )}
+                            {seg.pageRange ? (
+                              <span className="px-1 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-[10px] font-mono tabular-nums">
+                                p.{seg.pageRange.startPage}–{seg.pageRange.endPage}
+                              </span>
+                            ) : null}
                             {seg.pageCount ? (
                               <span className="text-slate-400 tabular-nums">({seg.pageCount}p)</span>
                             ) : null}
@@ -2554,6 +2566,21 @@ export function MangaDotUploadWorkbench({
 
                   {!isRunning && (
                     <div className="flex items-center gap-2 shrink-0">
+                      {ch.segments.length === 1 &&
+                        (ch.segments[0].sourceUrl || ch.segments[0].cbzToken) &&
+                        (/^(?:0|00)$/.test(ch.chapterNumber.trim()) ||
+                          (ch.segments[0].pageCount ?? 0) >= 60 ||
+                          /complete|omnibus|compilation|総集編|完全版/i.test(ch.title)) && (
+                          <button
+                            type="button"
+                            onClick={() => setSplitModalChapterId(ch.id)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer whitespace-nowrap"
+                            title="Inspect page boundaries and optionally split into separate chapters"
+                          >
+                            <Scissors className="w-3 h-3" />
+                            <span>Inspect &amp; Split</span>
+                          </button>
+                        )}
                       {ch.segments.length > 1 && (
                         <button
                           type="button"
@@ -3155,12 +3182,84 @@ export function MangaDotUploadWorkbench({
     </section>
   );
 
+  const splitModalTarget: CompilationSplitTarget | null = useMemo(() => {
+    if (!splitModalChapterId) return null;
+    const ch = chapters.find((c) => c.id === splitModalChapterId);
+    const seg = ch?.segments[0];
+    if (!ch || !seg) return null;
+    const siblingPageCounts = chapters
+      .filter(
+        (other) =>
+          other.id !== ch.id &&
+          !/^(?:0|00)$/.test(other.chapterNumber.trim()) &&
+          other.segments.reduce((s, x) => s + (x.pageCount || 0), 0) > 0
+      )
+      .map((other) => ({
+        chapterNumber: other.chapterNumber,
+        title: other.title,
+        pageCount: other.segments.reduce((s, x) => s + (x.pageCount || 0), 0),
+      }));
+    return {
+      label: ch.title || seg.title || `Ch. ${ch.chapterNumber}`,
+      cbzToken: seg.cbzToken,
+      sourceUrl: seg.sourceUrl,
+      totalPagesHint: seg.pageCount,
+      sourceTypeHint: seg.sourceType,
+      seriesChapterPageCounts: siblingPageCounts.length >= 2 ? siblingPageCounts : undefined,
+    };
+  }, [splitModalChapterId, chapters]);
+
+  const handleApproveChapterSplit = (proposals: SplitProposalItem[]) => {
+    if (!splitModalChapterId) return;
+    setChapters((prev) => {
+      const idx = prev.findIndex((c) => c.id === splitModalChapterId);
+      if (idx === -1) return prev;
+      const sourceChapter = prev[idx];
+      const baseSeg = sourceChapter.segments[0];
+      if (!baseSeg) return prev;
+
+      const replacementRows: PipelineChapterDraft[] = proposals.map((p, pIdx) => ({
+        id: `${sourceChapter.id}-split-${pIdx + 1}-${Date.now()}`,
+        chapterNumber: p.chapterNumber.trim() || String(pIdx + 1),
+        volume: sourceChapter.volume,
+        title: p.title.trim() || `Chapter ${p.chapterNumber || pIdx + 1}`,
+        language: sourceChapter.language,
+        scanlationGroup: sourceChapter.scanlationGroup,
+        scanlatorSource: sourceChapter.scanlatorSource,
+        scanlatorCandidates: sourceChapter.scanlatorCandidates,
+        segments: [
+          {
+            ...baseSeg,
+            id: `${baseSeg.id}-part-${pIdx + 1}`,
+            cbzChapterIndex: p.cbzChapterIndex ?? baseSeg.cbzChapterIndex,
+            pageRange: { startPage: p.startPage, endPage: p.endPage },
+            pageCount: p.pageCount,
+          },
+        ],
+      }));
+
+      const next = [...prev];
+      next.splice(idx, 1, ...replacementRows);
+      return next;
+    });
+    setSplitModalChapterId(null);
+  };
+
+  const splitModalElement = (
+    <CompilationSplitModal
+      target={splitModalTarget}
+      onClose={() => setSplitModalChapterId(null)}
+      onApproveSplit={(proposals) => handleApproveChapterSplit(proposals)}
+    />
+  );
+
   if (variant === 'drawer') {
     return (
       <div className="space-y-4">
         {targetAndEntrySection}
         {chapterQueueSection}
         {executionRail}
+        {splitModalElement}
       </div>
     );
   }
@@ -3172,6 +3271,7 @@ export function MangaDotUploadWorkbench({
         {chapterQueueSection}
       </div>
       <div className="lg:col-span-4 lg:sticky lg:top-18">{executionRail}</div>
+      {splitModalElement}
     </div>
   );
 }
