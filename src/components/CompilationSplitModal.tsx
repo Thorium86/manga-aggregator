@@ -125,6 +125,47 @@ function buildManualFallbackInspection(target: CompilationSplitTarget): InspectS
   };
 }
 
+interface EditableSplitRow {
+  chapterNumber: string;
+  title: string;
+  startPageInput: string;
+  endPageInput: string;
+  cbzChapterIndex?: number;
+}
+
+function proposalToEditableRow(p: SplitProposalItem): EditableSplitRow {
+  return {
+    chapterNumber: p.chapterNumber,
+    title: p.title,
+    startPageInput: Number.isFinite(p.startPage) ? String(p.startPage) : '',
+    endPageInput: Number.isFinite(p.endPage) ? String(p.endPage) : '',
+    cbzChapterIndex: p.cbzChapterIndex,
+  };
+}
+
+function parseStrictPositiveInt(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return Number.NaN;
+  return Number.parseInt(trimmed, 10);
+}
+
+function editableRowToProposal(row: EditableSplitRow): SplitProposalItem {
+  const startPage = parseStrictPositiveInt(row.startPageInput);
+  const endPage = parseStrictPositiveInt(row.endPageInput);
+  const pageCount =
+    Number.isInteger(startPage) && Number.isInteger(endPage) && endPage >= startPage
+      ? endPage - startPage + 1
+      : 0;
+  return {
+    chapterNumber: row.chapterNumber,
+    title: row.title,
+    startPage,
+    endPage,
+    pageCount,
+    cbzChapterIndex: row.cbzChapterIndex,
+  };
+}
+
 export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   target,
   onClose,
@@ -133,15 +174,22 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [probeNotice, setProbeNotice] = useState<string | null>(null);
   const [inspection, setInspection] = useState<InspectSplitResponse | null>(null);
-  const [rows, setRows] = useState<SplitProposalItem[]>([]);
-  const [manualTotalPages, setManualTotalPages] = useState<number>(0);
+  const [editableRows, setEditableRows] = useState<EditableSplitRow[]>([]);
+  const [manualTotalPagesInput, setManualTotalPagesInput] = useState<string>('');
+  const [splitDeniedReasons, setSplitDeniedReasons] = useState<string[] | null>(null);
+
+  const setRowsFromProposals = (proposals: SplitProposalItem[]) => {
+    setEditableRows(proposals.map(proposalToEditableRow));
+    setSplitDeniedReasons(null);
+  };
 
   useEffect(() => {
     if (!target) {
       setInspection(null);
-      setRows([]);
+      setEditableRows([]);
       setProbeNotice(null);
-      setManualTotalPages(0);
+      setManualTotalPagesInput('');
+      setSplitDeniedReasons(null);
       return;
     }
 
@@ -149,8 +197,8 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
     if (!target.cbzToken && !target.sourceUrl) {
       const fallback = buildManualFallbackInspection(target);
       setInspection(fallback);
-      setManualTotalPages(fallback.totalPages);
-      setRows(fallback.proposals.map((p) => ({ ...p })));
+      setManualTotalPagesInput(fallback.totalPages > 0 ? String(fallback.totalPages) : '');
+      setRowsFromProposals(fallback.proposals);
       setProbeNotice(null);
       setLoading(false);
       return;
@@ -159,6 +207,7 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
     let cancelled = false;
     setLoading(true);
     setProbeNotice(null);
+    setSplitDeniedReasons(null);
 
     fetch('/api/pipeline/inspect-split', {
       method: 'POST',
@@ -178,17 +227,17 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
         if (!res.ok || !data.ok) {
           const fallback = buildManualFallbackInspection(target);
           setInspection(fallback);
-          setManualTotalPages(fallback.totalPages);
-          setRows(fallback.proposals.map((p) => ({ ...p })));
+          setManualTotalPagesInput(fallback.totalPages > 0 ? String(fallback.totalPages) : '');
+          setRowsFromProposals(fallback.proposals);
           setProbeNotice(
             data.error ||
               'Automatic page inspection unavailable — using manual Start → End page ranges.'
           );
         } else {
           setInspection(data);
-          setManualTotalPages(data.totalPages);
+          setManualTotalPagesInput(data.totalPages > 0 ? String(data.totalPages) : '');
           if (target.initialProposals && target.initialProposals.length > 0) {
-            setRows(target.initialProposals.map((p) => ({ ...p })));
+            setRowsFromProposals(target.initialProposals);
           } else if (data.proposals.length > 0) {
             // Seed chapter numbers based on target.baseChapterNumber when method is manual
             if (data.method === 'manual' && target.baseChapterNumber && data.proposals.length === 1) {
@@ -196,16 +245,16 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                 ...target,
                 totalPagesHint: data.totalPages,
               });
-              setRows(fallback.proposals);
+              setRowsFromProposals(fallback.proposals);
             } else {
-              setRows(data.proposals.map((p) => ({ ...p })));
+              setRowsFromProposals(data.proposals);
             }
           } else {
             const fallback = buildManualFallbackInspection({
               ...target,
               totalPagesHint: data.totalPages,
             });
-            setRows(fallback.proposals);
+            setRowsFromProposals(fallback.proposals);
           }
         }
       })
@@ -213,8 +262,8 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
         if (cancelled) return;
         const fallback = buildManualFallbackInspection(target);
         setInspection(fallback);
-        setManualTotalPages(fallback.totalPages);
-        setRows(fallback.proposals.map((p) => ({ ...p })));
+        setManualTotalPagesInput(fallback.totalPages > 0 ? String(fallback.totalPages) : '');
+        setRowsFromProposals(fallback.proposals);
         setProbeNotice(
           err instanceof Error
             ? `Inspection skipped (${err.message}) — manual page ranges ready.`
@@ -232,62 +281,85 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
 
   if (!target) return null;
 
-  const totalPages = manualTotalPages || inspection?.totalPages || target.totalPagesHint || 0;
+  const parsedManualTotal = parseStrictPositiveInt(manualTotalPagesInput);
+  const totalPages =
+    Number.isInteger(parsedManualTotal) && parsedManualTotal > 0
+      ? parsedManualTotal
+      : inspection?.totalPages || target.totalPagesHint || 0;
 
-  const updateRow = (idx: number, patch: Partial<SplitProposalItem>) => {
-    setRows((prev) =>
-      prev.map((row, i) => {
-        if (i !== idx) return row;
-        const next = { ...row, ...patch };
-        const maxBound = totalPages > 0 ? totalPages : 5000;
-        const start = Math.max(1, Math.min(maxBound, Math.floor(next.startPage || 1)));
-        const end = Math.max(start, Math.min(maxBound, Math.floor(next.endPage || start)));
-        return {
-          ...next,
-          startPage: start,
-          endPage: end,
-          pageCount: end - start + 1,
-        };
-      })
-    );
+  const parsedProposals: SplitProposalItem[] = editableRows.map(editableRowToProposal);
+
+  const updateRow = (idx: number, patch: Partial<EditableSplitRow>) => {
+    setSplitDeniedReasons(null);
+    setEditableRows((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
   };
 
   const addNextRange = () => {
-    setRows((prev) => [
-      ...prev,
-      buildNextSplitProposal(prev, totalPages, target.baseChapterNumber),
-    ]);
+    setSplitDeniedReasons(null);
+    const validPrev = parsedProposals.filter(
+      (p) => Number.isInteger(p.startPage) && Number.isInteger(p.endPage) && p.endPage >= p.startPage
+    );
+    const nextProposal = buildNextSplitProposal(validPrev, totalPages, target.baseChapterNumber);
+    setEditableRows((prev) => [...prev, proposalToEditableRow(nextProposal)]);
+  };
+
+  const fillRemainingSplits = () => {
+    if (validation.missingPageRanges.length === 0) return;
+    setSplitDeniedReasons(null);
+    setEditableRows((prev) => {
+      const running: SplitProposalItem[] = prev.map(editableRowToProposal);
+      const additions: EditableSplitRow[] = [];
+      for (const gap of validation.missingPageRanges) {
+        const nextNum = suggestNextSplitChapterNumber(running, target.baseChapterNumber);
+        const item: SplitProposalItem = {
+          chapterNumber: nextNum,
+          title: `Chapter ${nextNum}`,
+          startPage: gap.startPage,
+          endPage: gap.endPage,
+          pageCount: gap.endPage - gap.startPage + 1,
+        };
+        running.push(item);
+        additions.push(proposalToEditableRow(item));
+      }
+      return [...prev, ...additions];
+    });
   };
 
   const removeRow = (idx: number) => {
-    setRows((prev) => prev.filter((_, i) => i !== idx));
+    setSplitDeniedReasons(null);
+    setEditableRows((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const resetToProposals = () => {
+    setSplitDeniedReasons(null);
     if (inspection && inspection.proposals.length > 0) {
-      setRows(inspection.proposals.map((p) => ({ ...p })));
+      setRowsFromProposals(inspection.proposals);
     } else {
       const fallback = buildManualFallbackInspection({
         ...target,
         totalPagesHint: totalPages,
         initialProposals: undefined,
       });
-      setRows(fallback.proposals);
+      setRowsFromProposals(fallback.proposals);
     }
   };
 
-  const validation = validateSplitProposals(rows, totalPages);
-  const perRowCapError = rows.find((r) => r.pageCount > 400);
-  const allErrors = [
-    ...validation.errors,
-    ...(perRowCapError
-      ? [
-          `Chapter ${perRowCapError.chapterNumber || '?'} (${perRowCapError.pageCount}p) exceeds the 400-page single-chapter limit.`,
-        ]
-      : []),
-  ];
-  const canApprove = !loading && Boolean(inspection) && allErrors.length === 0;
+  const validation = validateSplitProposals(parsedProposals, totalPages);
+  const allErrors = validation.errors;
   const methodMeta = inspection ? METHOD_META[inspection.method] : null;
+
+  const handleAttemptApprove = () => {
+    if (loading || !inspection) return;
+    if (allErrors.length > 0) {
+      setSplitDeniedReasons(allErrors);
+      return;
+    }
+    setSplitDeniedReasons(null);
+    onApproveSplit(parsedProposals, {
+      ...inspection,
+      totalPages,
+    });
+  };
 
   return (
     <div
@@ -332,7 +404,7 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
 
           {!loading && inspection && (
             <>
-              {/* Source metadata strip (clean unboxed metadata, tabular nums) */}
+              {/* Source metadata strip */}
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#242938] text-xs">
                 <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
                   {methodMeta && (
@@ -356,22 +428,20 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {inspection.totalPages === 0 && (
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span>Total pages</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={5000}
-                        value={manualTotalPages || ''}
-                        placeholder="Auto"
-                        onChange={(e) =>
-                          setManualTotalPages(Math.max(0, parseInt(e.target.value, 10) || 0))
-                        }
-                        className="w-16 h-7 px-1.5 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums"
-                      />
-                    </label>
-                  )}
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>Total pages</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={manualTotalPagesInput}
+                      placeholder={inspection.totalPages > 0 ? String(inspection.totalPages) : 'Auto'}
+                      onChange={(e) => {
+                        setSplitDeniedReasons(null);
+                        setManualTotalPagesInput(e.target.value.replace(/[^\d]/g, ''));
+                      }}
+                      className="w-16 h-7 px-1.5 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums"
+                    />
+                  </label>
                   <button
                     type="button"
                     onClick={resetToProposals}
@@ -390,15 +460,46 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                 </div>
               )}
 
+              {/* Split Denied Warning Prompt (shown prominently when user attempts an incomplete/invalid split) */}
+              {splitDeniedReasons && splitDeniedReasons.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-lg border-2 border-[#DC2626] dark:border-red-500 bg-red-50 dark:bg-red-950/45 px-4 py-3 text-xs text-red-900 dark:text-red-100 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-[#B91C1C] dark:text-[#FCA5A5]">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>Chapter Split Denied — Fix Input Limits &amp; Remaining Pages</span>
+                    </div>
+                    {validation.missingPageRanges.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={fillRemainingSplits}
+                        className="h-6 px-2.5 rounded text-[11px] font-semibold bg-[#DC2626] hover:bg-[#B91C1C] text-white transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Add Missing Split{validation.missingPageRanges.length > 1 ? 's' : ''}
+                      </button>
+                    )}
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                    {splitDeniedReasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {/* Backup Guarantee Notice */}
               <div className="rounded-lg border border-slate-200 dark:border-[#242938] bg-slate-50/80 dark:bg-[#0E1119] px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2">
                 <Archive className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0 mt-0.5" />
                 <span>
-                  Splitting moves the original unsplit chapter into the separate{' '}
+                  Type any Start → End page numbers freely. All pages
+                  {totalPages > 0 ? ` (1–${totalPages})` : ''} must be assigned with no leftover
+                  pages or limit violations before the split is accepted. Originals stay archived in{' '}
                   <strong className="text-slate-900 dark:text-[#F1F5F9]">
                     Chapter Splits &amp; Backups
-                  </strong>{' '}
-                  section so you can revert to the original at any time.
+                  </strong>
+                  .
                 </span>
               </div>
 
@@ -416,106 +517,148 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-[#242938] bg-white dark:bg-[#12151E]">
-                    {rows.map((row, idx) => (
-                      <tr
-                        key={idx}
-                        className="hover:bg-slate-50/70 dark:hover:bg-[#171B26] transition-colors"
-                      >
-                        <td className="px-3 py-2">
-                          <input
-                            type="text"
-                            aria-label={`New chapter number for split ${idx + 1}`}
-                            placeholder="e.g. 1 or 1.5"
-                            value={row.chapterNumber}
-                            onChange={(e) => updateRow(idx, { chapterNumber: e.target.value })}
-                            className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
-                              !row.chapterNumber.trim()
-                                ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-slate-900 dark:text-slate-100'
-                                : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
-                            }`}
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="text"
-                            aria-label={`Title for split ${idx + 1}`}
-                            placeholder="Chapter title"
-                            value={row.title}
-                            onChange={(e) => updateRow(idx, { title: e.target.value })}
-                            className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:border-[#2563EB]"
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="number"
-                            aria-label={`Start page for split ${idx + 1}`}
-                            min={1}
-                            max={totalPages || 5000}
-                            value={row.startPage}
-                            onChange={(e) =>
-                              updateRow(idx, { startPage: parseInt(e.target.value, 10) || 1 })
-                            }
-                            className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB]"
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="number"
-                            aria-label={`End page for split ${idx + 1}`}
-                            min={row.startPage}
-                            max={totalPages || 5000}
-                            value={row.endPage}
-                            onChange={(e) =>
-                              updateRow(idx, {
-                                endPage: parseInt(e.target.value, 10) || row.startPage,
-                              })
-                            }
-                            className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB]"
-                          />
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                          {row.pageCount}p
-                        </td>
-                        <td className="px-2 py-2 text-right">
-                          <button
-                            type="button"
-                            onClick={() => removeRow(idx)}
-                            className="p-1.5 rounded text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
-                            title="Remove split range"
-                            aria-label={`Remove split row ${idx + 1}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {editableRows.map((row, idx) => {
+                      const parsed = parsedProposals[idx];
+                      const startInvalid =
+                        !Number.isInteger(parsed.startPage) ||
+                        parsed.startPage < 1 ||
+                        (totalPages > 0 && parsed.startPage > totalPages);
+                      const endInvalid =
+                        !Number.isInteger(parsed.endPage) ||
+                        parsed.endPage < 1 ||
+                        (Number.isInteger(parsed.startPage) && parsed.endPage < parsed.startPage) ||
+                        (totalPages > 0 && parsed.endPage > totalPages);
+                      return (
+                        <tr
+                          key={idx}
+                          className="hover:bg-slate-50/70 dark:hover:bg-[#171B26] transition-colors"
+                        >
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              aria-label={`New chapter number for split ${idx + 1}`}
+                              placeholder="e.g. 1 or 1.5"
+                              value={row.chapterNumber}
+                              onChange={(e) => updateRow(idx, { chapterNumber: e.target.value })}
+                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
+                                !row.chapterNumber.trim()
+                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-slate-900 dark:text-slate-100'
+                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
+                              }`}
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              aria-label={`Title for split ${idx + 1}`}
+                              placeholder="Chapter title"
+                              value={row.title}
+                              onChange={(e) => updateRow(idx, { title: e.target.value })}
+                              className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              aria-label={`Start page for split ${idx + 1}`}
+                              placeholder="1"
+                              value={row.startPageInput}
+                              onChange={(e) =>
+                                updateRow(idx, {
+                                  startPageInput: e.target.value.replace(/[^0-9-]/g, ''),
+                                })
+                              }
+                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
+                                startInvalid
+                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-red-900 dark:text-red-200'
+                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
+                              }`}
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              aria-label={`End page for split ${idx + 1}`}
+                              placeholder={totalPages > 0 ? String(totalPages) : '20'}
+                              value={row.endPageInput}
+                              onChange={(e) =>
+                                updateRow(idx, {
+                                  endPageInput: e.target.value.replace(/[^0-9-]/g, ''),
+                                })
+                              }
+                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
+                                endInvalid
+                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-red-900 dark:text-red-200'
+                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
+                              }`}
+                            />
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {parsed.pageCount > 0 ? `${parsed.pageCount}p` : '—'}
+                          </td>
+                          <td className="px-2 py-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => removeRow(idx)}
+                              className="p-1.5 rounded text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
+                              title="Remove split range"
+                              aria-label={`Remove split row ${idx + 1}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={addNextRange}
-                  className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Split Range</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={addNextRange}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Split Range</span>
+                  </button>
+                  {validation.missingPageRanges.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={fillRemainingSplits}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>
+                        Fill Remaining ({validation.leftoverPageCount}p)
+                      </span>
+                    </button>
+                  )}
+                </div>
                 <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   {validation.coveredPages}
-                  {totalPages > 0 ? ` / ${totalPages}` : ''} pages across {rows.length} new chapter
-                  {rows.length === 1 ? '' : 's'}
+                  {totalPages > 0 ? ` / ${totalPages}` : ''} pages across {editableRows.length} new
+                  chapter{editableRows.length === 1 ? '' : 's'}
                 </span>
               </div>
 
-              {allErrors.length > 0 && (
+              {allErrors.length > 0 && !splitDeniedReasons && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-[#DC2626] dark:text-[#FCA5A5] space-y-1"
+                  className="rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 space-y-1"
                 >
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Split validation warnings (must be resolved before splitting):</span>
+                  </p>
                   {allErrors.map((msg, i) => (
-                    <p key={i}>{msg}</p>
+                    <p key={i} className="pl-5">
+                      • {msg}
+                    </p>
                   ))}
                 </div>
               )}
@@ -543,22 +686,23 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
 
           <button
             type="button"
-            disabled={!canApprove}
-            onClick={() => {
-              if (inspection && canApprove) {
-                onApproveSplit(rows, {
-                  ...inspection,
-                  totalPages,
-                });
-              }
-            }}
-            className="h-9 px-4 inline-flex items-center gap-1.5 rounded-md text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors cursor-pointer whitespace-nowrap"
+            disabled={loading || !inspection}
+            onClick={handleAttemptApprove}
+            className={`h-9 px-4 inline-flex items-center gap-1.5 rounded-md text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+              allErrors.length > 0
+                ? 'bg-amber-600 hover:bg-amber-700'
+                : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+            }`}
           >
-            <CheckCircle2 className="w-3.5 h-3.5" />
+            {allErrors.length > 0 ? (
+              <AlertTriangle className="w-3.5 h-3.5" />
+            ) : (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            )}
             <span>
               {target.isEditingExistingSplit
-                ? `Update Split (${rows.length} Chapter${rows.length === 1 ? '' : 's'})`
-                : `Create ${rows.length} Split Chapter${rows.length === 1 ? '' : 's'}`}
+                ? `Update Split (${editableRows.length} Chapter${editableRows.length === 1 ? '' : 's'})`
+                : `Create ${editableRows.length} Split Chapter${editableRows.length === 1 ? '' : 's'}`}
             </span>
           </button>
         </div>

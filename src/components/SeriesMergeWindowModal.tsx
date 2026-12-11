@@ -31,6 +31,7 @@ import {
 interface SeriesMergeWindowModalProps {
   selectedSeries: ArtistSeriesGroup[];
   resolvedCovers?: Record<string, string | null | undefined>;
+  splitCountByEntryId?: Record<string, number>;
   onClose: () => void;
   onApply: (lanes: MergeSeriesLane[]) => void;
 }
@@ -38,6 +39,7 @@ interface SeriesMergeWindowModalProps {
 export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
   selectedSeries,
   resolvedCovers,
+  splitCountByEntryId,
   onClose,
   onApply,
 }) => {
@@ -533,6 +535,14 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
                                     <span aria-hidden="true">·</span>
                                     <span className="font-sans text-[#2563EB] dark:text-[#60A5FA]">
                                       Moved from {ch.originSeriesTitle}
+                                    </span>
+                                  </>
+                                )}
+                                {splitCountByEntryId && (splitCountByEntryId[ch.entryId] ?? 0) > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-sans text-emerald-700 dark:text-emerald-300 font-medium">
+                                      Split into {splitCountByEntryId[ch.entryId]} ch (preserved)
                                     </span>
                                   </>
                                 )}

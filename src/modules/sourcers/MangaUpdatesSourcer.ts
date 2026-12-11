@@ -14,6 +14,11 @@ import {
   sharedHttpsAgent,
 } from '../http/HostThrottleQueue.ts';
 
+import {
+  sanitizeDescriptionText,
+  sanitizeTitleText,
+} from '../normalizers/TextSanitizer.ts';
+
 export interface MangaUpdatesSourcerOptions {
   minDelayMs?: number;
   timeoutMs?: number;
@@ -113,18 +118,12 @@ export function decodeMangaUpdatesId(idOrSlug: string): string | null {
  */
 export function cleanMangaUpdatesDescription(raw?: string | null): string {
   if (!raw) return '';
-  return raw
+  const stripped = raw
     .replace(/\[url=[^\]]*\](.*?)\[\/url\]/gi, '$1')
     .replace(/\[\/?(?:b|i|u|s|spoiler|url|quote)\]/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .replace(/<[^>]+>/g, '');
+  return sanitizeDescriptionText(stripped);
 }
 
 function mapPublicationStatus(detail: MuSeriesDetail): string | undefined {

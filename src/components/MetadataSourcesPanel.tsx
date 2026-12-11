@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Circle,
   ExternalLink,
+  ImageOff,
   Loader2,
   MinusCircle,
   RefreshCw,
@@ -525,14 +526,39 @@ export function MetadataSourcesPanel({
                   ? formatScanlatorSourceLabel(draftCh?.scanlatorSource)
                   : '';
 
+                const chCover =
+                  item.entry.coverUrl ||
+                  item.entry.editions.find((e) => e.coverUrl && isSafeHttpUrl(e.coverUrl))
+                    ?.coverUrl ||
+                  draftCh?.segments.find((s) => s.coverUrl && isSafeHttpUrl(s.coverUrl))
+                    ?.coverUrl ||
+                  null;
+
                 return (
                   <tr key={item.entryId} className="align-top">
                     <td className="py-2.5 px-4">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">
-                        {item.chapterLabel || `Ch. ${idx + 1}`}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
-                        {item.entry.displayTitle}
+                      <div className="flex items-start gap-2.5">
+                        <div className="w-9 h-12 rounded overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] shrink-0 flex items-center justify-center">
+                          {chCover && isSafeHttpUrl(chCover) ? (
+                            <img
+                              src={chCover}
+                              alt={`${item.chapterLabel || `Ch. ${idx + 1}`} cover`}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <ImageOff className="w-3.5 h-3.5 text-slate-400 dark:text-slate-600" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {item.chapterLabel || `Ch. ${idx + 1}`}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
+                            {item.entry.displayTitle}
+                          </div>
+                        </div>
                       </div>
                     </td>
 

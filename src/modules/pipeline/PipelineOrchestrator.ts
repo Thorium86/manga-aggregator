@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
 import type { MangaDotCreateDraft } from '../publishers/MangaDotTagMapper.ts';
-import type { CoverUploadPayload, MangaDotClient } from '../publishers/MangaDotClient.ts';
+import type {
+  CoverUploadPayload,
+  MangaDotChapterPagePayload,
+  MangaDotClient,
+} from '../publishers/MangaDotClient.ts';
 import type { AcquisitionEngine } from './AcquisitionEngine.ts';
 import { stitchSegmentPages } from './ChapterStitcher.ts';
+import type { LocalChapterStore } from './LocalChapterStore.ts';
 import type {
   PipelineChapterDraft,
   PipelineChapterRunState,
@@ -30,6 +35,10 @@ export interface StartPipelineJobRequest {
   chapterConcurrency?: number;
   /** Optional per-request MangaDot upload token override (kept strictly in server memory, never emitted in job state) */
   uploadTokenOverride?: string;
+  /** When true (or omitted), reuse locally downloaded CBZ chapters from LocalChapterStore before scraping remotely */
+  preferLocalStorage?: boolean;
+  /** When true, persist newly acquired chapters to LocalChapterStore so retries/re-uploads stay local */
+  saveToLocalStorage?: boolean;
 }
 
 export type PipelineJobObserver = (state: PipelineJobState) => void;
@@ -48,11 +57,17 @@ const JOB_RETENTION_MS = 60 * 60 * 1000; // 60 minutes
 export class PipelineOrchestrator {
   private acquisition: AcquisitionEngine;
   private mangaDotClient: MangaDotClient;
+  private localChapterStore?: LocalChapterStore;
   private jobs = new Map<string, InternalJobRecord>();
 
-  constructor(acquisition: AcquisitionEngine, mangaDotClient: MangaDotClient) {
+  constructor(
+    acquisition: AcquisitionEngine,
+    mangaDotClient: MangaDotClient,
+    localChapterStore?: LocalChapterStore
+  ) {
     this.acquisition = acquisition;
     this.mangaDotClient = mangaDotClient;
+    this.localChapterStore = localChapterStore;
   }
 
   private pruneOldJobs(): void {
@@ -325,43 +340,75 @@ export class PipelineOrchestrator {
           touch();
 
           const isCompilationCh00 = /^(?:0|00)$/.test(chapterDraft.chapterNumber.trim());
-          const segmentStreams = [];
-          let acquiredBeforeSegment = 0;
+          let uploadPages: MangaDotChapterPagePayload[] | null = null;
+          let uploadTotalBytes = 0;
 
-          for (const segment of chapterDraft.segments) {
-            if (signal.aborted) throw new Error('Pipeline run cancelled.');
-
-            const pages = await this.acquisition.acquireSegmentPages(segment, {
-              signal,
-              isCompilationCh00,
-              onProgress: (segAcquired, segTotal) => {
-                chapterRun.pagesAcquired = acquiredBeforeSegment + segAcquired;
-                const estimatedTotal = Math.max(
-                  chapterRun.totalPages,
-                  acquiredBeforeSegment + segTotal
-                );
-                chapterRun.totalPages = estimatedTotal;
-                touch();
-              },
-            });
-            segmentStreams.push(pages);
-            acquiredBeforeSegment += pages.length;
-            chapterRun.pagesAcquired = acquiredBeforeSegment;
-            touch();
+          // Reuse locally stored CBZ pages whenever available and preferLocalStorage !== false
+          if (this.localChapterStore && request.preferLocalStorage !== false) {
+            const cached = await this.localChapterStore
+              .loadStoredChapterPages(chapterDraft)
+              .catch(() => null);
+            if (cached && cached.pages.length > 0) {
+              uploadPages = cached.pages;
+              uploadTotalBytes = cached.pages.reduce((sum, p) => sum + p.bytes.length, 0);
+              chapterRun.totalPages = cached.pages.length;
+              chapterRun.pagesAcquired = cached.pages.length;
+              chapterRun.bytesUploaded = uploadTotalBytes;
+              touch();
+            }
           }
 
-          if (signal.aborted) throw new Error('Pipeline run cancelled.');
+          if (!uploadPages) {
+            const segmentStreams = [];
+            let acquiredBeforeSegment = 0;
 
-          // Stitch segments into continuously numbered 001..NNN chapter payload
-          chapterRun.stage = 'stitching';
-          touch();
-          const stitched = stitchSegmentPages(segmentStreams, { isCompilationCh00 });
-          chapterRun.totalPages = stitched.pageCount;
-          chapterRun.pagesAcquired = stitched.pageCount;
-          chapterRun.bytesUploaded = stitched.totalBytes;
-          touch();
+            for (const segment of chapterDraft.segments) {
+              if (signal.aborted) throw new Error('Pipeline run cancelled.');
+
+              const pages = await this.acquisition.acquireSegmentPages(segment, {
+                signal,
+                isCompilationCh00,
+                onProgress: (segAcquired, segTotal) => {
+                  chapterRun.pagesAcquired = acquiredBeforeSegment + segAcquired;
+                  const estimatedTotal = Math.max(
+                    chapterRun.totalPages,
+                    acquiredBeforeSegment + segTotal
+                  );
+                  chapterRun.totalPages = estimatedTotal;
+                  touch();
+                },
+              });
+              segmentStreams.push(pages);
+              acquiredBeforeSegment += pages.length;
+              chapterRun.pagesAcquired = acquiredBeforeSegment;
+              touch();
+            }
+
+            if (signal.aborted) throw new Error('Pipeline run cancelled.');
+
+            // Stitch segments into continuously numbered 001..NNN chapter payload
+            chapterRun.stage = 'stitching';
+            touch();
+            const stitched = stitchSegmentPages(segmentStreams, { isCompilationCh00 });
+            uploadPages = stitched.pages;
+            uploadTotalBytes = stitched.totalBytes;
+            chapterRun.totalPages = stitched.pageCount;
+            chapterRun.pagesAcquired = stitched.pageCount;
+            chapterRun.bytesUploaded = uploadTotalBytes;
+            touch();
+
+            // Persist newly acquired chapter to LocalChapterStore when local storage mode is enabled
+            if (this.localChapterStore && request.saveToLocalStorage) {
+              await this.localChapterStore
+                .saveChapterPages(chapterDraft, stitched.pages, state.entryTitle)
+                .catch(() => undefined);
+            }
+          }
 
           // Upload directly to MangaDot chapter endpoint
+          if (!uploadPages || uploadPages.length === 0) {
+            throw new Error('No chapter pages available to upload.');
+          }
           chapterRun.stage = 'uploading';
           touch();
           const uploadRes = await this.mangaDotClient.uploadChapter(
@@ -372,7 +419,7 @@ export class PipelineOrchestrator {
               title: chapterDraft.title,
               language: chapterDraft.language,
               scanlationGroup: chapterDraft.scanlationGroup,
-              pages: stitched.pages,
+              pages: uploadPages,
             },
             signal,
             request.uploadTokenOverride

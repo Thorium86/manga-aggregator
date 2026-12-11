@@ -21,6 +21,10 @@ import {
   PersistentResponseCache,
   sharedResponseCache,
 } from '../cache/PersistentResponseCache.ts';
+import {
+  sanitizeDescriptionText,
+  sanitizeTitleText,
+} from '../normalizers/TextSanitizer.ts';
 
 export type DLsiteSeriesData = SourcerSeriesData;
 
@@ -127,10 +131,11 @@ function cleanExtractedHtmlBlock($: cheerio.CheerioAPI, el: ReturnType<cheerio.C
     collapsed.push(line);
   }
 
-  return collapsed
+  const joined = collapsed
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  return sanitizeDescriptionText(joined);
 }
 
 /**
@@ -212,7 +217,10 @@ export function selectDLsiteEnglishDescription(
   enData: Pick<DLsiteProductJson, 'intro' | 'intro_s'> | null | undefined,
   fullNativeDescription: string
 ): string | undefined {
-  const rawCandidates = [enData?.intro?.trim() || '', enData?.intro_s?.trim() || '']
+  const rawCandidates = [
+    sanitizeDescriptionText(enData?.intro),
+    sanitizeDescriptionText(enData?.intro_s),
+  ]
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
 
@@ -302,7 +310,10 @@ export class DLsiteSourcer implements ISourcerModule {
     const enData = await this.fetchProductJson(siteSection, workCode, 'en_US').catch(() => null);
 
     // Fetch the work HTML page for the full multi-line product summary & series relationship crawling
-    const jsonIntroCandidates = [jpData.intro?.trim() || '', jpData.intro_s?.trim() || '']
+    const jsonIntroCandidates = [
+      sanitizeDescriptionText(jpData.intro),
+      sanitizeDescriptionText(jpData.intro_s),
+    ]
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     let fullDescription = jsonIntroCandidates[0] || '';
@@ -327,8 +338,10 @@ export class DLsiteSourcer implements ISourcerModule {
       );
     }
 
-    const artists = this.extractArtists(jpData);
-    const circle = jpData.maker_name?.trim() || jpData.label_name?.trim() || undefined;
+    fullDescription = sanitizeDescriptionText(fullDescription);
+
+    const artists = this.extractArtists(jpData).map((a) => sanitizeTitleText(a)).filter(Boolean);
+    const circle = sanitizeTitleText(jpData.maker_name || jpData.label_name) || undefined;
     const rawGenres =
       Array.isArray(jpData.genres_replaced) && jpData.genres_replaced.length > 0
         ? jpData.genres_replaced
@@ -344,6 +357,9 @@ export class DLsiteSourcer implements ISourcerModule {
       jpData.age_category_string ||
       (jpData.age_category && jpData.age_category >= 3 ? 'R18' : 'All Ages');
 
+    const cleanJpTitle = sanitizeTitleText(jpData.work_name) || query.cleanTitle;
+    const cleanEnTitle = sanitizeTitleText(enData?.work_name);
+
     return {
       sourceName: this.name,
       sourceUrl: `https://www.dlsite.com/${siteSection}/work/=/product_id/${encodeURIComponent(workCode)}.html`,
@@ -351,10 +367,10 @@ export class DLsiteSourcer implements ISourcerModule {
       identifiers: {
         dlsiteId: workCode,
       },
-      titleNative: jpData.work_name?.trim() || query.cleanTitle,
+      titleNative: cleanJpTitle,
       titleEnglish:
-        enData?.work_name && enData.work_name.trim() !== jpData.work_name?.trim()
-          ? enData.work_name.trim()
+        cleanEnTitle && cleanEnTitle !== cleanJpTitle
+          ? cleanEnTitle
           : undefined,
       circle,
       artists: artists.length > 0 ? artists : circle ? [circle] : [],

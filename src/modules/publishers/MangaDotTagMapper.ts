@@ -1,5 +1,6 @@
 import type { CanonicalMetadata, NamespacedTags } from '../../core/types.ts';
 import { cleanSingleDisplayTitle, splitCompoundTitle } from '../normalizers/TitleNormalizer.ts';
+import { sanitizeDescriptionText, sanitizeTitleText } from '../normalizers/TextSanitizer.ts';
 
 export const MANGADOT_BASE_GENRES = ['Adult', 'Hentai', 'Doujinshi'] as const;
 
@@ -401,11 +402,12 @@ export interface FormattedDescriptionInput {
  * All line breaks are normalized to LF (\n) for proper JSON / POST serialization to mangadot.net.
  */
 export function buildFormattedDescription(metadata: FormattedDescriptionInput): string {
-  const summary = (
+  const rawSummary = (
     metadata.description?.english?.trim() ||
     metadata.description?.native?.trim() ||
     ''
   ).replace(/\r\n?/g, '\n');
+  const summary = sanitizeDescriptionText(rawSummary);
 
   const sourcesBlock = buildAllowedSourcesBlock(metadata.sourceUrls ?? []);
   const tagsTable = buildMihonNamespacedTagsTable(metadata.taxonomies?.namespacedTags);
@@ -431,12 +433,12 @@ export function buildMangaDotDraftFromMetadata(metadata: CanonicalMetadata): {
     metadata.title.display?.trim() ||
     metadata.parseContext.cleanTitle?.trim() ||
     '';
-  const primaryTitle = rawPrimaryTitle ? cleanSingleDisplayTitle(rawPrimaryTitle) : '';
+  const primaryTitle = rawPrimaryTitle ? sanitizeTitleText(cleanSingleDisplayTitle(rawPrimaryTitle)) : '';
 
   const seenAlt = new Set<string>(primaryTitle ? [primaryTitle.toLowerCase()] : []);
   const altTitles: string[] = [];
   const pushAlt = (candidate?: string | null, allowCompoundSplit = true) => {
-    const trimmed = candidate?.trim();
+    const trimmed = candidate ? sanitizeTitleText(candidate) : '';
     if (!trimmed || altTitles.length >= 25) return;
 
     const pieces =
@@ -446,7 +448,7 @@ export function buildMangaDotDraftFromMetadata(metadata: CanonicalMetadata): {
 
     for (const piece of pieces) {
       if (altTitles.length >= 25) break;
-      const clean = piece.trim();
+      const clean = sanitizeTitleText(piece);
       if (!clean) continue;
       const key = clean.toLowerCase();
       if (seenAlt.has(key)) continue;

@@ -9,6 +9,8 @@ import type {
   SourcerResult,
 } from '../../core/types.ts';
 import { TagNormalizer } from '../normalizers/TagNormalizer.ts';
+import { inferLanguageNameFromTitle } from '../normalizers/LanguageCatalog.ts';
+import { sanitizeTitleText } from '../normalizers/TextSanitizer.ts';
 import {
   sharedHostThrottleQueue,
   sharedHttpAgent,
@@ -98,12 +100,7 @@ export function scoreNHentaiTitle(target: string, candidate: string): number {
 }
 
 function inferLanguageFromTitle(title: string): string {
-  if (/\[english\]/i.test(title)) return 'English';
-  if (/\[chinese\]|中国翻訳|漢化/i.test(title)) return 'Chinese';
-  if (/\[korean\]|韓国翻訳/i.test(title)) return 'Korean';
-  if (/\[spanish\]/i.test(title)) return 'Spanish';
-  if (/\[russian\]/i.test(title)) return 'Russian';
-  return 'Japanese';
+  return inferLanguageNameFromTitle(title, 'Japanese');
 }
 
 const RELEASE_TAG_IGNORE = /^(?:DL版|デジタル|中国翻訳|漢化|韓国翻訳|英訳|カラー|フルカラー|無修正|修正|単話|同人誌|漫画|コミック|成人向け|18禁|Digital|Uncensored)$/i;
@@ -342,6 +339,7 @@ export class NHentaiSourcer implements ISourcerModule {
       url: string;
       title: string;
       nativeTitle?: string;
+      coverUrl?: string;
       language: string;
       pageCount?: number;
       score: number;
@@ -371,6 +369,7 @@ export class NHentaiSourcer implements ISourcerModule {
       url: string;
       title: string;
       nativeTitle?: string;
+      coverUrl?: string;
       language: string;
       pageCount?: number;
       score: number;
@@ -393,11 +392,17 @@ export class NHentaiSourcer implements ISourcerModule {
       if (score < 0.52) continue;
 
       const displayTitle = enTitle || jpTitle || `nhentai #${hit.id}`;
+      const coverUrl = hit.thumbnail
+        ? hit.thumbnail.startsWith('http')
+          ? hit.thumbnail
+          : `${NH_THUMB_CDN}/${hit.thumbnail.replace(/^\/+/, '')}`
+        : undefined;
       scored.push({
         id: String(hit.id),
         url: `https://nhentai.net/g/${hit.id}/`,
         title: displayTitle,
         nativeTitle: jpTitle || undefined,
+        coverUrl,
         language: inferLanguageFromTitle(enTitle || jpTitle),
         pageCount: typeof hit.num_pages === 'number' && hit.num_pages > 0 ? hit.num_pages : undefined,
         score,

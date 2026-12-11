@@ -2,10 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ITranslatorModule } from '../../core/types.ts';
+import {
+  hasSevereRepetition,
+  sanitizeDescriptionText,
+} from './TextSanitizer.ts';
 
 const CJK_REGEX = /[\u3040-\u30ff\u4e00-\u9faf]/;
 const MAX_CACHE_ENTRIES = 10_000;
 const MAX_CHUNK_CHARS = 180;
+const DISK_CACHE_VERSION = 2;
 const DEFAULT_LOCAL_MODEL = 'Xenova/opus-mt-ja-en';
 const DEFAULT_DISK_CACHE_FILE = path.resolve(process.cwd(), '.cache', 'translations.json');
 
@@ -175,7 +180,12 @@ export class SynopsisTranslator implements ITranslatorModule {
       if (raw && raw.entries && typeof raw.entries === 'object') {
         for (const [k, v] of Object.entries(raw.entries)) {
           if (typeof v === 'string' && v.trim()) {
-            this.cache.set(k, v);
+            // Drop severely corrupted/repetitive entries from older cache versions so they re-translate cleanly
+            if (hasSevereRepetition(v)) continue;
+            const cleaned = sanitizeDescriptionText(v);
+            if (cleaned) {
+              this.cache.set(k, cleaned);
+            }
           }
         }
       }
@@ -194,7 +204,7 @@ export class SynopsisTranslator implements ITranslatorModule {
       fs.mkdirSync(path.dirname(this.diskCacheFile), { recursive: true });
       fs.writeFileSync(
         this.diskCacheFile,
-        JSON.stringify({ v: 1, model: this.modelId, entries }),
+        JSON.stringify({ v: DISK_CACHE_VERSION, model: this.modelId, entries }),
         'utf8'
       );
     } catch {
@@ -204,12 +214,14 @@ export class SynopsisTranslator implements ITranslatorModule {
 
   /** Fast synchronous lookup for already-cached translations without awaiting ONNX. */
   public getCachedTranslation(text: string): string | null {
-    const normalizedInput = text.replace(/\r\n?/g, '\n').trim();
+    const normalizedInput = sanitizeDescriptionText(text);
     if (!normalizedInput) return null;
     if (!CJK_REGEX.test(normalizedInput)) return normalizedInput;
     this.ensureDiskCacheLoaded();
     const key = this.hashCacheKey(normalizedInput);
-    return this.cache.get(key) ?? null;
+    const cached = this.cache.get(key);
+    if (!cached || hasSevereRepetition(cached)) return null;
+    return sanitizeDescriptionText(cached);
   }
 
   public getStatus(): LocalTranslatorStatus {
@@ -256,11 +268,16 @@ export class SynopsisTranslator implements ITranslatorModule {
           });
 
           const runner: LocalTranslationRunner = async (chunk: string) => {
+            // Scale max_new_tokens proportionally to chunk length and apply anti-repetition decoding
+            // constraints so MarianMT never enters runaway word-duplication loops.
+            const maxNewTokens = Math.min(220, Math.max(40, Math.ceil(chunk.length * 2.2) + 28));
             const output = await pipe(chunk, {
-              max_new_tokens: 256,
+              max_new_tokens: maxNewTokens,
               num_beams: 2,
+              no_repeat_ngram_size: 3,
+              repetition_penalty: 1.35,
             } as Record<string, unknown>);
-            return extractTranslationText(output);
+            return sanitizeDescriptionText(extractTranslationText(output));
           };
 
           this.ready = true;
@@ -280,10 +297,10 @@ export class SynopsisTranslator implements ITranslatorModule {
   }
 
   public async translateToEnglish(text: string): Promise<string | null> {
-    const normalizedInput = text.replace(/\r\n?/g, '\n').trim();
+    const normalizedInput = sanitizeDescriptionText(text);
     if (!normalizedInput) return null;
 
-    // Already English (no Japanese/CJK characters) — instant 0ms passthrough
+    // Already English (no Japanese/CJK characters) — instant 0ms sanitized passthrough
     if (!CJK_REGEX.test(normalizedInput)) {
       return normalizedInput;
     }
@@ -291,11 +308,12 @@ export class SynopsisTranslator implements ITranslatorModule {
     this.ensureDiskCacheLoaded();
     const cacheKey = this.hashCacheKey(normalizedInput);
     const cached = this.cache.get(cacheKey);
-    if (cached) {
+    if (cached && !hasSevereRepetition(cached)) {
+      const cleanCached = sanitizeDescriptionText(cached);
       // Refresh LRU position
       this.cache.delete(cacheKey);
-      this.cache.set(cacheKey, cached);
-      return cached;
+      this.cache.set(cacheKey, cleanCached);
+      return cleanCached;
     }
 
     const runner = await this.getRunner();
@@ -330,20 +348,25 @@ export class SynopsisTranslator implements ITranslatorModule {
           translatedChunks.push(chunk);
           continue;
         }
-        const result = (await runner(chunk)).trim();
-        if (result) {
-          translatedChunks.push(result);
+        const rawChunkTranslation = (await runner(chunk)).trim();
+        const cleanedChunk = sanitizeDescriptionText(rawChunkTranslation);
+        if (cleanedChunk) {
+          translatedChunks.push(cleanedChunk);
         }
       }
 
-      const joinedLine = translatedChunks.join(' ').replace(/\s{2,}/g, ' ').trim();
+      const joinedLine = sanitizeDescriptionText(
+        translatedChunks.join(' ').replace(/\s{2,}/g, ' ').trim()
+      );
       translatedLines.push(joinedLine ? `${bulletPrefix}${joinedLine}` : trimmedLine);
     }
 
-    const finalTranslation = translatedLines
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const finalTranslation = sanitizeDescriptionText(
+      translatedLines
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+    );
 
     if (!finalTranslation) return null;
 

@@ -257,3 +257,94 @@ export interface CatalogBatchState {
   finishedAt?: string;
 }
 
+export interface LocalStoredChapterRecord {
+  storageKey: string;
+  fileName: string;
+  workTitle: string;
+  chapterNumber: string;
+  chapterTitle: string;
+  language: string;
+  scanlationGroup: string;
+  pageCount: number;
+  sizeBytes: number;
+  sourceSummary: string;
+  storedAt: string;
+}
+
+export interface LocalStorageStatusResponse {
+  ok: boolean;
+  storageDir: string;
+  chapterCount: number;
+  totalBytes: number;
+  storedKeys: string[];
+  records: LocalStoredChapterRecord[];
+  error?: string;
+}
+
+export interface LocalDownloadWorkInput {
+  itemId: string;
+  workTitle: string;
+  chapters: PipelineChapterDraft[];
+}
+
+export interface LocalDownloadLogEntry {
+  at: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+}
+
+export interface LocalDownloadActiveWorker {
+  workerId: string;
+  workTitle: string;
+  chapterLabel: string;
+  sourceLabel: string;
+  stage: 'checking' | 'acquiring' | 'packing' | 'saving';
+  pagesDone: number;
+  pagesTotal: number;
+  bytesDownloaded: number;
+}
+
+export interface LocalDownloadWorkProgress {
+  itemId: string;
+  workTitle: string;
+  status: 'queued' | 'downloading' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  chaptersTotal: number;
+  chaptersDone: number;
+  chaptersCached: number;
+  chaptersFailed: number;
+  sizeBytes: number;
+  error?: string;
+}
+
+export type LocalDownloadJobStatus =
+  | 'running'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface LocalDownloadJobState {
+  jobId: string;
+  status: LocalDownloadJobStatus;
+  storageDir: string;
+  concurrency: number;
+  totalWorks: number;
+  completedWorks: number;
+  totalChapters: number;
+  completedChapters: number;
+  cachedChapters: number;
+  failedChapters: number;
+  cancelledChapters: number;
+  totalPagesDownloaded: number;
+  totalPagesExpected: number;
+  totalBytesDownloaded: number;
+  bytesPerSecond: number;
+  activeWorkers: LocalDownloadActiveWorker[];
+  works: LocalDownloadWorkProgress[];
+  logs: LocalDownloadLogEntry[];
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+

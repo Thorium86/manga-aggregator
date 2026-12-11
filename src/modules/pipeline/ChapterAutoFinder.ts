@@ -3,6 +3,11 @@ import { parseChapterDescriptor } from '../aggregators/ChapterResolver.ts';
 import { inferScanlator } from '../parsers/ScanlatorInferrer.ts';
 import { cleanSingleDisplayTitle } from '../normalizers/TitleNormalizer.ts';
 import {
+  inferLanguageCodeFromTitle,
+  LANGUAGE_SORT_RANK,
+  normalizeLanguageCode,
+} from '../normalizers/LanguageCatalog.ts';
+import {
   isAllowedAcquisitionUrl,
   parseAcquisitionInput,
   type AcquisitionEngine,
@@ -37,6 +42,7 @@ interface DiscoveredGalleryCandidate {
   sourceUrl: string;
   title: string;
   nativeTitle?: string;
+  coverUrl?: string;
   language: string;
   pageCount?: number;
   scanlationGroup: string;
@@ -50,24 +56,10 @@ interface DiscoveredGalleryCandidate {
   isDirect: boolean;
 }
 
-function normalizeLanguageCode(raw?: string): string {
-  if (!raw) return 'en';
-  const lower = raw.toLowerCase();
-  if (lower.startsWith('ja') || lower.startsWith('jp') || lower.includes('japan')) return 'ja';
-  if (lower.startsWith('zh') || lower.includes('chin')) return 'zh';
-  if (lower.startsWith('ko') || lower.includes('kor')) return 'ko';
-  if (lower.startsWith('es') || lower.includes('span')) return 'es';
-  if (lower.startsWith('ru') || lower.includes('russ')) return 'ru';
-  return 'en';
-}
-
 function inferLanguageFromGalleryTitle(title: string): string {
-  if (/\[english\]|\(english\)/i.test(title)) return 'en';
-  if (/\[chinese\]|中国翻訳|漢化/i.test(title)) return 'zh';
-  if (/\[korean\]|韓国翻訳/i.test(title)) return 'ko';
-  if (/\[spanish\]/i.test(title)) return 'es';
-  if (/\[russian\]/i.test(title)) return 'ru';
-  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(title) && !/\[english\]/i.test(title)) return 'ja';
+  const inferred = inferLanguageCodeFromTitle(title);
+  if (inferred) return inferred;
+  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(title)) return 'ja';
   return 'en';
 }
 
@@ -192,6 +184,7 @@ export class ChapterAutoFinder {
           sourceId: parsedTarget.sourceId,
           sourceUrl: parsedTarget.canonicalUrl,
           title: cleanSingleDisplayTitle(probeDisplayTitle) || probeDisplayTitle,
+          coverUrl: probe.coverUrl || undefined,
           language: lang,
           pageCount: probe.pageCount,
           scanlationGroup: probe.inferredScanlator || scan.inferredName || '',
@@ -245,6 +238,7 @@ export class ChapterAutoFinder {
                   sourceUrl: hit.url,
                   title: cleanSingleDisplayTitle(hit.title) || hit.title,
                   nativeTitle: hit.nativeTitle,
+                  coverUrl: hit.coverUrl,
                   language: lang,
                   pageCount: hit.pageCount,
                   scanlationGroup: scan.inferredName || '',
@@ -321,7 +315,7 @@ export class ChapterAutoFinder {
       await Promise.allSettled(searchTasks);
     }
 
-    // 4. Deduplicate within each (chapter, language) slot so all available languages for a chapter are preserved under the same chapter number
+    // 4. Deduplicate within each (chapter, language, scanlator) slot so all available languages AND distinct scanlation groups for a chapter are preserved
     const allCandidates = Array.from(candidatesByKey.values());
     const slotMap = new Map<string, DiscoveredGalleryCandidate>();
 
@@ -339,8 +333,27 @@ export class ChapterAutoFinder {
     };
 
     for (const cand of allCandidates) {
-      // Deduplicate by (chapter sortOrder, chapterNumber, language) so English, Japanese, Chinese etc. each get their own row under the same chapter number
-      const slotKey = `slot:${cand.sortOrder}:${cand.chapterNumber.toLowerCase()}:${cand.language.toLowerCase()}`;
+      const normalizedScanlator = cand.scanlationGroup.trim().toLowerCase().replace(/\s+/g, ' ');
+      const baseSlot = `slot:${cand.sortOrder}:${cand.chapterNumber.toLowerCase()}:${cand.language.toLowerCase()}`;
+
+      let slotKey: string;
+      if (normalizedScanlator) {
+        // Different scanlation groups on the same chapter + language get their own slot
+        slotKey = `${baseSlot}:scan:${normalizedScanlator}`;
+      } else {
+        // Uncredited galleries: collapse only cross-host mirrors with matching page count (or both unknown),
+        // while preserving distinct uncredited releases on the same host (different sourceId)
+        const existingMirrorKey = Array.from(slotMap.entries()).find(([k, ex]) => {
+          if (!k.startsWith(`${baseSlot}:uncredited:`)) return false;
+          if (ex.sourceType === cand.sourceType) return false;
+          if (ex.pageCount && cand.pageCount && ex.pageCount !== cand.pageCount) return false;
+          return true;
+        })?.[0];
+        slotKey =
+          existingMirrorKey ||
+          `${baseSlot}:uncredited:${cand.sourceType}:${cand.sourceId.toLowerCase()}`;
+      }
+
       const existing = slotMap.get(slotKey);
       if (!existing || rankCandidate(cand) > rankCandidate(existing)) {
         slotMap.set(slotKey, cand);
@@ -350,6 +363,9 @@ export class ChapterAutoFinder {
     const ordered = Array.from(slotMap.values())
       .sort((a, b) => {
         if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+        const langDiff =
+          (LANGUAGE_SORT_RANK[a.language] ?? 99) - (LANGUAGE_SORT_RANK[b.language] ?? 99);
+        if (langDiff !== 0) return langDiff;
         return rankCandidate(b) - rankCandidate(a);
       })
       .slice(0, maxChapters);
@@ -362,6 +378,7 @@ export class ChapterAutoFinder {
         sourceId: cand.sourceId,
         sourceUrl: cand.sourceUrl,
         title: cand.title,
+        coverUrl: cand.coverUrl,
         pageCount: cand.pageCount,
         language: cand.language,
         probeStatus: 'ready',

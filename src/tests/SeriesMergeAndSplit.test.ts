@@ -30,6 +30,7 @@ import {
 import {
   applyUniversalChapterSplit,
   buildNextSplitProposal,
+  migrateSplitsAcrossMerge,
   revertUniversalChapterSplit,
   suggestNextSplitChapterNumber,
   validateSplitProposals,
@@ -284,7 +285,7 @@ describe('ChapterSplitManager (Universal Split & Reversible Backups)', () => {
     assert.equal(suggestNextSplitChapterNumber([decRow]), '3.2');
   });
 
-  it('validateSplitProposals catches invalid ranges and reports partial-coverage warnings', () => {
+  it('validateSplitProposals denies missing remaining splits, leftover pages, and over/under limits', () => {
     const bad = validateSplitProposals(
       [{ chapterNumber: '', title: '', startPage: 10, endPage: 5, pageCount: 0 }],
       40
@@ -292,6 +293,7 @@ describe('ChapterSplitManager (Universal Split & Reversible Backups)', () => {
     assert.equal(bad.valid, false);
     assert.ok(bad.errors.length >= 2);
 
+    // Partial coverage (missing remaining split / leftover pages) must be DENIED with a clear warning
     const partial = validateSplitProposals(
       [
         { chapterNumber: '1', title: 'Ch 1', startPage: 1, endPage: 15, pageCount: 15 },
@@ -299,9 +301,42 @@ describe('ChapterSplitManager (Universal Split & Reversible Backups)', () => {
       ],
       40
     );
-    assert.equal(partial.valid, true);
+    assert.equal(partial.valid, false);
     assert.equal(partial.coveredPages, 26);
-    assert.ok(partial.warnings.some((w) => w.includes('26 of 40')));
+    assert.equal(partial.leftoverPageCount, 14);
+    assert.ok(partial.missingPageRanges.length === 2);
+    assert.ok(partial.errors.some((e) => e.includes('Leftover') || e.includes('16–19') || e.includes('31–40')));
+
+    // Under chapter limit (< 2 chapters) must be DENIED
+    const underLimit = validateSplitProposals(
+      [{ chapterNumber: '1', title: 'Ch 1', startPage: 1, endPage: 40, pageCount: 40 }],
+      40
+    );
+    assert.equal(underLimit.valid, false);
+    assert.ok(underLimit.errors.some((e) => e.toLowerCase().includes('at least 2')));
+
+    // Over page limit (> totalPages) must be DENIED
+    const overPageLimit = validateSplitProposals(
+      [
+        { chapterNumber: '1', title: 'Ch 1', startPage: 1, endPage: 25, pageCount: 25 },
+        { chapterNumber: '2', title: 'Ch 2', startPage: 26, endPage: 55, pageCount: 30 },
+      ],
+      40
+    );
+    assert.equal(overPageLimit.valid, false);
+    assert.ok(overPageLimit.errors.some((e) => e.includes('exceeds')));
+
+    // Exact full coverage with >= 2 chapters is accepted
+    const validFull = validateSplitProposals(
+      [
+        { chapterNumber: '1', title: 'Ch 1', startPage: 1, endPage: 20, pageCount: 20 },
+        { chapterNumber: '2', title: 'Ch 2', startPage: 21, endPage: 40, pageCount: 20 },
+      ],
+      40
+    );
+    assert.equal(validFull.valid, true);
+    assert.equal(validFull.leftoverPageCount, 0);
+    assert.equal(validFull.coveredPages, 40);
   });
 
   it('splits any chapter with custom new chapter numbers, archives original as backup, supports re-editing, and reverts losslessly', () => {
@@ -370,5 +405,47 @@ describe('ChapterSplitManager (Universal Split & Reversible Backups)', () => {
     assert.equal(reverted.chapters[1].segments[0].pageCount, 60);
     assert.equal(reverted.chapters[1].segments[0].pageRange, undefined);
     assert.equal(reverted.splitBackups.length, 0);
+  });
+
+  it('migrateSplitsAcrossMerge persists split child chapters and backups when series are merged', () => {
+    const chA = makeDraft('entry-a-en', '1', 60);
+    const chB = makeDraft('entry-b-en', '2', 24);
+    chB.segments[0].sourceId = '666000';
+    chB.segments[0].sourceUrl = 'https://nhentai.net/g/666000/';
+
+    // User splits chA (60p) into Ch 1.1 (1-30) and Ch 1.2 (31-60) BEFORE merging with series B
+    const splitA = applyUniversalChapterSplit({
+      chapters: [chA],
+      splitBackups: [],
+      sourceChapter: chA,
+      proposals: [
+        { chapterNumber: '1.1', title: 'Part 1', startPage: 1, endPage: 30, pageCount: 30 },
+        { chapterNumber: '1.2', title: 'Part 2', startPage: 31, endPage: 60, pageCount: 30 },
+      ],
+      now: 1700000100000,
+    });
+
+    // Now Series A and Series B are merged; base merged chapters initially contain unsplit [chA, chB]
+    const migrated = migrateSplitsAcrossMerge({
+      baseMergedChapters: [chA, chB],
+      sourceSnapshots: [
+        {
+          seriesId: 'series-a',
+          chapters: splitA.chapters,
+          splitBackups: splitA.splitBackups,
+        },
+      ],
+      includedEntryIds: new Set(['entry-a', 'entry-b']),
+    });
+
+    assert.equal(migrated.migratedBackupCount, 1);
+    assert.equal(migrated.splitBackups.length, 1);
+    assert.deepEqual(
+      migrated.chapters.map((c) => c.chapterNumber),
+      ['1.1', '1.2', '2']
+    );
+    assert.deepEqual(migrated.chapters[0].segments[0].pageRange, { startPage: 1, endPage: 30 });
+    assert.deepEqual(migrated.chapters[1].segments[0].pageRange, { startPage: 31, endPage: 60 });
+    assert.equal(migrated.chapters[2].segments[0].sourceId, '666000');
   });
 });

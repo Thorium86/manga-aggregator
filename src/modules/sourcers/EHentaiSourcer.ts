@@ -19,6 +19,7 @@ import {
   PersistentResponseCache,
   sharedResponseCache,
 } from '../cache/PersistentResponseCache.ts';
+import { sanitizeTitleText } from '../normalizers/TextSanitizer.ts';
 
 interface EHentaiGMetadataEntry {
   gid?: number | string;
@@ -150,8 +151,11 @@ export class EHentaiSourcer implements ISourcerModule {
         ? new Date(postedEpoch * 1000).toISOString().split('T')[0]
         : undefined;
 
-    const titleEnglish = entry.title?.trim() || undefined;
-    const titleNative = entry.title_jpn?.trim() || titleEnglish || query.cleanTitle;
+    const titleEnglish = entry.title?.trim() ? sanitizeTitleText(entry.title) : undefined;
+    const titleNative =
+      (entry.title_jpn?.trim() ? sanitizeTitleText(entry.title_jpn) : undefined) ||
+      titleEnglish ||
+      query.cleanTitle;
 
     const ageRating =
       entry.category && /^non-h$/i.test(entry.category.trim()) ? 'All Ages' : 'R18';

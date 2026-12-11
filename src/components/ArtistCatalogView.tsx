@@ -17,7 +17,9 @@ import {
   Clock,
   DownloadCloud,
   ExternalLink,
+  FolderDown,
   GitMerge,
+  HardDrive,
   ImageOff,
   Layers,
   LayoutGrid,
@@ -62,6 +64,9 @@ import {
   type CatalogBatchItemState,
   type CatalogBatchState,
   type CatalogUploadRecord,
+  type LocalDownloadJobState,
+  type LocalDownloadWorkInput,
+  type LocalStorageStatusResponse,
   type PipelineChapterDraft,
   type PipelineJobState,
   type ResolveResponse,
@@ -97,6 +102,7 @@ import { CatalogBatchUploadPanel } from './CatalogBatchUploadPanel';
 import { CatalogSeriesCard } from './CatalogSeriesCard';
 import { CatalogVirtualizedGrid } from './CatalogVirtualizedGrid';
 import { CatalogLoadAllBar } from './CatalogLoadAllBar';
+import { CatalogLocalDownloadBar } from './CatalogLocalDownloadBar';
 import {
   MangaDotUploadWorkbench,
   type WorkbenchEditSnapshot,
@@ -112,10 +118,16 @@ import { BorderlineLinksReviewPanel } from './BorderlineLinksReviewPanel';
 import {
   applyBorderlineLinkDecision,
   applyMergeWindowPlan,
+  buildInitialMergeLanes,
+  moveChapterBetweenLanes,
   restoreDiscardedEntries,
   type MergeSeriesLane,
 } from '../modules/pipeline/SeriesMergePlanner';
-import { applyUniversalChapterSplit } from '../modules/pipeline/ChapterSplitManager';
+import {
+  applyUniversalChapterSplit,
+  migrateSplitsAcrossMerge,
+  type SeriesSplitSourceSnapshot,
+} from '../modules/pipeline/ChapterSplitManager';
 import type {
   BorderlineLinkCandidate,
   BorderlineLinkDecision,
@@ -126,11 +138,18 @@ import {
   SelectiveSourceRegenPanel,
   type SelectiveRegenResultPayload,
 } from './SelectiveSourceRegenPanel';
+import {
+  inferLanguageCodeFromTitle,
+  LANGUAGE_OPTIONS,
+  LANGUAGE_SORT_RANK,
+  normalizeLanguageCode,
+} from '../modules/normalizers/LanguageCatalog';
 
 const ARTIST_HISTORY_KEY = 'manga-metadata-hub:artist-history:v1';
 const CATALOG_UPLOADS_KEY = 'manga-metadata-hub:catalog-uploads:v1';
 const CATALOG_EXCLUDED_KEY = 'manga-metadata-hub:catalog-excluded:v1';
 const CATALOG_AUTOLOAD_KEY = 'manga-metadata-hub:catalog-autoload:v1';
+const CATALOG_STORE_LOCALLY_KEY = 'manga-metadata-hub:store-chapters-locally:v1';
 
 const ARTIST_PRESETS: Array<{ label: string; query: string; scope: ArtistSearchScope }> = [
   { label: 'Minamoto', query: 'Minamoto', scope: 'artist' },
@@ -147,7 +166,7 @@ type UploadStatusFilter =
   | 'on-mangadot'
   | 'uploaded'
   | 'excluded';
-type LanguageFilter = 'all' | 'English' | 'Japanese' | 'Chinese' | 'Other';
+type LanguageFilter = 'all' | string;
 type SortMode = 'ready' | 'missing' | 'chapters' | 'newest' | 'oldest' | 'title';
 
 const MISSING_KIND_ORDER: MissingInfoKind[] = [
@@ -211,14 +230,7 @@ function getEntryExcludeKey(entry: ArtistCatalogEntry): string {
 }
 
 function normalizeLangCode(raw?: string): string {
-  if (!raw) return 'en';
-  const lower = raw.toLowerCase();
-  if (lower.startsWith('jp') || lower.startsWith('ja') || lower.includes('japan')) return 'ja';
-  if (lower.startsWith('zh') || lower.includes('chin')) return 'zh';
-  if (lower.startsWith('ko') || lower.includes('kor')) return 'ko';
-  if (lower.startsWith('es') || lower.includes('span')) return 'es';
-  if (lower.startsWith('ru') || lower.includes('russ')) return 'ru';
-  return 'en';
+  return normalizeLanguageCode(raw, 'en');
 }
 
 interface ResolvedUploadBadge {
@@ -278,23 +290,8 @@ function inferChapterScanlatorForEntry(
   });
 }
 
-const LANGUAGE_SORT_RANK: Record<string, number> = {
-  en: 0,
-  ja: 1,
-  zh: 2,
-  ko: 3,
-  es: 4,
-  ru: 5,
-};
-
 function inferLangFromEditionTitle(title?: string): string | undefined {
-  if (!title) return undefined;
-  if (/\[english\]|\(english\)/i.test(title)) return 'en';
-  if (/\[chinese\]|中国翻訳|漢化/i.test(title)) return 'zh';
-  if (/\[korean\]|韓国翻訳/i.test(title)) return 'ko';
-  if (/\[spanish\]/i.test(title)) return 'es';
-  if (/\[russian\]/i.test(title)) return 'ru';
-  return undefined;
+  return inferLanguageCodeFromTitle(title);
 }
 
 function extractLanguageSegmentsForEntry(entry: ArtistCatalogEntry): AcquisitionSegmentDraft[] {
@@ -305,60 +302,73 @@ function extractLanguageSegmentsForEntry(entry: ArtistCatalogEntry): Acquisition
   );
   if (acquirable.length === 0) return [];
 
-  const scoreEdition = (ed: (typeof acquirable)[number]): number => {
-    let score = 0;
+  const prepared = acquirable.map((ed) => {
     const lang = normalizeLangCode(
       inferLangFromEditionTitle(ed.title) || ed.language || entry.languages[0]
     );
+    const inferred = inferChapterScanlatorForEntry(entry, ed.title, ed.language || lang);
+    const normalizedScan = (inferred.inferredName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    let score = 0;
     if (lang === 'en') score += 40;
     else if (lang === 'ja') score += 25;
-    else if (lang === 'zh') score += 15;
+    else if (lang === 'zh' || lang === 'zh-hk') score += 15;
     if (ed.source === 'nhentai') score += 8;
+    if (inferred.inferredName) score += 6;
     if (ed.pageCount && ed.pageCount > 0) score += 2;
-    return score;
-  };
+    if (ed.coverUrl) score += 1;
+    return { ed, lang, inferred, normalizedScan, score };
+  });
 
-  // Group acquirable editions by normalized language code so every available language is preserved
-  const byLanguage = new Map<string, typeof acquirable>();
-  for (const ed of acquirable) {
-    const lang = normalizeLangCode(
-      inferLangFromEditionTitle(ed.title) || ed.language || entry.languages[0]
-    );
-    const list = byLanguage.get(lang) ?? [];
-    list.push(ed);
-    byLanguage.set(lang, list);
+  // Group acquirable editions by (language, scanlator) so multiple scanlators for the same chapter + language are NEVER lost
+  const slotMap = new Map<string, (typeof prepared)[number]>();
+  for (const item of prepared) {
+    const baseKey = `${item.lang}`;
+    let slotKey: string;
+    if (item.normalizedScan) {
+      slotKey = `${baseKey}::scan::${item.normalizedScan}`;
+    } else {
+      // Uncredited editions: collapse only cross-host mirrors with matching page count (or both unknown),
+      // while keeping distinct galleries from the same host (different scanlators without bracket tags)
+      const mirrorKey = Array.from(slotMap.entries()).find(([k, ex]) => {
+        if (!k.startsWith(`${baseKey}::uncredited::`)) return false;
+        if (ex.ed.source === item.ed.source) return false;
+        if (ex.ed.pageCount && item.ed.pageCount && ex.ed.pageCount !== item.ed.pageCount) {
+          return false;
+        }
+        return true;
+      })?.[0];
+      slotKey =
+        mirrorKey ||
+        `${baseKey}::uncredited::${item.ed.source}:${item.ed.sourceId.toLowerCase()}`;
+    }
+
+    const existing = slotMap.get(slotKey);
+    if (!existing || item.score > existing.score) {
+      slotMap.set(slotKey, item);
+    }
   }
 
-  const orderedLangs = Array.from(byLanguage.keys()).sort(
-    (a, b) => (LANGUAGE_SORT_RANK[a] ?? 99) - (LANGUAGE_SORT_RANK[b] ?? 99)
-  );
+  const ordered = Array.from(slotMap.values()).sort((a, b) => {
+    const langDiff = (LANGUAGE_SORT_RANK[a.lang] ?? 99) - (LANGUAGE_SORT_RANK[b.lang] ?? 99);
+    if (langDiff !== 0) return langDiff;
+    return b.score - a.score;
+  });
 
-  const segments: AcquisitionSegmentDraft[] = [];
-  for (const lang of orderedLangs) {
-    const bucket = [...(byLanguage.get(lang) ?? [])].sort(
-      (a, b) => scoreEdition(b) - scoreEdition(a)
-    );
-    if (bucket.length === 0) continue;
-    const best = bucket[0];
-    const inferred = inferChapterScanlatorForEntry(entry, best.title, best.language || lang);
-    segments.push({
-      id: `seg-${entry.id}-${best.source}-${best.sourceId}`,
-      sourceType: best.source === 'nhentai' ? 'nhentai' : 'e-hentai',
-      sourceId: best.sourceId,
-      sourceUrl: best.url,
-      title: best.title || entry.displayTitle,
-      rawTitle: best.title,
-      coverUrl: entry.coverUrl,
-      pageCount: best.pageCount,
-      language: lang,
-      inferredScanlator: inferred.inferredName,
-      scanlatorSource: inferred.source,
-      scanlatorCandidates: inferred.candidates,
-      probeStatus: 'ready',
-    });
-  }
-
-  return segments;
+  return ordered.map(({ ed, lang, inferred }) => ({
+    id: `seg-${entry.id}-${ed.source}-${ed.sourceId}`,
+    sourceType: ed.source === 'nhentai' ? 'nhentai' : 'e-hentai',
+    sourceId: ed.sourceId,
+    sourceUrl: ed.url,
+    title: ed.title || entry.displayTitle,
+    rawTitle: ed.title,
+    coverUrl: ed.coverUrl || entry.coverUrl || undefined,
+    pageCount: ed.pageCount,
+    language: lang,
+    inferredScanlator: inferred.inferredName,
+    scanlatorSource: inferred.source,
+    scanlatorCandidates: inferred.candidates,
+    probeStatus: 'ready',
+  }));
 }
 
 function pickBestAcquirableSegment(entry: ArtistCatalogEntry): AcquisitionSegmentDraft | null {
@@ -488,7 +498,8 @@ function buildInitialChaptersForSeries(series: ArtistSeriesGroup): PipelineChapt
     return b.row.segments.length - a.row.segments.length;
   });
 
-  // Deduplicate rows that share the same (chapterNumber, language) or exact segment key
+  // Deduplicate rows that share the exact same segment OR same (chapterNumber, language, scanlator)
+  // Distinct scanlation groups for the same chapter + language are ALWAYS preserved!
   const hasSourcedForNumLang = new Set<string>();
   for (const c of candidateRows) {
     if (c.row.segments.length > 0) {
@@ -497,24 +508,43 @@ function buildInitialChaptersForSeries(series: ArtistSeriesGroup): PipelineChapt
   }
 
   const seenSegmentKeys = new Set<string>();
-  const seenNumLangSlot = new Set<string>();
+  const seenNumLangScanSlot = new Set<string>();
+  const seenUncreditedHostSlot = new Map<string, { sourceType: string; pageCount?: number }[]>();
   const deduplicated: PipelineChapterDraft[] = [];
 
   for (const c of candidateRows) {
     const numLangKey = `${c.row.chapterNumber}:${c.row.language}`;
+    const normScan = c.row.scanlationGroup.trim().toLowerCase().replace(/\s+/g, ' ');
     const seg = c.row.segments[0];
     if (seg) {
       const segKey = `${seg.sourceType}:${seg.sourceId.toLowerCase()}`;
       if (seenSegmentKeys.has(segKey)) continue;
-      if (seenNumLangSlot.has(numLangKey)) continue;
+
+      if (normScan) {
+        const slotKey = `${numLangKey}:scan:${normScan}`;
+        if (seenNumLangScanSlot.has(slotKey)) continue;
+        seenNumLangScanSlot.add(slotKey);
+      } else {
+        // For uncredited sourced chapters, only treat as duplicate if it's a cross-host mirror with matching page count
+        const prevList = seenUncreditedHostSlot.get(numLangKey) ?? [];
+        const isCrossHostMirror = prevList.some(
+          (ex) =>
+            ex.sourceType !== seg.sourceType &&
+            (!ex.pageCount || !seg.pageCount || ex.pageCount === seg.pageCount)
+        );
+        if (isCrossHostMirror) continue;
+        prevList.push({ sourceType: seg.sourceType, pageCount: seg.pageCount });
+        seenUncreditedHostSlot.set(numLangKey, prevList);
+      }
+
       seenSegmentKeys.add(segKey);
-      seenNumLangSlot.add(numLangKey);
       deduplicated.push(c.row);
     } else {
       // Omit unsourced placeholder if a sourced row already exists for this exact (chapterNumber, language)
       if (hasSourcedForNumLang.has(numLangKey)) continue;
-      if (seenNumLangSlot.has(numLangKey)) continue;
-      seenNumLangSlot.add(numLangKey);
+      const unsourcedKey = `${numLangKey}:unsourced:${normScan}`;
+      if (seenNumLangScanSlot.has(unsourcedKey)) continue;
+      seenNumLangScanSlot.add(unsourcedKey);
       deduplicated.push(c.row);
     }
   }
@@ -859,6 +889,23 @@ export function ArtistCatalogView({
   const [startingBatch, setStartingBatch] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
 
+  // Local chapter download & persistent disk storage for upload reuse
+  const [storeLocallyForUpload, setStoreLocallyForUpload] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(CATALOG_STORE_LOCALLY_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [localStorageStatus, setLocalStorageStatus] = useState<LocalStorageStatusResponse | null>(
+    null
+  );
+  const [activeLocalDownload, setActiveLocalDownload] = useState<LocalDownloadJobState | null>(
+    null
+  );
+  const [startingLocalDownload, setStartingLocalDownload] = useState(false);
+  const [localDownloadError, setLocalDownloadError] = useState<string | null>(null);
+
   const [resolvedCache, setResolvedCache] = useState<Record<string, ResolveResponse>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [resolveErrors, setResolveErrors] = useState<Record<string, string>>({});
@@ -931,6 +978,62 @@ export function ArtistCatalogView({
       return next;
     });
   };
+
+  const toggleStoreLocallyForUpload = () => {
+    setStoreLocallyForUpload((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(CATALOG_STORE_LOCALLY_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const refreshLocalStorageStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pipeline/local-storage/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as LocalStorageStatusResponse;
+      setLocalStorageStatus(data);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalStorageStatus();
+  }, [refreshLocalStorageStatus]);
+
+  useEffect(() => {
+    if (!activeLocalDownload || activeLocalDownload.status !== 'running') return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(
+          `/api/pipeline/local-download/${encodeURIComponent(activeLocalDownload.jobId)}`
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { ok?: boolean; job?: LocalDownloadJobState };
+        if (data.job && !cancelled) {
+          setActiveLocalDownload(data.job);
+          if (data.job.status !== 'running') {
+            void refreshLocalStorageStatus();
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeLocalDownload?.jobId, activeLocalDownload?.status, refreshLocalStorageStatus]);
 
   const getSeriesChapters = (series: ArtistSeriesGroup): PipelineChapterDraft[] => {
     const key = getSeriesEditKey(series.id);
@@ -2277,12 +2380,115 @@ export function ArtistCatalogView({
     }
   };
 
+  const migrateSessionSplitsForGroups = (
+    nextGroups: ArtistSeriesGroup[],
+    sourceSeriesIds?: Set<string>
+  ) => {
+    const snapshots: SeriesSplitSourceSnapshot[] = [];
+    for (const [editKey, snap] of Object.entries(sessionEdits)) {
+      if (!editKey.startsWith('series:')) continue;
+      if (!snap.splitBackups || snap.splitBackups.length === 0) continue;
+      const sid = editKey.slice('series:'.length);
+      if (sourceSeriesIds && sourceSeriesIds.size > 0 && !sourceSeriesIds.has(sid)) {
+        // Still include any split snapshot whose entryId now appears in a newly formed group
+      }
+      snapshots.push({
+        seriesId: sid,
+        chapters: snap.chapters,
+        splitBackups: snap.splitBackups,
+      });
+    }
+    if (snapshots.length === 0) return;
+
+    const nextGroupIds = new Set(nextGroups.map((g) => g.id));
+    const updates: Record<string, WorkbenchEditSnapshot> = {};
+
+    for (const group of nextGroups) {
+      const includedEntryIds = new Set(group.chapters.map((c) => c.entryId));
+      const baseChapters = buildInitialChaptersForSeries(group);
+      const migrated = migrateSplitsAcrossMerge({
+        baseMergedChapters: baseChapters,
+        sourceSnapshots: snapshots,
+        includedEntryIds,
+      });
+
+      if (migrated.migratedBackupCount > 0) {
+        const editKey = getSeriesEditKey(group.id);
+        const existingSnap = sessionEdits[editKey];
+        const fallbackDraft = buildMangaDotDraftFromMetadata(
+          buildSeriesCanonicalMetadata(group, resolvedCache)
+        ).draft;
+        const mergedDraft = existingSnap
+          ? {
+              ...existingSnap.draft,
+              title: group.baseTitle || existingSnap.draft.title,
+              coverUrl: group.coverUrl || existingSnap.draft.coverUrl,
+            }
+          : fallbackDraft;
+
+        updates[editKey] = {
+          draft: mergedDraft,
+          chapters: migrated.chapters,
+          splitBackups: migrated.splitBackups,
+          localCover: existingSnap?.localCover ?? null,
+          targetMode: existingSnap?.targetMode ?? 'create-new',
+          existingMangaId: existingSnap?.existingMangaId ?? '',
+          isDirty: true,
+        };
+      }
+    }
+
+    if (Object.keys(updates).length > 0) {
+      setSessionEdits((prev) => {
+        const next = { ...prev };
+        // Remove stale merged-away series keys whose splits were migrated into a new group
+        for (const sid of sourceSeriesIds ?? []) {
+          if (!nextGroupIds.has(sid)) {
+            delete next[getSeriesEditKey(sid)];
+          }
+        }
+        return { ...next, ...updates };
+      });
+      setEditRevisions((prev) => {
+        const next = { ...prev };
+        for (const key of Object.keys(updates)) {
+          next[key] = (next[key] ?? 0) + 1;
+        }
+        return next;
+      });
+    }
+  };
+
+  const splitCountByEntryId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const [editKey, snap] of Object.entries(sessionEdits)) {
+      if (!editKey.startsWith('series:') || !snap.splitBackups?.length) continue;
+      for (const backup of snap.splitBackups) {
+        const origId = backup.originalChapter.id;
+        // Match against entries in current catalog
+        if (catalog) {
+          for (const entry of catalog.entries) {
+            if (origId === `ch-${entry.id}` || origId.startsWith(`ch-${entry.id}-`)) {
+              counts[entry.id] = (counts[entry.id] ?? 0) + backup.splitChapterIds.length;
+            }
+          }
+        }
+      }
+    }
+    return counts;
+  }, [sessionEdits, catalog]);
+
   const handleMergeEntryIds = (entryIdsToCombine: string[]) => {
     if (!catalog) return;
     const uniqueIncoming = Array.from(new Set(entryIdsToCombine));
     if (uniqueIncoming.length < 2) return;
 
     const incomingSet = new Set(uniqueIncoming);
+    const affectedOldSeriesIds = new Set(
+      seriesGroups
+        .filter((g) => g.chapters.some((c) => incomingSet.has(c.entryId)))
+        .map((g) => g.id)
+    );
     const mergedBucket = new Set<string>(uniqueIncoming);
     const remainingGroups: string[][] = [];
 
@@ -2307,6 +2513,7 @@ export function ArtistCatalogView({
       g.chapters.some((ch) => mergedBucket.has(ch.entryId))
     );
 
+    migrateSessionSplitsForGroups(nextGroups, affectedOldSeriesIds);
     setOverrides(nextOverrides);
     setOverridesEditedLocally(true);
     persistArtistOverridesToDisk(catalog.query, nextOverrides);
@@ -2341,7 +2548,7 @@ export function ArtistCatalogView({
     const { nextOverrides, primaryAnchorEntryId } = applyMergeWindowPlan(overrides, lanes);
     const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
 
-    // Clear stale hydrated/edited caches for affected series so new order, numbers & cover render immediately
+    // Clear stale hydrated caches for affected series, while migrating any user page splits!
     const affectedSeriesIds = new Set(lanes.map((l) => l.id));
     setHydratedChaptersByKey((prev) => {
       const next = { ...prev };
@@ -2350,6 +2557,8 @@ export function ArtistCatalogView({
       }
       return next;
     });
+
+    migrateSessionSplitsForGroups(nextGroups, affectedSeriesIds);
 
     setOverrides(nextOverrides);
     setOverridesEditedLocally(true);
@@ -2393,6 +2602,10 @@ export function ArtistCatalogView({
     const siblingEntryId = currentSeries?.chapters.find((c) => c.entryId !== entryId)?.entryId;
 
     const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    migrateSessionSplitsForGroups(
+      nextGroups,
+      currentSeries ? new Set([currentSeries.id]) : undefined
+    );
     setOverrides(nextOverrides);
     setOverridesEditedLocally(true);
     persistArtistOverridesToDisk(catalog.query, nextOverrides);
@@ -2417,7 +2630,18 @@ export function ArtistCatalogView({
     decision: BorderlineLinkDecision
   ) => {
     if (!catalog) return;
+    const affectedOldSeriesIds = new Set(
+      seriesGroups
+        .filter((g) =>
+          g.chapters.some(
+            (c) => c.entryId === candidate.leftEntryId || c.entryId === candidate.rightEntryId
+          )
+        )
+        .map((g) => g.id)
+    );
     const nextOverrides = applyBorderlineLinkDecision(overrides, candidate, decision);
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    migrateSessionSplitsForGroups(nextGroups, affectedOldSeriesIds);
     setOverrides(nextOverrides);
     setOverridesEditedLocally(true);
     const scopedIds = Array.from(
@@ -2451,6 +2675,88 @@ export function ArtistCatalogView({
     setSelectedMergeSeriesIds([leftSeries.id, rightSeries.id]);
     setMergeSelectMode(true);
     setMergeWindowOpen(true);
+  };
+
+  const handleBorderlineMoveChapter = (
+    entryId: string,
+    sourceSeriesId: string,
+    targetSeriesId: string
+  ) => {
+    if (!catalog || sourceSeriesId === targetSeriesId) return;
+    const sourceSeries = seriesGroups.find((g) => g.id === sourceSeriesId);
+    const targetSeries = seriesGroups.find((g) => g.id === targetSeriesId);
+    if (!sourceSeries || !targetSeries) return;
+
+    const { lanes } = buildInitialMergeLanes([sourceSeries, targetSeries]);
+    const movedLanes = moveChapterBetweenLanes(lanes, entryId, sourceSeries.id, targetSeries.id).map(
+      (lane) =>
+        lane.id === sourceSeries.id && lane.chapters.length === 0
+          ? { ...lane, disposition: 'delete' as const }
+          : lane
+    );
+    const { nextOverrides } = applyMergeWindowPlan(overrides, movedLanes);
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    migrateSessionSplitsForGroups(nextGroups, new Set([sourceSeriesId, targetSeriesId]));
+    setHydratedChaptersByKey((prev) => {
+      const next = { ...prev };
+      delete next[getSeriesEditKey(sourceSeriesId)];
+      delete next[getSeriesEditKey(targetSeriesId)];
+      return next;
+    });
+    setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
+  };
+
+  const handleBorderlineMergeWholeSeries = (
+    leftSeriesId: string,
+    rightSeriesId: string,
+    candidate: BorderlineLinkCandidate
+  ) => {
+    if (!catalog) return;
+    const leftSeries = seriesGroups.find((g) => g.id === leftSeriesId);
+    const rightSeries = seriesGroups.find((g) => g.id === rightSeriesId);
+    const combinedIds = Array.from(
+      new Set([
+        ...(leftSeries?.chapters.map((c) => c.entryId) ?? []),
+        ...(rightSeries?.chapters.map((c) => c.entryId) ?? []),
+        candidate.leftEntryId,
+        candidate.rightEntryId,
+      ])
+    );
+    if (combinedIds.length < 2) {
+      handleBorderlineDecision(candidate, 'confirmed');
+      return;
+    }
+
+    const incomingSet = new Set(combinedIds);
+    const mergedBucket = new Set<string>(combinedIds);
+    const remainingGroups: string[][] = [];
+    for (const existingGroup of overrides.forcedMerges) {
+      if (existingGroup.some((id) => incomingSet.has(id))) {
+        existingGroup.forEach((id) => mergedBucket.add(id));
+      } else {
+        remainingGroups.push(existingGroup);
+      }
+    }
+
+    const baseOverrides: ChapterGroupingOverrides = {
+      ...overrides,
+      forcedMerges: [...remainingGroups, Array.from(mergedBucket)],
+      forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
+    };
+    const nextOverrides = applyBorderlineLinkDecision(baseOverrides, candidate, 'confirmed');
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    migrateSessionSplitsForGroups(nextGroups, new Set([leftSeriesId, rightSeriesId]));
+    setHydratedChaptersByKey((prev) => {
+      const next = { ...prev };
+      delete next[getSeriesEditKey(leftSeriesId)];
+      delete next[getSeriesEditKey(rightSeriesId)];
+      return next;
+    });
+    setOverrides(nextOverrides);
+    setOverridesEditedLocally(true);
+    persistArtistOverridesToDisk(catalog.query, nextOverrides);
   };
 
   const handleResetOverrides = () => {
@@ -2719,14 +3025,11 @@ export function ArtistCatalogView({
       if (!matchesMissingFilter(entryMissingById.get(entry.id))) return false;
 
       if (languageFilter !== 'all') {
-        if (languageFilter === 'Other') {
-          const hasOther = entry.languages.some(
-            (l) => !['English', 'Japanese', 'Chinese'].includes(l)
-          );
-          if (!hasOther) return false;
-        } else if (!entry.languages.includes(languageFilter)) {
-          return false;
-        }
+        const targetCode = normalizeLangCode(languageFilter);
+        const matchesLang = entry.languages.some(
+          (l) => l === languageFilter || normalizeLangCode(l) === targetCode
+        );
+        if (!matchesLang) return false;
       }
 
       if (q) {
@@ -2814,14 +3117,11 @@ export function ArtistCatalogView({
       if (!matchesMissingFilter(seriesMissingById.get(series.id))) return false;
 
       if (languageFilter !== 'all') {
-        if (languageFilter === 'Other') {
-          const hasOther = series.languages.some(
-            (l) => !['English', 'Japanese', 'Chinese'].includes(l)
-          );
-          if (!hasOther) return false;
-        } else if (!series.languages.includes(languageFilter)) {
-          return false;
-        }
+        const targetCode = normalizeLangCode(languageFilter);
+        const matchesLang = series.languages.some(
+          (l) => l === languageFilter || normalizeLangCode(l) === targetCode
+        );
+        if (!matchesLang) return false;
       }
 
       if (q) {
@@ -3551,6 +3851,7 @@ export function ArtistCatalogView({
         body: JSON.stringify({
           concurrency: batchConcurrency,
           chapterConcurrency,
+          preferLocalStorage: storeLocallyForUpload,
           items: payloadItems,
         }),
       });
@@ -3619,6 +3920,170 @@ export function ArtistCatalogView({
       setActiveBatch(data.batch);
     } catch (err) {
       setBatchError(err instanceof Error ? err.message : 'Unable to retry failed batch items.');
+    }
+  };
+
+  const buildLocalDownloadWorks = (targetIds?: string[]): LocalDownloadWorkInput[] => {
+    if (!catalog) return [];
+    const works: LocalDownloadWorkInput[] = [];
+    const seen = new Set<string>();
+
+    if (viewMode === 'grouped') {
+      const sourceGroups = targetIds
+        ? targetIds
+            .map((id) => seriesGroups.find((g) => g.id === id))
+            .filter((g): g is ArtistSeriesGroup => Boolean(g))
+        : filteredSeriesGroups;
+
+      for (const series of sourceGroups) {
+        if (seen.has(series.id) || isSeriesExcluded(series)) continue;
+        seen.add(series.id);
+        const editKey = getSeriesEditKey(series.id);
+        const savedEdit = sessionEdits[editKey];
+        const rawChapters =
+          savedEdit?.isDirty && savedEdit.chapters ? savedEdit.chapters : getSeriesChapters(series);
+        const chapters = rawChapters.filter((ch) =>
+          ch.segments.some(
+            (seg) => Boolean(seg.sourceUrl?.trim()) || Boolean(seg.cbzToken?.trim())
+          )
+        );
+        if (chapters.length === 0) continue;
+        works.push({
+          itemId: series.id,
+          workTitle: getEffectiveSeriesTitle(series),
+          chapters,
+        });
+      }
+    } else {
+      const sourceEntries = targetIds
+        ? targetIds
+            .map((id) => catalog.entries.find((e) => e.id === id))
+            .filter((e): e is ArtistCatalogEntry => Boolean(e))
+        : filteredEntries;
+
+      for (const entry of sourceEntries) {
+        if (seen.has(entry.id) || isEntryExcluded(entry)) continue;
+        seen.add(entry.id);
+        const editKey = getEntryEditKey(entry.id);
+        const savedEdit = sessionEdits[editKey];
+        const rawChapters =
+          savedEdit?.isDirty && savedEdit.chapters ? savedEdit.chapters : getEntryChapters(entry);
+        const chapters = rawChapters.filter((ch) =>
+          ch.segments.some(
+            (seg) => Boolean(seg.sourceUrl?.trim()) || Boolean(seg.cbzToken?.trim())
+          )
+        );
+        if (chapters.length === 0) continue;
+        works.push({
+          itemId: entry.id,
+          workTitle: getEffectiveEntryTitle(entry),
+          chapters,
+        });
+      }
+    }
+
+    return works.slice(0, 100);
+  };
+
+  const handleStartLocalDownload = async (explicitWorks?: LocalDownloadWorkInput[]) => {
+    setLocalDownloadError(null);
+    const works =
+      explicitWorks ??
+      buildLocalDownloadWorks(
+        batchSelectMode && selectedBatchIds.length > 0 ? selectedBatchIds : undefined
+      );
+
+    if (works.length === 0) {
+      setLocalDownloadError(
+        'No non-excluded works have an acquirable chapter source (nhentai, E-Hentai, Hitomi, ASMHentai, or local CBZ) to download locally.'
+      );
+      return;
+    }
+
+    setStartingLocalDownload(true);
+    try {
+      const res = await fetch('/api/pipeline/local-download/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          concurrency: Math.min(8, Math.max(1, chapterConcurrency)),
+          works,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        job?: LocalDownloadJobState;
+        error?: string;
+      };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error || `Local chapter download failed to start (HTTP ${res.status}).`);
+      }
+      setActiveLocalDownload(data.job);
+      if (data.job.status !== 'running') {
+        void refreshLocalStorageStatus();
+      }
+    } catch (err) {
+      setLocalDownloadError(
+        err instanceof Error ? err.message : 'Unable to start local chapter download.'
+      );
+    } finally {
+      setStartingLocalDownload(false);
+    }
+  };
+
+  const handleCancelLocalDownload = async () => {
+    if (!activeLocalDownload) return;
+    try {
+      const res = await fetch(
+        `/api/pipeline/local-download/${encodeURIComponent(activeLocalDownload.jobId)}/cancel`,
+        { method: 'POST' }
+      );
+      const data = (await res.json()) as { ok?: boolean; job?: LocalDownloadJobState };
+      if (res.ok && data.job) {
+        setActiveLocalDownload(data.job);
+        void refreshLocalStorageStatus();
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  };
+
+  const handleRetryLocalDownload = async () => {
+    if (!activeLocalDownload) return;
+    setLocalDownloadError(null);
+    try {
+      const res = await fetch(
+        `/api/pipeline/local-download/${encodeURIComponent(activeLocalDownload.jobId)}/retry`,
+        { method: 'POST' }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        job?: LocalDownloadJobState;
+        error?: string;
+      };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error || 'Unable to retry failed local chapter downloads.');
+      }
+      setActiveLocalDownload(data.job);
+    } catch (err) {
+      setLocalDownloadError(
+        err instanceof Error ? err.message : 'Unable to retry failed local chapter downloads.'
+      );
+    }
+  };
+
+  const handleClearLocalStorage = async () => {
+    setLocalDownloadError(null);
+    try {
+      const res = await fetch('/api/pipeline/local-storage', { method: 'DELETE' });
+      if (!res.ok) {
+        throw new Error(`Failed to clear local chapter cache (HTTP ${res.status}).`);
+      }
+      await refreshLocalStorageStatus();
+    } catch (err) {
+      setLocalDownloadError(
+        err instanceof Error ? err.message : 'Unable to clear local chapter storage.'
+      );
     }
   };
 
@@ -4054,6 +4519,63 @@ export function ArtistCatalogView({
                     </>
                   )}
                 </button>
+
+                {/* Store Locally Toggle */}
+                <label
+                  title="When enabled, uploading chapters will automatically save acquired CBZs locally and reuse locally stored CBZs on upload"
+                  className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer select-none ${
+                    storeLocallyForUpload
+                      ? 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-[#262C3D] bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={storeLocallyForUpload}
+                    onChange={toggleStoreLocallyForUpload}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-emerald-600"
+                  />
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                  <span>Store locally for upload</span>
+                  {localStorageStatus && localStorageStatus.chapterCount > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-80">
+                      ({localStorageStatus.chapterCount})
+                    </span>
+                  )}
+                </label>
+
+                {/* Download Chapters Locally Action */}
+                <button
+                  type="button"
+                  onClick={() => void handleStartLocalDownload()}
+                  disabled={
+                    startingLocalDownload ||
+                    activeLocalDownload?.status === 'running' ||
+                    catalogMetrics.totalItems === 0
+                  }
+                  title="Download and store all visible (or batch-selected) chapters locally as CBZ archives for fast offline-backed upload"
+                  className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-indigo-400/50 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {startingLocalDownload || activeLocalDownload?.status === 'running' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span className="tabular-nums">
+                        {activeLocalDownload
+                          ? `Downloading ${activeLocalDownload.completedChapters}/${activeLocalDownload.totalChapters}`
+                          : 'Starting...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <FolderDown className="w-3.5 h-3.5" />
+                      <span>
+                        {batchSelectMode && selectedBatchIds.length > 0
+                          ? `Download ${selectedBatchIds.length} Locally`
+                          : 'Download Locally'}
+                      </span>
+                    </>
+                  )}
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -4063,11 +4585,12 @@ export function ArtistCatalogView({
                   onChange={(e) => setLanguageFilter(e.target.value as LanguageFilter)}
                   className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB]"
                 >
-                  <option value="all">All Languages</option>
-                  <option value="English">English</option>
-                  <option value="Japanese">Japanese</option>
-                  <option value="Chinese">Chinese</option>
-                  <option value="Other">Other</option>
+                  <option value="all">All Languages ({LANGUAGE_OPTIONS.length})</option>
+                  {LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.fullName} ({opt.label})
+                    </option>
+                  ))}
                 </select>
 
                 <select
@@ -4502,6 +5025,38 @@ export function ArtistCatalogView({
             onDismiss={() => setLoadAllState(createInitialLoadAllState())}
           />
 
+          {/* Local Download Error Notice */}
+          {localDownloadError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-2 text-xs text-[#DC2626] dark:text-[#FCA5A5] bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-lg px-3.5 py-2.5"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{localDownloadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLocalDownloadError(null)}
+                aria-label="Dismiss local download error"
+                className="text-red-400 hover:text-red-600 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Verbose Local Chapter Download Progress Bar & Storage Summary */}
+          <CatalogLocalDownloadBar
+            job={activeLocalDownload}
+            storageStatus={localStorageStatus}
+            storeLocallyForUpload={storeLocallyForUpload}
+            onCancel={() => void handleCancelLocalDownload()}
+            onRetryFailed={() => void handleRetryLocalDownload()}
+            onClearStorage={() => void handleClearLocalStorage()}
+            onDismiss={() => setActiveLocalDownload(null)}
+          />
+
           {/* Live Concurrent Batch Upload Queue */}
           {activeBatch && (
             <CatalogBatchUploadPanel
@@ -4518,7 +5073,11 @@ export function ArtistCatalogView({
           {showBorderlineReview && borderlineLinks.length > 0 && (
             <BorderlineLinksReviewPanel
               candidates={borderlineLinks}
+              seriesGroups={seriesGroups}
+              entriesById={new Map(catalog.entries.map((e) => [e.id, e]))}
               onDecide={handleBorderlineDecision}
+              onMoveChapterToSeries={handleBorderlineMoveChapter}
+              onMergeWholeSeries={handleBorderlineMergeWholeSeries}
               onOpenInMergeWindow={handleOpenBorderlineInMergeWindow}
               canOpenInMergeWindow={canOpenBorderlineInMergeWindow}
               onClose={() => setShowBorderlineReview(false)}
@@ -5349,6 +5908,32 @@ export function ArtistCatalogView({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
+                    onClick={() => {
+                      const chapters = (
+                        activeDrawerData.savedSnapshot?.chapters ?? activeDrawerData.chapters
+                      ).filter((ch) =>
+                        ch.segments.some(
+                          (seg) => Boolean(seg.sourceUrl?.trim()) || Boolean(seg.cbzToken?.trim())
+                        )
+                      );
+                      void handleStartLocalDownload([
+                        {
+                          itemId: activeDrawerData.editKey,
+                          workTitle: activeDrawerData.title,
+                          chapters,
+                        },
+                      ]);
+                    }}
+                    disabled={startingLocalDownload || activeLocalDownload?.status === 'running'}
+                    title="Download and store all chapters of this work locally for upload"
+                    className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/50 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <FolderDown className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Download Locally</span>
+                  </button>
+
+                  <button
+                    type="button"
                     aria-pressed={showRegenPanel}
                     onClick={() => setShowRegenPanel((prev) => !prev)}
                     className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
@@ -5522,6 +6107,82 @@ export function ArtistCatalogView({
 
             {/* Drawer Body — keep MangaDotUploadWorkbench mounted across tab switches to preserve state */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {/* Chapter Cover Art / First Page Strip */}
+              {activeDrawerData.effectiveChapters.length > 0 && (
+                <section
+                  aria-label="Chapter cover art gallery"
+                  className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
+                      Chapter Covers &amp; First Pages
+                    </h3>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {activeDrawerData.effectiveChapters.length} chapter
+                      {activeDrawerData.effectiveChapters.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2.5 overflow-x-auto pb-1">
+                    {activeDrawerData.effectiveChapters.map((ch, idx) => {
+                      const segCover = ch.segments.find(
+                        (s) => s.coverUrl && isSafeHttpUrl(s.coverUrl)
+                      )?.coverUrl;
+                      const seriesMatchCover = activeDrawerData.series?.chapters.find(
+                        (sc) => ch.id === `ch-${sc.entryId}` || ch.id.startsWith(`ch-${sc.entryId}-`)
+                      )?.entry.coverUrl;
+                      const thumbUrl =
+                        segCover ||
+                        (seriesMatchCover && isSafeHttpUrl(seriesMatchCover)
+                          ? seriesMatchCover
+                          : null) ||
+                        (activeDrawerData.metadata.coverUrl &&
+                        isSafeHttpUrl(activeDrawerData.metadata.coverUrl)
+                          ? activeDrawerData.metadata.coverUrl
+                          : null);
+                      const pageTotal = ch.segments.reduce(
+                        (sum, s) => sum + (s.pageCount || 0),
+                        0
+                      );
+
+                      return (
+                        <div
+                          key={`${ch.id}-${idx}`}
+                          className="w-24 shrink-0 space-y-1"
+                          title={`Ch. ${ch.chapterNumber} · ${ch.title}`}
+                        >
+                          <div className="relative aspect-[3/4] w-24 rounded-md overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] flex items-center justify-center">
+                            {thumbUrl ? (
+                              <img
+                                src={thumbUrl}
+                                alt={`Ch. ${ch.chapterNumber} cover`}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <ImageOff className="w-5 h-5 text-slate-400 dark:text-slate-600" />
+                            )}
+                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono font-semibold text-white tabular-nums">
+                              Ch. {ch.chapterNumber || idx + 1}
+                            </span>
+                            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[9px] font-mono uppercase text-slate-100">
+                              {ch.language || 'en'}
+                            </span>
+                          </div>
+                          <p className="text-[10px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {ch.title || `Chapter ${ch.chapterNumber || idx + 1}`}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                            {pageTotal > 0 ? `${pageTotal}p` : 'No page count'}
+                            {ch.scanlationGroup ? ` · ${ch.scanlationGroup}` : ''}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
               {regenNoticeByKey[activeDrawerData.editKey] && (
                 <div className="flex items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 rounded-md px-3.5 py-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -5640,6 +6301,7 @@ export function ArtistCatalogView({
                   }
                   uploadToken={uploadToken}
                   onUploadTokenChange={onUploadTokenChange}
+                  preferLocalStorage={storeLocallyForUpload}
                   onJobUpdate={handleDrawerJobUpdate}
                 />
               </div>
@@ -5769,6 +6431,7 @@ export function ArtistCatalogView({
           resolvedCovers={Object.fromEntries(
             Object.entries(resolvedCache).map(([id, rec]) => [id, rec.metadata.coverUrl])
           )}
+          splitCountByEntryId={splitCountByEntryId}
           onClose={() => setMergeWindowOpen(false)}
           onApply={handleApplyMergeWindow}
         />

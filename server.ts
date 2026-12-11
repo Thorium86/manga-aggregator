@@ -55,9 +55,14 @@ import {
   loadArtistOverrides,
   saveArtistOverrides,
 } from './src/modules/compiler/overrideStore.ts';
+import {
+  LocalChapterStore,
+  MAX_LOCAL_DOWNLOAD_WORKS,
+} from './src/modules/pipeline/LocalChapterStore.ts';
 import type {
   AcquisitionSegmentDraft,
   AcquisitionSourceType,
+  LocalDownloadWorkInput,
   PipelineChapterDraft,
   PipelineTargetMode,
 } from './src/modules/pipeline/types.ts';
@@ -75,7 +80,12 @@ const parser = new TitleParser();
 const archiveInspector = new ArchiveInspector();
 const mangaDotClient = new MangaDotClient();
 const acquisitionEngine = new AcquisitionEngine();
-const pipelineOrchestrator = new PipelineOrchestrator(acquisitionEngine, mangaDotClient);
+const localChapterStore = new LocalChapterStore();
+const pipelineOrchestrator = new PipelineOrchestrator(
+  acquisitionEngine,
+  mangaDotClient,
+  localChapterStore
+);
 const dlsiteSourcer = new DLsiteSourcer({ minDelayMs: 800, timeoutMs: 12000 });
 const ehentaiSourcer = new EHentaiSourcer({ minDelayMs: 1500, timeoutMs: 12000 });
 const mangaUpdatesSourcer = new MangaUpdatesSourcer({ minDelayMs: 500, timeoutMs: 12000 });
@@ -1315,6 +1325,8 @@ async function startServer() {
       }
 
       const chapterConcurrency = clampChapterConcurrency(req.body?.chapterConcurrency);
+      const preferLocalStorage = req.body?.preferLocalStorage !== false;
+      const saveToLocalStorage = Boolean(req.body?.saveToLocalStorage);
 
       const job = pipelineOrchestrator.startJob({
         targetMode,
@@ -1324,6 +1336,8 @@ async function startServer() {
         chapters,
         uploadTokenOverride,
         chapterConcurrency,
+        preferLocalStorage,
+        saveToLocalStorage,
       });
 
       res.json({ ok: true, job });
@@ -1578,12 +1592,14 @@ async function startServer() {
       }
 
       const chapterConcurrency = clampChapterConcurrency(req.body?.chapterConcurrency);
+      const preferLocalStorage = Boolean(req.body?.preferLocalStorage);
 
       const batch = catalogBatchManager.startBatch({
         concurrency,
         chapterConcurrency,
         items,
         uploadTokenOverride,
+        preferLocalStorage,
       });
 
       res.json({ ok: true, batch });
@@ -1639,6 +1655,180 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, batch });
+  });
+
+  // Local chapter storage status & management (confined under .cache/local-chapters)
+  app.get('/api/pipeline/local-storage/status', (_req: Request, res: Response) => {
+    res.json(localChapterStore.getStatus());
+  });
+
+  app.delete('/api/pipeline/local-storage', (_req: Request, res: Response) => {
+    const result = localChapterStore.clearAll();
+    res.json({ ok: true, ...result, status: localChapterStore.getStatus() });
+  });
+
+  app.post(
+    '/api/pipeline/local-download/start',
+    express.json({ limit: '15mb' }),
+    (req: Request, res: Response) => {
+      const rawItems = req.body?.items;
+      if (
+        !Array.isArray(rawItems) ||
+        rawItems.length === 0 ||
+        rawItems.length > MAX_LOCAL_DOWNLOAD_WORKS
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: `Provide between 1 and ${MAX_LOCAL_DOWNLOAD_WORKS} works to download locally.`,
+        });
+        return;
+      }
+
+      const validSources = new Set(['nhentai', 'e-hentai', 'asmhentai', 'hitomi', 'local-cbz']);
+      const works: LocalDownloadWorkInput[] = [];
+
+      for (let wIdx = 0; wIdx < rawItems.length; wIdx++) {
+        const rawWork = rawItems[wIdx];
+        if (!rawWork || typeof rawWork !== 'object') continue;
+        const itemId =
+          typeof rawWork.itemId === 'string' && rawWork.itemId.trim()
+            ? rawWork.itemId.trim().slice(0, 120)
+            : `work-${wIdx + 1}`;
+        const workTitle =
+          typeof rawWork.workTitle === 'string' && rawWork.workTitle.trim()
+            ? rawWork.workTitle.trim().slice(0, 200)
+            : `Work #${wIdx + 1}`;
+
+        const rawChapters = Array.isArray(rawWork.chapters) ? rawWork.chapters : [];
+        const chapters: PipelineChapterDraft[] = [];
+        for (let cIdx = 0; cIdx < rawChapters.length; cIdx++) {
+          const ch = rawChapters[cIdx];
+          if (!ch || typeof ch !== 'object') continue;
+          const rawSegs = Array.isArray(ch.segments) ? ch.segments : [];
+          const segments: AcquisitionSegmentDraft[] = [];
+          for (const s of rawSegs) {
+            if (!s || typeof s !== 'object') continue;
+            if (typeof s.sourceType !== 'string' || !validSources.has(s.sourceType)) continue;
+            if (
+              s.sourceType !== 'local-cbz' &&
+              typeof s.sourceUrl === 'string' &&
+              s.sourceUrl.trim() &&
+              !isAllowedAcquisitionUrl(s.sourceUrl)
+            ) {
+              continue;
+            }
+            segments.push({
+              id: typeof s.id === 'string' ? s.id.slice(0, 120) : `seg-${wIdx}-${cIdx}`,
+              sourceType: s.sourceType,
+              sourceId: typeof s.sourceId === 'string' ? s.sourceId.slice(0, 200) : '',
+              sourceUrl: typeof s.sourceUrl === 'string' ? s.sourceUrl.slice(0, 500) : undefined,
+              cbzToken: typeof s.cbzToken === 'string' ? s.cbzToken.slice(0, 80) : undefined,
+              cbzChapterIndex:
+                typeof s.cbzChapterIndex === 'number' && Number.isFinite(s.cbzChapterIndex)
+                  ? Math.max(1, Math.floor(s.cbzChapterIndex))
+                  : undefined,
+              pageRange: sanitizePageRange(s.pageRange),
+              title: typeof s.title === 'string' ? s.title.slice(0, 250) : '',
+              coverUrl: typeof s.coverUrl === 'string' ? s.coverUrl.slice(0, 500) : null,
+              pageCount:
+                typeof s.pageCount === 'number' && Number.isFinite(s.pageCount)
+                  ? Math.max(0, Math.floor(s.pageCount))
+                  : undefined,
+              language: typeof s.language === 'string' ? s.language.slice(0, 40) : undefined,
+              probeStatus: 'ready',
+            });
+          }
+          if (segments.length === 0) continue;
+          chapters.push({
+            id:
+              typeof ch.id === 'string' && ch.id.trim()
+                ? ch.id.trim().slice(0, 120)
+                : `ch-${wIdx}-${cIdx + 1}`,
+            chapterNumber:
+              typeof ch.chapterNumber === 'string' && ch.chapterNumber.trim()
+                ? ch.chapterNumber.trim().slice(0, 24)
+                : String(cIdx + 1),
+            volume: typeof ch.volume === 'string' ? ch.volume.trim().slice(0, 24) : '',
+            title: typeof ch.title === 'string' ? ch.title.trim().slice(0, 240) : '',
+            language:
+              typeof ch.language === 'string' && ch.language.trim()
+                ? ch.language.trim().slice(0, 24)
+                : 'en',
+            scanlationGroup:
+              typeof ch.scanlationGroup === 'string'
+                ? ch.scanlationGroup.trim().slice(0, 120)
+                : '',
+            segments,
+          });
+        }
+
+        if (chapters.length > 0) {
+          works.push({ itemId, workTitle, chapters });
+        }
+      }
+
+      if (works.length === 0) {
+        res.status(400).json({
+          ok: false,
+          error: 'None of the selected works have acquirable chapters attached.',
+        });
+        return;
+      }
+
+      const concurrency =
+        typeof req.body?.concurrency === 'number' && Number.isFinite(req.body.concurrency)
+          ? Math.floor(req.body.concurrency)
+          : undefined;
+      const forceRedownload = Boolean(req.body?.forceRedownload);
+
+      const job = localChapterStore.startDownloadJob(acquisitionEngine, works, {
+        concurrency,
+        forceRedownload,
+      });
+      res.json({ ok: true, job });
+    }
+  );
+
+  app.get('/api/pipeline/local-download/:jobId', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-f0-9]{10,40}$/i.test(jobId)) {
+      res.status(400).json({ ok: false, error: 'Invalid download job ID.' });
+      return;
+    }
+    const job = localChapterStore.getDownloadJob(jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Local download job not found or expired.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.post('/api/pipeline/local-download/:jobId/cancel', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-f0-9]{10,40}$/i.test(jobId)) {
+      res.status(400).json({ ok: false, error: 'Invalid download job ID.' });
+      return;
+    }
+    const job = localChapterStore.cancelDownloadJob(jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Local download job not found or expired.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.post('/api/pipeline/local-download/:jobId/retry', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-f0-9]{10,40}$/i.test(jobId)) {
+      res.status(400).json({ ok: false, error: 'Invalid download job ID.' });
+      return;
+    }
+    const job = localChapterStore.retryFailedDownloadJob(jobId, acquisitionEngine);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Local download job not found or expired.' });
+      return;
+    }
+    res.json({ ok: true, job });
   });
 
   app.get('/api/tests', (_req: Request, res: Response) => {

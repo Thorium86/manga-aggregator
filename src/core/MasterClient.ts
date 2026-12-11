@@ -18,6 +18,10 @@ import { buildFormattedDescription } from '../modules/publishers/MangaDotTagMapp
 import { extractEditionFromSourcerResult } from '../modules/compiler/extractEdition.ts';
 import { scoreSameWork } from '../modules/compiler/linker.ts';
 import { synthesizeCanonicalMetadataFromResults } from '../modules/compiler/fieldPolicy.ts';
+import {
+  sanitizeDescriptionText,
+  sanitizeTitleText,
+} from '../modules/normalizers/TextSanitizer.ts';
 import type { Edition } from '../modules/compiler/types.ts';
 
 const CJK_REGEX = /[\u3040-\u30ff\u4e00-\u9faf]/;
@@ -256,6 +260,35 @@ export class MasterClient {
   private async ensureEnglishTitleAndDescription(
     metadata: CanonicalMetadata
   ): Promise<CanonicalMetadata> {
+    // 0. Sanitize all synthesized titles, alt titles, and raw descriptions (Unicode escapes, HTML entities, repeated dashes, repetition loops)
+    if (metadata.title.display) {
+      metadata.title.display = sanitizeTitleText(metadata.title.display);
+    }
+    if (metadata.title.english) {
+      metadata.title.english = sanitizeTitleText(metadata.title.english) || undefined;
+    }
+    if (metadata.title.native) {
+      metadata.title.native = sanitizeTitleText(metadata.title.native);
+    }
+    if (metadata.title.altTitles?.length) {
+      const seenAlt = new Set<string>();
+      metadata.title.altTitles = metadata.title.altTitles
+        .map((t) => sanitizeTitleText(t))
+        .filter((t) => {
+          if (!t) return false;
+          const k = t.toLowerCase();
+          if (seenAlt.has(k)) return false;
+          seenAlt.add(k);
+          return true;
+        });
+    }
+    if (metadata.description.native) {
+      metadata.description.native = sanitizeDescriptionText(metadata.description.native);
+    }
+    if (metadata.description.english) {
+      metadata.description.english = sanitizeDescriptionText(metadata.description.english) || undefined;
+    }
+
     // 1. Translate primary title to English locally when only a Japanese/CJK title exists
     const currentDisplay = metadata.title.display?.trim() || '';
     const currentEnglish = metadata.title.english?.trim() || '';
@@ -271,7 +304,9 @@ export class MasterClient {
       if (japaneseSource && isJapaneseOrCjk(japaneseSource)) {
         try {
           const translatedRaw = await this.translator.translateToEnglish(japaneseSource);
-          const cleanedTranslated = translatedRaw ? cleanTranslatedTitle(translatedRaw) : '';
+          const cleanedTranslated = translatedRaw
+            ? sanitizeTitleText(cleanTranslatedTitle(translatedRaw))
+            : '';
           if (cleanedTranslated && !isJapaneseOrCjk(cleanedTranslated)) {
             metadata.title.english = cleanedTranslated;
             metadata.title.display = cleanedTranslated;
@@ -305,8 +340,9 @@ export class MasterClient {
           : rawEnglish;
       try {
         const translated = await this.translator.translateToEnglish(sourceText);
-        if (translated?.trim()) {
-          metadata.description.english = translated.trim();
+        const sanitizedTranslated = translated ? sanitizeDescriptionText(translated) : '';
+        if (sanitizedTranslated) {
+          metadata.description.english = sanitizedTranslated;
           if (CJK_REGEX.test(sourceText)) {
             metadata.description.translatedFromNative = true;
           }

@@ -293,33 +293,48 @@ export function mergeDiscoveredChapters(
     }
     existingIds.add(uniqueId);
 
-    const usedNumberLangPairs = new Set(
+    const usedNumberLangScanlatorTriples = new Set(
       nextChapters
         .map((c) => {
           const numK = normalizeChapterNumberKey(c.chapterNumber);
           const langK = (c.language || 'en').trim().toLowerCase();
-          return numK ? `${numK}:${langK}` : '';
+          const scanK = (c.scanlationGroup || '').trim().toLowerCase();
+          return numK ? `${numK}:${langK}:${scanK}` : '';
         })
         .filter(Boolean)
     );
 
+    const incomingScanKey = (incoming.scanlationGroup || '').trim().toLowerCase();
     let chapterNumber = incoming.chapterNumber.trim();
     const isCompilation00 =
       chapterNumber === '00' || incoming.title.trim().toUpperCase() === 'COMPLETE EDITION';
 
     if (isCompilation00) {
       chapterNumber = '00';
-    } else if (
-      !chapterNumber ||
-      usedNumberLangPairs.has(`${normalizeChapterNumberKey(chapterNumber)}:${incomingLangKey}`)
-    ) {
-      // Pick next sequential integer above current highest numeric chapter only when same (number, language) slot is already occupied
+    } else if (!chapterNumber) {
+      // Pick next sequential integer above current highest numeric chapter only when no chapter number was provided
       let maxNum = 0;
       for (const ch of nextChapters) {
         const n = Number(ch.chapterNumber);
         if (Number.isFinite(n) && n > maxNum) maxNum = Math.floor(n);
       }
       chapterNumber = String(maxNum + 1);
+    } else if (
+      usedNumberLangScanlatorTriples.has(
+        `${normalizeChapterNumberKey(chapterNumber)}:${incomingLangKey}:${incomingScanKey}`
+      )
+    ) {
+      // Same (chapterNumber, language, scanlator) already exists with a different gallery source:
+      // keep the chapter number when a distinct scanlator or uncredited alt release is explicitly numbered,
+      // only bumping when scanlator is empty and chapterNumber was a generic '1' fallback.
+      if (!incomingScanKey && normalizeChapterNumberKey(chapterNumber) === '1') {
+        let maxNum = 0;
+        for (const ch of nextChapters) {
+          const n = Number(ch.chapterNumber);
+          if (Number.isFinite(n) && n > maxNum) maxNum = Math.floor(n);
+        }
+        chapterNumber = String(maxNum + 1);
+      }
     }
 
     nextChapters.push({

@@ -50,6 +50,8 @@ export interface StartCatalogBatchRequest {
   items: CatalogBatchItemInput[];
   /** Optional per-request MangaDot upload token override (kept strictly in server memory, never emitted in batch state) */
   uploadTokenOverride?: string;
+  /** When true, reuse and persist locally stored chapters via LocalChapterStore */
+  preferLocalStorage?: boolean;
 }
 
 interface InternalBatchItem {
@@ -65,6 +67,7 @@ interface InternalBatchRecord {
   createdAtMs: number;
   chapterConcurrency: number;
   uploadTokenOverride?: string;
+  preferLocalStorage?: boolean;
   runPromise: Promise<CatalogBatchState>;
 }
 
@@ -309,6 +312,7 @@ export class CatalogBatchManager {
       createdAtMs: Date.now(),
       chapterConcurrency: clampChapterConcurrency(req.chapterConcurrency),
       uploadTokenOverride: req.uploadTokenOverride,
+      preferLocalStorage: Boolean(req.preferLocalStorage),
       runPromise: Promise.resolve(structuredClone(state)),
     };
     this.batches.set(batchId, rec);
@@ -572,6 +576,8 @@ export class CatalogBatchManager {
           chapters: item.input.chapters,
           chapterConcurrency: rec.chapterConcurrency,
           uploadTokenOverride: rec.uploadTokenOverride,
+          preferLocalStorage: rec.preferLocalStorage,
+          saveToLocalStorage: rec.preferLocalStorage,
         },
         { onUpdate: onJobUpdate }
       );

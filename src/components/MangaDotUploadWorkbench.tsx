@@ -77,6 +77,11 @@ import {
   CompilationSplitModal,
   type CompilationSplitTarget,
 } from './CompilationSplitModal';
+import {
+  getLanguageOption,
+  LANGUAGE_OPTIONS,
+  normalizeLanguageCode,
+} from '../modules/normalizers/LanguageCatalog';
 
 export interface LocalCoverState {
   filename: string;
@@ -121,6 +126,8 @@ export interface MangaDotUploadWorkbenchProps {
   onJobUpdate?: (job: PipelineJobState) => void;
   /** Called if user resolves metadata inline inside Direct Pipeline. */
   onMetadataResolved?: (rawInput: string, payload: ResolveResponse) => void;
+  /** When true, reuse and persist locally stored chapters via LocalChapterStore during uploads. */
+  preferLocalStorage?: boolean;
 }
 
 const SOURCE_DISPLAY_LABELS: Record<AcquisitionSourceType, string> = {
@@ -131,28 +138,12 @@ const SOURCE_DISPLAY_LABELS: Record<AcquisitionSourceType, string> = {
   'local-cbz': 'Local CBZ',
 };
 
-const LANGUAGE_OPTIONS = [
-  { code: 'en', label: 'EN', fullName: 'English' },
-  { code: 'ja', label: 'JA', fullName: 'Japanese' },
-  { code: 'zh', label: 'ZH', fullName: 'Chinese' },
-  { code: 'ko', label: 'KO', fullName: 'Korean' },
-  { code: 'es', label: 'ES', fullName: 'Spanish' },
-  { code: 'ru', label: 'RU', fullName: 'Russian' },
-] as const;
-
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function normalizeLangCode(raw?: string): string {
-  if (!raw) return 'en';
-  const lower = raw.toLowerCase();
-  if (lower.startsWith('jp') || lower.startsWith('ja') || lower.includes('japan')) return 'ja';
-  if (lower.startsWith('zh') || lower.includes('chin')) return 'zh';
-  if (lower.startsWith('ko') || lower.includes('kor')) return 'ko';
-  if (lower.startsWith('es') || lower.includes('span')) return 'es';
-  if (lower.startsWith('ru') || lower.includes('russ')) return 'ru';
-  return 'en';
+  return normalizeLanguageCode(raw, 'en');
 }
 
 function getLanguageBadgeMeta(rawCode?: string): {
@@ -161,65 +152,13 @@ function getLanguageBadgeMeta(rawCode?: string): {
   fullName: string;
   badgeClass: string;
 } {
-  const code = normalizeLangCode(rawCode);
-  switch (code) {
-    case 'en':
-      return {
-        code: 'en',
-        short: 'EN',
-        fullName: 'English',
-        badgeClass:
-          'bg-blue-50 dark:bg-blue-950/50 text-[#1D4ED8] dark:text-[#93C5FD] border-blue-200 dark:border-blue-800/70',
-      };
-    case 'ja':
-      return {
-        code: 'ja',
-        short: 'JA',
-        fullName: 'Japanese',
-        badgeClass:
-          'bg-amber-50 dark:bg-amber-950/45 text-[#B45309] dark:text-[#FCD34D] border-amber-200 dark:border-amber-800/70',
-      };
-    case 'zh':
-      return {
-        code: 'zh',
-        short: 'ZH',
-        fullName: 'Chinese',
-        badgeClass:
-          'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70',
-      };
-    case 'ko':
-      return {
-        code: 'ko',
-        short: 'KO',
-        fullName: 'Korean',
-        badgeClass:
-          'bg-purple-50 dark:bg-purple-950/45 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800/70',
-      };
-    case 'es':
-      return {
-        code: 'es',
-        short: 'ES',
-        fullName: 'Spanish',
-        badgeClass:
-          'bg-teal-50 dark:bg-teal-950/45 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800/70',
-      };
-    case 'ru':
-      return {
-        code: 'ru',
-        short: 'RU',
-        fullName: 'Russian',
-        badgeClass:
-          'bg-indigo-50 dark:bg-indigo-950/45 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/70',
-      };
-    default:
-      return {
-        code,
-        short: code.toUpperCase(),
-        fullName: code.toUpperCase(),
-        badgeClass:
-          'bg-slate-100 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D]',
-      };
-  }
+  const opt = getLanguageOption(rawCode);
+  return {
+    code: opt.code,
+    short: opt.label,
+    fullName: opt.fullName,
+    badgeClass: opt.badgeClass,
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -287,6 +226,7 @@ export function MangaDotUploadWorkbench({
   onUploadTokenChange,
   onJobUpdate,
   onMetadataResolved,
+  preferLocalStorage = false,
 }: MangaDotUploadWorkbenchProps) {
   const [statusInfo, setStatusInfo] = useState<MangaDotStatusResponse | null>(null);
   const [internalUploadToken, setInternalUploadToken] = useState('');
@@ -1164,10 +1104,10 @@ export function MangaDotUploadWorkbench({
 
   const handleAutoNumber = () => {
     setChapters((prev) => {
-      // Preserve 00 for COMPLETE EDITION compilations and keep multi-language sibling rows under the same chapter number
+      // Preserve 00 for COMPLETE EDITION compilations and keep multi-language & multi-scanlator sibling rows under the same chapter number
       let nextSeq = 0;
       const assignedByOriginalKey = new Map<string, string>();
-      const usedLangInSlot = new Map<string, Set<string>>();
+      const usedLangScanInSlot = new Map<string, Set<string>>();
 
       return prev.map((ch) => {
         const isComp =
@@ -1182,11 +1122,13 @@ export function MangaDotUploadWorkbench({
         }
         const origNum = ch.chapterNumber.trim();
         const lang = normalizeLangCode(ch.language);
+        const scan = ch.scanlationGroup.trim().toLowerCase();
+        const langScanKey = `${lang}:${scan}`;
         const existingAssigned = origNum ? assignedByOriginalKey.get(origNum) : undefined;
-        const slotLangs = existingAssigned ? usedLangInSlot.get(existingAssigned) : undefined;
+        const slotKeys = existingAssigned ? usedLangScanInSlot.get(existingAssigned) : undefined;
 
-        if (existingAssigned && slotLangs && !slotLangs.has(lang)) {
-          slotLangs.add(lang);
+        if (existingAssigned && slotKeys && !slotKeys.has(langScanKey)) {
+          slotKeys.add(langScanKey);
           return { ...ch, chapterNumber: existingAssigned };
         }
 
@@ -1195,7 +1137,7 @@ export function MangaDotUploadWorkbench({
         if (origNum) {
           assignedByOriginalKey.set(origNum, assigned);
         }
-        usedLangInSlot.set(assigned, new Set([lang]));
+        usedLangScanInSlot.set(assigned, new Set([langScanKey]));
         return {
           ...ch,
           chapterNumber: assigned,
@@ -1273,6 +1215,8 @@ export function MangaDotUploadWorkbench({
               : undefined,
           chapters,
           chapterConcurrency,
+          preferLocalStorage: true,
+          saveToLocalStorage: preferLocalStorage,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; job?: PipelineJobState; error?: string };
@@ -2403,7 +2347,7 @@ export function MangaDotUploadWorkbench({
                     : 'bg-white dark:bg-[#12151E] hover:bg-slate-50/70 dark:hover:bg-[#161A24]'
                 }`}
               >
-                {/* Row 1: Selection, Reorder, Inline Ch/Vol/Title/Lang Badge & Selector, Delete */}
+                {/* Row 1: Selection, Cover Thumbnail, Reorder, Inline Ch/Vol/Title/Lang Badge & Selector, Delete */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <input
                     type="checkbox"
@@ -2413,6 +2357,31 @@ export function MangaDotUploadWorkbench({
                     onChange={() => toggleChapterSelect(ch.id)}
                     className="rounded border-slate-300 dark:border-[#2A3042] text-[#2563EB] cursor-pointer"
                   />
+
+                  {(() => {
+                    const segCover = ch.segments.find(
+                      (s) => s.coverUrl && isSafeHttpUrl(s.coverUrl)
+                    )?.coverUrl;
+                    const thumbUrl = segCover || (draft.coverUrl && isSafeHttpUrl(draft.coverUrl) ? draft.coverUrl : '');
+                    return (
+                      <div
+                        title={segCover ? `Cover / first page for Ch. ${ch.chapterNumber}` : `Series cover fallback for Ch. ${ch.chapterNumber}`}
+                        className="w-8 h-11 rounded overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] shrink-0 flex items-center justify-center"
+                      >
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt={`Ch. ${ch.chapterNumber} cover`}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ImageOff className="w-3.5 h-3.5 text-slate-400 dark:text-slate-600" />
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   <div className="inline-flex items-center">
                     <button
