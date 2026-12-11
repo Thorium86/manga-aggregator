@@ -7660,129 +7660,134 @@ export function ArtistCatalogView({
 
             {/* Drawer Body — keep MangaDotUploadWorkbench mounted across tab switches to preserve state */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-              {/* 7-Point Automatic Preflight Verification & "Done & Next" Stepper */}
-              {activeDrawerData.series && (() => {
-                const ver = seriesVerificationById.get(activeDrawerData.series.id);
-                if (!ver) return null;
-                const activeList =
-                  filteredSeriesGroups.length > 0 ? filteredSeriesGroups : seriesGroups;
-                const currentIdx = Math.max(
-                  0,
-                  activeList.findIndex((s) => s.id === activeDrawerData.series!.id)
-                );
-                const hasNextUndone = activeList.some((s) => {
-                  if (s.id === activeDrawerData.series!.id) return false;
-                  const v = seriesVerificationById.get(s.id);
-                  const st = v?.statusInfo.state ?? 'todo';
-                  return st !== 'excluded' && (st !== 'done' || Boolean(v?.statusInfo.isStale));
-                });
-                return (
-                  <SeriesPreflightPanel
-                    seriesIndex={currentIdx}
-                    totalSeriesCount={activeList.length}
-                    statusInfo={ver.statusInfo}
-                    preflight={ver.preflight}
-                    hasNextUndone={hasNextUndone}
-                    onStepPrev={() => handleStepDrawerSeries(-1)}
-                    onStepNext={() => handleStepDrawerSeries(1)}
-                    onSetState={(nextState, opts) =>
-                      handleSetSeriesStatus(activeDrawerData.series!, nextState, opts)
-                    }
-                    onDoneAndNext={(acks) => handleDoneAndNext(activeDrawerData.series!, acks)}
-                    onMarkAllCompleteEditionsIntentional={
-                      ver.isProbableCompleteEdition
-                        ? () => handleMarkCompleteEditionsIntentional(activeDrawerData.series!)
-                        : undefined
-                    }
-                  />
-                );
-              })()}
+              {/* Preflight Check, Find Related Series & Chapter Covers — limited to MangaDot Upload tab */}
+              {drawerTab === 'upload' && (
+                <>
+                  {/* 7-Point Automatic Preflight Verification & "Done & Next" Stepper */}
+                  {activeDrawerData.series && (() => {
+                    const ver = seriesVerificationById.get(activeDrawerData.series.id);
+                    if (!ver) return null;
+                    const activeList =
+                      filteredSeriesGroups.length > 0 ? filteredSeriesGroups : seriesGroups;
+                    const currentIdx = Math.max(
+                      0,
+                      activeList.findIndex((s) => s.id === activeDrawerData.series!.id)
+                    );
+                    const hasNextUndone = activeList.some((s) => {
+                      if (s.id === activeDrawerData.series!.id) return false;
+                      const v = seriesVerificationById.get(s.id);
+                      const st = v?.statusInfo.state ?? 'todo';
+                      return st !== 'excluded' && (st !== 'done' || Boolean(v?.statusInfo.isStale));
+                    });
+                    return (
+                      <SeriesPreflightPanel
+                        seriesIndex={currentIdx}
+                        totalSeriesCount={activeList.length}
+                        statusInfo={ver.statusInfo}
+                        preflight={ver.preflight}
+                        hasNextUndone={hasNextUndone}
+                        onStepPrev={() => handleStepDrawerSeries(-1)}
+                        onStepNext={() => handleStepDrawerSeries(1)}
+                        onSetState={(nextState, opts) =>
+                          handleSetSeriesStatus(activeDrawerData.series!, nextState, opts)
+                        }
+                        onDoneAndNext={(acks) => handleDoneAndNext(activeDrawerData.series!, acks)}
+                        onMarkAllCompleteEditionsIntentional={
+                          ver.isProbableCompleteEdition
+                            ? () => handleMarkCompleteEditionsIntentional(activeDrawerData.series!)
+                            : undefined
+                        }
+                      />
+                    );
+                  })()}
 
-              {/* Find Related Series — pull ranked candidates directly into this series */}
-              {activeDrawerData.series && (
-                <FindRelatedSeriesPanel
-                  currentSeries={activeDrawerData.series}
-                  allSeries={seriesGroups}
-                  onPullSeriesIntoCurrent={(candidate) =>
-                    handlePullRelatedSeries(activeDrawerData.series!, candidate)
-                  }
-                />
-              )}
+                  {/* Find Related Series — pull ranked candidates directly into this series */}
+                  {activeDrawerData.series && (
+                    <FindRelatedSeriesPanel
+                      currentSeries={activeDrawerData.series}
+                      allSeries={seriesGroups}
+                      onPullSeriesIntoCurrent={(candidate) =>
+                        handlePullRelatedSeries(activeDrawerData.series!, candidate)
+                      }
+                    />
+                  )}
 
-              {/* Chapter Cover Art / First Page Strip */}
-              {activeDrawerData.effectiveChapters.length > 0 && (
-                <section
-                  aria-label="Chapter cover art gallery"
-                  className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-3 space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
-                      Chapter Covers &amp; First Pages
-                    </h3>
-                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      {activeDrawerData.effectiveChapters.length} chapter
-                      {activeDrawerData.effectiveChapters.length === 1 ? '' : 's'}
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-2.5 overflow-x-auto pb-1">
-                    {activeDrawerData.effectiveChapters.map((ch, idx) => {
-                      const segCover = ch.segments.find(
-                        (s) => s.coverUrl && isSafeHttpUrl(s.coverUrl)
-                      )?.coverUrl;
-                      const seriesMatchCover = activeDrawerData.series?.chapters.find(
-                        (sc) => ch.id === `ch-${sc.entryId}` || ch.id.startsWith(`ch-${sc.entryId}-`)
-                      )?.entry.coverUrl;
-                      const thumbUrl =
-                        segCover ||
-                        (seriesMatchCover && isSafeHttpUrl(seriesMatchCover)
-                          ? seriesMatchCover
-                          : null) ||
-                        (activeDrawerData.metadata.coverUrl &&
-                        isSafeHttpUrl(activeDrawerData.metadata.coverUrl)
-                          ? activeDrawerData.metadata.coverUrl
-                          : null);
-                      const pageTotal = ch.segments.reduce(
-                        (sum, s) => sum + (s.pageCount || 0),
-                        0
-                      );
+                  {/* Chapter Cover Art / First Page Strip */}
+                  {activeDrawerData.effectiveChapters.length > 0 && (
+                    <section
+                      aria-label="Chapter cover art gallery"
+                      className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
+                          Chapter Covers &amp; First Pages
+                        </h3>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {activeDrawerData.effectiveChapters.length} chapter
+                          {activeDrawerData.effectiveChapters.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="flex items-start gap-2.5 overflow-x-auto pb-1">
+                        {activeDrawerData.effectiveChapters.map((ch, idx) => {
+                          const segCover = ch.segments.find(
+                            (s) => s.coverUrl && isSafeHttpUrl(s.coverUrl)
+                          )?.coverUrl;
+                          const seriesMatchCover = activeDrawerData.series?.chapters.find(
+                            (sc) => ch.id === `ch-${sc.entryId}` || ch.id.startsWith(`ch-${sc.entryId}-`)
+                          )?.entry.coverUrl;
+                          const thumbUrl =
+                            segCover ||
+                            (seriesMatchCover && isSafeHttpUrl(seriesMatchCover)
+                              ? seriesMatchCover
+                              : null) ||
+                            (activeDrawerData.metadata.coverUrl &&
+                            isSafeHttpUrl(activeDrawerData.metadata.coverUrl)
+                              ? activeDrawerData.metadata.coverUrl
+                              : null);
+                          const pageTotal = ch.segments.reduce(
+                            (sum, s) => sum + (s.pageCount || 0),
+                            0
+                          );
 
-                      return (
-                        <div
-                          key={`${ch.id}-${idx}`}
-                          className="w-24 shrink-0 space-y-1"
-                          title={`Ch. ${ch.chapterNumber} · ${ch.title}`}
-                        >
-                          <div className="relative aspect-[3/4] w-24 rounded-md overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] flex items-center justify-center">
-                            {thumbUrl ? (
-                              <img
-                                src={thumbUrl}
-                                alt={`Ch. ${ch.chapterNumber} cover`}
-                                loading="lazy"
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <ImageOff className="w-5 h-5 text-slate-400 dark:text-slate-600" />
-                            )}
-                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono font-semibold text-white tabular-nums">
-                              Ch. {ch.chapterNumber || idx + 1}
-                            </span>
-                            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[9px] font-mono uppercase text-slate-100">
-                              {ch.language || 'en'}
-                            </span>
-                          </div>
-                          <p className="text-[10px] font-medium text-slate-800 dark:text-slate-200 truncate">
-                            {ch.title || `Chapter ${ch.chapterNumber || idx + 1}`}
-                          </p>
-                          <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                            {pageTotal > 0 ? `${pageTotal}p` : 'No page count'}
-                            {ch.scanlationGroup ? ` · ${ch.scanlationGroup}` : ''}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
+                          return (
+                            <div
+                              key={`${ch.id}-${idx}`}
+                              className="w-24 shrink-0 space-y-1"
+                              title={`Ch. ${ch.chapterNumber} · ${ch.title}`}
+                            >
+                              <div className="relative aspect-[3/4] w-24 rounded-md overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] flex items-center justify-center">
+                                {thumbUrl ? (
+                                  <img
+                                    src={thumbUrl}
+                                    alt={`Ch. ${ch.chapterNumber} cover`}
+                                    loading="lazy"
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <ImageOff className="w-5 h-5 text-slate-400 dark:text-slate-600" />
+                                )}
+                                <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono font-semibold text-white tabular-nums">
+                                  Ch. {ch.chapterNumber || idx + 1}
+                                </span>
+                                <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[9px] font-mono uppercase text-slate-100">
+                                  {ch.language || 'en'}
+                                </span>
+                              </div>
+                              <p className="text-[10px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                                {ch.title || `Chapter ${ch.chapterNumber || idx + 1}`}
+                              </p>
+                              <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                                {pageTotal > 0 ? `${pageTotal}p` : 'No page count'}
+                                {ch.scanlationGroup ? ` · ${ch.scanlationGroup}` : ''}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+                </>
               )}
 
               {regenNoticeByKey[activeDrawerData.editKey] && (
