@@ -80,8 +80,47 @@ export interface BatchParseItem {
 
 export interface BatchResolveItem {
   input: string;
-  metadata: CanonicalMetadata;
+  metadata?: CanonicalMetadata;
+  error?: string;
   durationMs: number;
+}
+
+export type BatchResolveJobStatus =
+  | 'running'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export type BatchResolveItemStatus =
+  | 'queued'
+  | 'resolving'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface BatchResolveJobItem {
+  index: number;
+  input: string;
+  status: BatchResolveItemStatus;
+  metadata?: CanonicalMetadata;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface BatchResolveJobState {
+  jobId: string;
+  mode: 'resolve';
+  status: BatchResolveJobStatus;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  cancelledItems: number;
+  durationMs: number;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  items: BatchResolveJobItem[];
 }
 
 export interface BatchResponse {
@@ -171,6 +210,9 @@ export type {
   ArtistCatalogResponse,
   ArtistCatalogStreamEvent,
   ArtistCatalogTimings,
+  ArtistProgressRecord,
+  ArtistQueueItem,
+  ArtistQueueState,
   ArtistSearchScope,
   ArtistSeriesGroup,
   ArtistSourcerSummary,
@@ -181,12 +223,18 @@ export type {
   CatalogTranslationPatch,
   ChapterGroupingOverrides,
   ChapterKind,
+  ChapterTypeKind,
+  ClassificationRule,
+  CurationBackupSummary,
+  CurationHistoryEntry,
   ExternalChapter,
   FieldConflict,
   ResolvedChapterItem,
   SeriesBundleItem,
+  SeriesCurationState,
   SeriesCustomizationOverride,
   SeriesPlaceholderChapter,
+  SeriesStatusRecord,
 } from '../core/types';
 
 export type {
@@ -218,8 +266,10 @@ export type {
   PipelineTargetMode,
   ScanlatorCandidate,
   ScanlatorSourceKind,
+  SplitPageThumbnailItem,
   SplitProposalItem,
   SplitProposalMethod,
+  SplitThumbnailsResponse,
   StageCbzResponse,
   StagedCbzChapterInfo,
 } from '../modules/pipeline/types';
@@ -230,6 +280,12 @@ export interface ArtistHistoryEntry {
   totalEntries: number;
   detectedAliases: string[];
   timestamp: string;
+  progress?: {
+    total: number;
+    done: number;
+    excluded: number;
+    flagged: number;
+  };
 }
 
 export function isSafeHttpUrl(url: string | null | undefined): url is string {

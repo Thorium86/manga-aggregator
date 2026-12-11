@@ -373,6 +373,101 @@ export interface BorderlineLinkCandidate {
   status: 'pending' | BorderlineLinkDecision;
 }
 
+export type ChapterTypeKind = 'chapter' | 'volume' | 'extra' | 'complete';
+
+export type SeriesCurationState =
+  | 'todo'
+  | 'in_progress'
+  | 'needs_attention'
+  | 'done'
+  | 'excluded';
+
+export interface SeriesStatusRecord {
+  /** Member entry IDs associated with this series (mirrors seriesCustomizations.memberIds) */
+  memberIds: string[];
+  status: SeriesCurationState;
+  /** Optional freeform note used especially for 'needs_attention' */
+  note?: string;
+  /** Content fingerprint at the moment the curator marked this series 'done' */
+  verifiedFingerprint?: string;
+  /** Preflight check IDs explicitly acknowledged via "Done anyway" */
+  acknowledgedChecks?: string[];
+  /** Entry/chapter IDs explicitly marked as intentional complete editions */
+  intentionalCompleteEditionIds?: string[];
+  updatedAt: string;
+}
+
+export interface CurationHistoryEntry {
+  id: string;
+  timestamp: string;
+  label: string;
+  overridesBefore: ChapterGroupingOverrides;
+  /** Compact serializable sessionEdits snapshot before the action */
+  sessionEditsBefore?: Record<string, unknown>;
+  selectionBefore?: {
+    selectedSeriesId?: string | null;
+    selectedMergeSeriesIds?: string[];
+  };
+  /** Optional metadata for post-merge feedback & unmerge lookup */
+  affectedMemberIds?: string[];
+  mergedCount?: number;
+  targetTitle?: string;
+}
+
+export interface ClassificationRule {
+  id: string;
+  scope: 'global' | 'artist';
+  artistKey?: string;
+  matchField: 'title' | 'source' | 'scanlator';
+  operator: 'contains' | 'regex' | 'equals';
+  pattern: string;
+  actions: {
+    language?: string;
+    scanlator?: string;
+    chapterType?: ChapterTypeKind;
+  };
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface ArtistQueueItem {
+  artistName: string;
+  scope: ArtistSearchScope;
+  status: 'queued' | 'active' | 'completed';
+  stats?: {
+    total: number;
+    done: number;
+    excluded: number;
+    flagged: number;
+    chaptersReady: number;
+  };
+  completedAt?: string;
+}
+
+export interface ArtistQueueState {
+  items: ArtistQueueItem[];
+  activeArtistName?: string;
+  lastSeriesKey?: string;
+  lastFilter?: string;
+  updatedAt: string;
+}
+
+export interface ArtistProgressRecord {
+  query: string;
+  scope: ArtistSearchScope;
+  total: number;
+  done: number;
+  excluded: number;
+  flagged: number;
+  updatedAt: string;
+}
+
+export interface CurationBackupSummary {
+  filename: string;
+  createdAt: string;
+  sizeBytes: number;
+}
+
 export interface ChapterGroupingOverrides {
   forcedMerges: string[][];
   forcedSplits: string[];

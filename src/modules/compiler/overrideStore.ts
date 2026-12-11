@@ -1,23 +1,59 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ArtistProgressRecord,
+  ArtistQueueItem,
+  ArtistQueueState,
   ArtistSearchScope,
   BorderlineLinkDecision,
   ChapterGroupingOverrides,
+  ChapterTypeKind,
+  ClassificationRule,
+  CurationBackupSummary,
+  CurationHistoryEntry,
+  SeriesCurationState,
   SeriesCustomizationOverride,
+  SeriesStatusRecord,
 } from '../../core/types.ts';
 import { buildMemberSetKey } from '../pipeline/SeriesMergePlanner.ts';
 
+export const MAX_HISTORY_PER_ARTIST = 50;
+export const MAX_ROLLING_BACKUPS = 20;
+export const MAX_CLASSIFICATION_RULES = 200;
+export const MAX_ARTIST_QUEUE_ITEMS = 250;
+
 export interface CatalogCurationRegistry extends ChapterGroupingOverrides {
-  schemaVersion: 2;
+  schemaVersion: 3;
   /** Optional audit trail of recent queries that contributed decisions */
   contributors?: Array<{ query: string; scope: ArtistSearchScope; updatedAt: string }>;
+  /** Per-series curation status + Done verification fingerprint keyed by canonical member-set key */
+  seriesStatuses?: Record<string, SeriesStatusRecord>;
+  /** Per-artist undo history snapshots capped at 50 entries per artist key */
+  artistHistory?: Record<string, CurationHistoryEntry[]>;
+  /** Global & per-artist auto-classification rules */
+  classificationRules?: ClassificationRule[];
+  /** Persisted artist curation queue + resume cursor */
+  artistQueue?: ArtistQueueState;
+  /** Cached progress summary per artist for the artist history list */
+  artistProgress?: Record<string, ArtistProgressRecord>;
   updatedAt: string;
+}
+
+export interface FullCurationPatch {
+  overrides?: ChapterGroupingOverrides;
+  scopedEntryIds?: string[];
+  artistKey?: string;
+  historyForArtist?: CurationHistoryEntry[];
+  seriesStatuses?: Record<string, SeriesStatusRecord>;
+  scopedStatusKeys?: string[];
+  classificationRules?: ClassificationRule[];
+  artistQueue?: ArtistQueueState;
+  artistProgressEntry?: ArtistProgressRecord;
 }
 
 /** Backwards-compatible alias returned by saveArtistOverrides */
 export interface PersistedArtistOverrides extends ChapterGroupingOverrides {
-  schemaVersion: 2;
+  schemaVersion: 2 | 3;
   query: string;
   scope: ArtistSearchScope;
   updatedAt: string;
@@ -27,6 +63,22 @@ const DEFAULT_CURATION_DIR = path.resolve(process.cwd(), 'data');
 const DEFAULT_CURATION_FILENAME = 'catalog-curation.json';
 export const DEFAULT_CURATION_FILE = path.resolve(DEFAULT_CURATION_DIR, DEFAULT_CURATION_FILENAME);
 const LEGACY_CACHE_OVERRIDES_DIR = path.resolve(process.cwd(), '.cache', 'catalog-overrides');
+
+const VALID_CURATION_STATES = new Set<SeriesCurationState>([
+  'todo',
+  'in_progress',
+  'needs_attention',
+  'done',
+  'excluded',
+]);
+
+const VALID_CHAPTER_TYPES = new Set<ChapterTypeKind>(['chapter', 'volume', 'extra', 'complete']);
+
+export function normalizeArtistKey(query: string, scope: ArtistSearchScope = 'artist'): string {
+  const clean = (query || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!clean) return 'global';
+  return `${scope}:${clean}`;
+}
 
 function resolveRegistryFilePath(baseDir?: string): string {
   if (baseDir) {
@@ -39,11 +91,33 @@ function resolveRegistryFilePath(baseDir?: string): string {
   return path.resolve(DEFAULT_CURATION_DIR, DEFAULT_CURATION_FILENAME);
 }
 
+function resolveBackupsDir(filePath: string): string {
+  return path.resolve(path.dirname(filePath), 'backups');
+}
+
 function isSafeCoverUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 2048) return false;
   return /^https?:\/\//i.test(trimmed);
+}
+
+/**
+ * Checks whether a user-authored regex pattern is syntactically valid and avoids
+ * nested-quantifier catastrophic backtracking shapes.
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  // Reject obvious nested quantifiers like (a+)+, (.*)*, (\w+){2,}
+  if (/\([^)]*[+*?]\s*\)[+*?{]/.test(trimmed)) return false;
+  try {
+    // eslint-disable-next-line no-new
+    new RegExp(trimmed, 'i');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function sanitizeOverrides(
@@ -168,7 +242,6 @@ export function sanitizeOverrides(
       );
 
       if (hasSubstantiveFields) {
-        // Ensure memberIds are populated even when migrating legacy single-entry keys
         if (!custom.memberIds || custom.memberIds.length === 0) {
           if (custom.chapterOrder && custom.chapterOrder.length > 0) {
             custom.memberIds = [...custom.chapterOrder];
@@ -219,10 +292,299 @@ export function sanitizeOverrides(
   return result;
 }
 
+export function sanitizeSeriesStatuses(
+  raw?: Record<string, SeriesStatusRecord> | null
+): Record<string, SeriesStatusRecord> {
+  const result: Record<string, SeriesStatusRecord> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+
+  let count = 0;
+  for (const [rawKey, val] of Object.entries(raw)) {
+    if (count >= 2000) break;
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const status = VALID_CURATION_STATES.has(val.status) ? val.status : 'todo';
+    const memberIds = Array.isArray(val.memberIds)
+      ? Array.from(
+          new Set(
+            val.memberIds
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim())
+              .filter((id) => id.length > 0 && id.length <= 200)
+          )
+        ).slice(0, 200)
+      : [];
+    if (memberIds.length === 0) continue;
+
+    const canonicalKey = buildMemberSetKey(memberIds);
+    const key = canonicalKey || rawKey.trim().slice(0, 200);
+    if (!key) continue;
+
+    const record: SeriesStatusRecord = {
+      memberIds,
+      status,
+      updatedAt:
+        typeof val.updatedAt === 'string' && val.updatedAt.trim()
+          ? val.updatedAt.trim().slice(0, 64)
+          : new Date().toISOString(),
+    };
+    if (typeof val.note === 'string' && val.note.trim()) {
+      record.note = val.note.trim().slice(0, 500);
+    }
+    if (typeof val.verifiedFingerprint === 'string' && val.verifiedFingerprint.trim()) {
+      record.verifiedFingerprint = val.verifiedFingerprint.trim().slice(0, 128);
+    }
+    if (Array.isArray(val.acknowledgedChecks)) {
+      const acks = Array.from(
+        new Set(
+          val.acknowledgedChecks
+            .filter((c): c is string => typeof c === 'string')
+            .map((c) => c.trim())
+            .filter((c) => c.length > 0 && c.length <= 64)
+        )
+      ).slice(0, 20);
+      if (acks.length > 0) record.acknowledgedChecks = acks;
+    }
+    if (Array.isArray(val.intentionalCompleteEditionIds)) {
+      const ids = Array.from(
+        new Set(
+          val.intentionalCompleteEditionIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0 && id.length <= 200)
+        )
+      ).slice(0, 100);
+      if (ids.length > 0) record.intentionalCompleteEditionIds = ids;
+    }
+
+    result[key] = record;
+    count += 1;
+  }
+
+  return result;
+}
+
+export function sanitizeArtistHistoryEntries(
+  raw?: CurationHistoryEntry[] | null
+): CurationHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: CurationHistoryEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : '';
+    const label =
+      typeof item.label === 'string' && item.label.trim() ? item.label.trim().slice(0, 200) : '';
+    if (!id || !label) continue;
+
+    const entry: CurationHistoryEntry = {
+      id,
+      timestamp:
+        typeof item.timestamp === 'string' && item.timestamp.trim()
+          ? item.timestamp.trim().slice(0, 64)
+          : new Date().toISOString(),
+      label,
+      overridesBefore: sanitizeOverrides(item.overridesBefore),
+    };
+
+    if (
+      item.sessionEditsBefore &&
+      typeof item.sessionEditsBefore === 'object' &&
+      !Array.isArray(item.sessionEditsBefore)
+    ) {
+      entry.sessionEditsBefore = item.sessionEditsBefore;
+    }
+
+    if (item.selectionBefore && typeof item.selectionBefore === 'object') {
+      entry.selectionBefore = {
+        selectedSeriesId:
+          typeof item.selectionBefore.selectedSeriesId === 'string'
+            ? item.selectionBefore.selectedSeriesId.slice(0, 200)
+            : null,
+        selectedMergeSeriesIds: Array.isArray(item.selectionBefore.selectedMergeSeriesIds)
+          ? item.selectionBefore.selectedMergeSeriesIds
+              .filter((s): s is string => typeof s === 'string')
+              .slice(0, 100)
+          : [],
+      };
+    }
+
+    if (Array.isArray(item.affectedMemberIds)) {
+      const members = Array.from(
+        new Set(
+          item.affectedMemberIds
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 200);
+      if (members.length > 0) entry.affectedMemberIds = members;
+    }
+
+    if (typeof item.mergedCount === 'number' && Number.isFinite(item.mergedCount)) {
+      entry.mergedCount = Math.max(0, Math.min(500, Math.floor(item.mergedCount)));
+    }
+    if (typeof item.targetTitle === 'string' && item.targetTitle.trim()) {
+      entry.targetTitle = item.targetTitle.trim().slice(0, 200);
+    }
+
+    cleaned.push(entry);
+  }
+  return cleaned.slice(-MAX_HISTORY_PER_ARTIST);
+}
+
+export function sanitizeArtistHistoryMap(
+  raw?: Record<string, CurationHistoryEntry[]> | null
+): Record<string, CurationHistoryEntry[]> {
+  const result: Record<string, CurationHistoryEntry[]> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  let artistCount = 0;
+  for (const [key, list] of Object.entries(raw)) {
+    if (artistCount >= 100) break;
+    const cleanKey = key.trim().slice(0, 160);
+    if (!cleanKey) continue;
+    const entries = sanitizeArtistHistoryEntries(list);
+    if (entries.length > 0) {
+      result[cleanKey] = entries;
+      artistCount += 1;
+    }
+  }
+  return result;
+}
+
+export function sanitizeClassificationRules(
+  raw?: ClassificationRule[] | null
+): ClassificationRule[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: ClassificationRule[] = [];
+  for (const r of raw) {
+    if (cleaned.length >= MAX_CLASSIFICATION_RULES) break;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 80) : '';
+    const pattern = typeof r.pattern === 'string' ? r.pattern.trim().slice(0, 160) : '';
+    if (!id || !pattern) continue;
+    const operator =
+      r.operator === 'regex' || r.operator === 'equals' ? r.operator : 'contains';
+    if (operator === 'regex' && !isSafeRegexPattern(pattern)) continue;
+    const matchField =
+      r.matchField === 'source' || r.matchField === 'scanlator' ? r.matchField : 'title';
+    const scope = r.scope === 'artist' ? 'artist' : 'global';
+
+    const actions: ClassificationRule['actions'] = {};
+    if (typeof r.actions?.language === 'string' && r.actions.language.trim()) {
+      actions.language = r.actions.language.trim().slice(0, 24);
+    }
+    if (typeof r.actions?.scanlator === 'string' && r.actions.scanlator.trim()) {
+      actions.scanlator = r.actions.scanlator.trim().slice(0, 120);
+    }
+    if (r.actions?.chapterType && VALID_CHAPTER_TYPES.has(r.actions.chapterType)) {
+      actions.chapterType = r.actions.chapterType;
+    }
+    if (!actions.language && !actions.scanlator && !actions.chapterType) continue;
+
+    cleaned.push({
+      id,
+      scope,
+      ...(scope === 'artist' && typeof r.artistKey === 'string' && r.artistKey.trim()
+        ? { artistKey: r.artistKey.trim().slice(0, 160) }
+        : {}),
+      matchField,
+      operator,
+      pattern,
+      actions,
+      enabled: r.enabled !== false,
+      createdAt:
+        typeof r.createdAt === 'string' && r.createdAt.trim()
+          ? r.createdAt.trim().slice(0, 64)
+          : new Date().toISOString(),
+    });
+  }
+  return cleaned;
+}
+
+export function sanitizeArtistQueue(raw?: ArtistQueueState | null): ArtistQueueState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const items: ArtistQueueItem[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.items)) {
+    for (const item of raw.items) {
+      if (items.length >= MAX_ARTIST_QUEUE_ITEMS) break;
+      if (!item || typeof item !== 'object') continue;
+      const artistName =
+        typeof item.artistName === 'string' ? item.artistName.trim().slice(0, 120) : '';
+      if (!artistName) continue;
+      const scope: ArtistSearchScope = item.scope === 'circle' ? 'circle' : 'artist';
+      const dedupeKey = `${scope}:${artistName.toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const status =
+        item.status === 'active' || item.status === 'completed' ? item.status : 'queued';
+      const cleanItem: ArtistQueueItem = { artistName, scope, status };
+      if (item.stats && typeof item.stats === 'object') {
+        cleanItem.stats = {
+          total: Math.max(0, Math.floor(Number(item.stats.total) || 0)),
+          done: Math.max(0, Math.floor(Number(item.stats.done) || 0)),
+          excluded: Math.max(0, Math.floor(Number(item.stats.excluded) || 0)),
+          flagged: Math.max(0, Math.floor(Number(item.stats.flagged) || 0)),
+          chaptersReady: Math.max(0, Math.floor(Number(item.stats.chaptersReady) || 0)),
+        };
+      }
+      if (typeof item.completedAt === 'string' && item.completedAt.trim()) {
+        cleanItem.completedAt = item.completedAt.trim().slice(0, 64);
+      }
+      items.push(cleanItem);
+    }
+  }
+
+  return {
+    items,
+    ...(typeof raw.activeArtistName === 'string' && raw.activeArtistName.trim()
+      ? { activeArtistName: raw.activeArtistName.trim().slice(0, 120) }
+      : {}),
+    ...(typeof raw.lastSeriesKey === 'string' && raw.lastSeriesKey.trim()
+      ? { lastSeriesKey: raw.lastSeriesKey.trim().slice(0, 200) }
+      : {}),
+    ...(typeof raw.lastFilter === 'string' && raw.lastFilter.trim()
+      ? { lastFilter: raw.lastFilter.trim().slice(0, 80) }
+      : {}),
+    updatedAt:
+      typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+        ? raw.updatedAt.trim().slice(0, 64)
+        : new Date().toISOString(),
+  };
+}
+
+export function sanitizeArtistProgressMap(
+  raw?: Record<string, ArtistProgressRecord> | null
+): Record<string, ArtistProgressRecord> {
+  const result: Record<string, ArtistProgressRecord> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  let count = 0;
+  for (const [key, rec] of Object.entries(raw)) {
+    if (count >= 300) break;
+    if (!rec || typeof rec !== 'object') continue;
+    const query = typeof rec.query === 'string' ? rec.query.trim().slice(0, 120) : '';
+    if (!query) continue;
+    const scope: ArtistSearchScope = rec.scope === 'circle' ? 'circle' : 'artist';
+    const canonicalKey = normalizeArtistKey(query, scope) || key.trim().slice(0, 160);
+    result[canonicalKey] = {
+      query,
+      scope,
+      total: Math.max(0, Math.floor(Number(rec.total) || 0)),
+      done: Math.max(0, Math.floor(Number(rec.done) || 0)),
+      excluded: Math.max(0, Math.floor(Number(rec.excluded) || 0)),
+      flagged: Math.max(0, Math.floor(Number(rec.flagged) || 0)),
+      updatedAt:
+        typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+          ? rec.updatedAt.trim().slice(0, 64)
+          : new Date().toISOString(),
+    };
+    count += 1;
+  }
+  return result;
+}
+
 /**
  * Merges two ChapterGroupingOverrides objects without losing unrelated artist/circle decisions.
- * When `scopedEntryIds` is provided, existing rules touching those entry IDs are replaced by `incoming`,
- * while rules for completely unrelated entry IDs are preserved untouched.
  */
 export function mergeCurationOverrides(
   existing: ChapterGroupingOverrides,
@@ -232,7 +594,6 @@ export function mergeCurationOverrides(
   const cleanExisting = sanitizeOverrides(existing);
   const cleanIncoming = sanitizeOverrides(incoming);
 
-  // If no scope filter is provided, treat incoming as the authoritative global snapshot
   if (!scopedEntryIds || scopedEntryIds.length === 0) {
     return cleanIncoming;
   }
@@ -240,13 +601,11 @@ export function mergeCurationOverrides(
   const scopeSet = new Set(scopedEntryIds.map((id) => id.trim()).filter(Boolean));
   if (scopeSet.size === 0) return cleanIncoming;
 
-  // Preserve existing forcedMerges that don't intersect the active catalog scope
   const untouchedMerges = cleanExisting.forcedMerges.filter(
     (grp) => !grp.some((id) => scopeSet.has(id))
   );
   const mergedForcedMerges = [...untouchedMerges, ...cleanIncoming.forcedMerges];
 
-  // Preserve existing forcedSplits & discardedEntryIds outside the active catalog scope
   const untouchedSplits = cleanExisting.forcedSplits.filter((id) => !scopeSet.has(id));
   const mergedForcedSplits = Array.from(new Set([...untouchedSplits, ...cleanIncoming.forcedSplits]));
 
@@ -257,7 +616,6 @@ export function mergeCurationOverrides(
     new Set([...untouchedDiscarded, ...(cleanIncoming.discardedEntryIds ?? [])])
   );
 
-  // Preserve existing seriesCustomizations outside the active catalog scope
   const mergedCustomizations: Record<string, SeriesCustomizationOverride> = {};
   for (const [k, v] of Object.entries(cleanExisting.seriesCustomizations ?? {})) {
     const members = v.memberIds ?? [k];
@@ -269,7 +627,6 @@ export function mergeCurationOverrides(
     mergedCustomizations[k] = v;
   }
 
-  // Merge borderline decisions (incoming overrides matching keys; unrelated pairs stay preserved)
   const mergedBorderline: Record<string, BorderlineLinkDecision> = {
     ...(cleanExisting.borderlineDecisions ?? {}),
     ...(cleanIncoming.borderlineDecisions ?? {}),
@@ -284,10 +641,52 @@ export function mergeCurationOverrides(
   });
 }
 
-/**
- * One-time migration from legacy per-artist `.cache/catalog-overrides/*.json` files into the
- * single shared curation registry when `data/catalog-curation.json` does not yet exist.
- */
+function createRollingBackupIfExists(filePath: string): void {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const backupsDir = resolveBackupsDir(filePath);
+    fs.mkdirSync(backupsDir, { recursive: true });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const rand = Math.random().toString(36).slice(2, 6);
+    const backupName = `catalog-curation-${stamp}-${rand}.json`;
+    const backupPath = path.resolve(backupsDir, backupName);
+    if (!backupPath.startsWith(backupsDir + path.sep)) return;
+
+    fs.copyFileSync(filePath, backupPath);
+
+    // Prune oldest backups beyond MAX_ROLLING_BACKUPS
+    const files = fs
+      .readdirSync(backupsDir)
+      .filter((f) => /^catalog-curation-.*\.json$/.test(f))
+      .sort();
+    if (files.length > MAX_ROLLING_BACKUPS) {
+      const toDelete = files.slice(0, files.length - MAX_ROLLING_BACKUPS);
+      for (const oldFile of toDelete) {
+        try {
+          fs.unlinkSync(path.join(backupsDir, oldFile));
+        } catch {
+          // Ignore individual cleanup errors
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: never block a primary curation save because of backup rotation
+  }
+}
+
+function writeFileAtomically(filePath: string, payload: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  createRollingBackupIfExists(filePath);
+
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmpPath, payload, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 function migrateLegacyCacheOverridesIfPresent(): ChapterGroupingOverrides | null {
   try {
     if (!fs.existsSync(LEGACY_CACHE_OVERRIDES_DIR)) return null;
@@ -330,33 +729,98 @@ function migrateLegacyCacheOverridesIfPresent(): ChapterGroupingOverrides | null
 }
 
 /**
- * Loads the single shared curation registry (`data/catalog-curation.json` outside `.cache/`).
- * Shared automatically across artist and circle queries and survives clearing `.cache/`.
+ * Loads the complete v3 curation registry (overrides + Done statuses + per-artist undo history +
+ * classification rules + artist queue + artist progress). Backward-compatible with v2 files.
  */
-export function loadGlobalCuration(baseDir?: string): ChapterGroupingOverrides {
+export function loadFullCurationRegistry(baseDir?: string): CatalogCurationRegistry {
   const filePath = resolveRegistryFilePath(baseDir);
+  const nowIso = new Date().toISOString();
   try {
     if (fs.existsSync(filePath)) {
       const raw = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<CatalogCurationRegistry>;
-      return sanitizeOverrides(parsed);
+      const overrides = sanitizeOverrides(parsed);
+      const seriesStatuses = sanitizeSeriesStatuses(parsed.seriesStatuses);
+      const artistHistory = sanitizeArtistHistoryMap(parsed.artistHistory);
+      const classificationRules = sanitizeClassificationRules(parsed.classificationRules);
+      const artistQueue = sanitizeArtistQueue(parsed.artistQueue);
+      const artistProgress = sanitizeArtistProgressMap(parsed.artistProgress);
+      const contributors = Array.isArray(parsed.contributors) ? parsed.contributors : undefined;
+
+      return {
+        schemaVersion: 3,
+        ...overrides,
+        ...(contributors?.length ? { contributors } : {}),
+        ...(Object.keys(seriesStatuses).length > 0 ? { seriesStatuses } : {}),
+        ...(Object.keys(artistHistory).length > 0 ? { artistHistory } : {}),
+        ...(classificationRules.length > 0 ? { classificationRules } : {}),
+        ...(artistQueue ? { artistQueue } : {}),
+        ...(Object.keys(artistProgress).length > 0 ? { artistProgress } : {}),
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : nowIso,
+      };
     }
-    // Only migrate legacy .cache files when using the default production registry
+
     if (!baseDir && !process.env.CATALOG_CURATION_FILE) {
       const migrated = migrateLegacyCacheOverridesIfPresent();
       if (migrated) {
-        saveGlobalCuration(migrated);
-        return migrated;
+        return saveGlobalCuration(migrated);
       }
     }
-    return { forcedMerges: [], forcedSplits: [] };
   } catch {
-    return { forcedMerges: [], forcedSplits: [] };
+    // Fall through to empty registry
   }
+
+  return {
+    schemaVersion: 3,
+    forcedMerges: [],
+    forcedSplits: [],
+    updatedAt: nowIso,
+  };
+}
+
+export function loadGlobalCuration(baseDir?: string): ChapterGroupingOverrides {
+  return sanitizeOverrides(loadFullCurationRegistry(baseDir));
+}
+
+function buildRegistryRecord(
+  base: CatalogCurationRegistry,
+  nowIso: string
+): CatalogCurationRegistry {
+  const cleanOverrides = sanitizeOverrides(base);
+  const seriesStatuses = sanitizeSeriesStatuses(base.seriesStatuses);
+  const artistHistory = sanitizeArtistHistoryMap(base.artistHistory);
+  const classificationRules = sanitizeClassificationRules(base.classificationRules);
+  const artistQueue = sanitizeArtistQueue(base.artistQueue);
+  const artistProgress = sanitizeArtistProgressMap(base.artistProgress);
+
+  return {
+    schemaVersion: 3,
+    forcedMerges: cleanOverrides.forcedMerges,
+    forcedSplits: cleanOverrides.forcedSplits,
+    ...(cleanOverrides.discardedEntryIds?.length
+      ? { discardedEntryIds: cleanOverrides.discardedEntryIds }
+      : {}),
+    ...(cleanOverrides.seriesCustomizations &&
+    Object.keys(cleanOverrides.seriesCustomizations).length > 0
+      ? { seriesCustomizations: cleanOverrides.seriesCustomizations }
+      : {}),
+    ...(cleanOverrides.borderlineDecisions &&
+    Object.keys(cleanOverrides.borderlineDecisions).length > 0
+      ? { borderlineDecisions: cleanOverrides.borderlineDecisions }
+      : {}),
+    ...(base.contributors?.length ? { contributors: base.contributors } : {}),
+    ...(Object.keys(seriesStatuses).length > 0 ? { seriesStatuses } : {}),
+    ...(Object.keys(artistHistory).length > 0 ? { artistHistory } : {}),
+    ...(classificationRules.length > 0 ? { classificationRules } : {}),
+    ...(artistQueue ? { artistQueue } : {}),
+    ...(Object.keys(artistProgress).length > 0 ? { artistProgress } : {}),
+    updatedAt: nowIso,
+  };
 }
 
 /**
- * Persists the single shared curation registry (`data/catalog-curation.json` outside `.cache/`).
+ * Persists overrides while preserving all v3 curation fields (statuses, history, rules, queue)
+ * using atomic write-then-rename and rolling timestamped backups.
  */
 export function saveGlobalCuration(
   overrides: ChapterGroupingOverrides,
@@ -367,27 +831,14 @@ export function saveGlobalCuration(
   }
 ): CatalogCurationRegistry {
   const filePath = resolveRegistryFilePath(options?.baseDir);
-  let existingRecord: Partial<CatalogCurationRegistry> | null = null;
-  try {
-    if (fs.existsSync(filePath)) {
-      existingRecord = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<CatalogCurationRegistry>;
-    }
-  } catch {
-    existingRecord = null;
-  }
+  const existing = loadFullCurationRegistry(options?.baseDir);
 
   const nextOverrides = options?.scopedEntryIds?.length
-    ? mergeCurationOverrides(
-        sanitizeOverrides(existingRecord),
-        overrides,
-        options.scopedEntryIds
-      )
+    ? mergeCurationOverrides(existing, overrides, options.scopedEntryIds)
     : sanitizeOverrides(overrides);
 
   const nowIso = new Date().toISOString();
-  const contributors = Array.isArray(existingRecord?.contributors)
-    ? [...existingRecord.contributors]
-    : [];
+  const contributors = Array.isArray(existing.contributors) ? [...existing.contributors] : [];
   if (options?.contributor?.query?.trim()) {
     const q = options.contributor.query.trim();
     const s = options.contributor.scope;
@@ -399,34 +850,178 @@ export function saveGlobalCuration(
     contributors.push(...filtered.slice(0, 100));
   }
 
-  const record: CatalogCurationRegistry = {
-    schemaVersion: 2,
-    forcedMerges: nextOverrides.forcedMerges,
-    forcedSplits: nextOverrides.forcedSplits,
-    ...(nextOverrides.discardedEntryIds?.length
-      ? { discardedEntryIds: nextOverrides.discardedEntryIds }
-      : {}),
-    ...(nextOverrides.seriesCustomizations &&
-    Object.keys(nextOverrides.seriesCustomizations).length > 0
-      ? { seriesCustomizations: nextOverrides.seriesCustomizations }
-      : {}),
-    ...(nextOverrides.borderlineDecisions &&
-    Object.keys(nextOverrides.borderlineDecisions).length > 0
-      ? { borderlineDecisions: nextOverrides.borderlineDecisions }
-      : {}),
-    ...(contributors.length > 0 ? { contributors } : {}),
-    updatedAt: nowIso,
-  };
+  const record = buildRegistryRecord(
+    {
+      ...existing,
+      ...nextOverrides,
+      contributors,
+      updatedAt: nowIso,
+    },
+    nowIso
+  );
 
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + '\n', 'utf8');
+  writeFileAtomically(filePath, JSON.stringify(record, null, 2) + '\n');
   return record;
 }
 
 /**
- * Loads curation decisions from the single shared registry.
- * Artist and circle queries now share the same registry outside `.cache/`.
+ * Atomically patches any combination of overrides, seriesStatuses, per-artist history,
+ * classification rules, artist queue, and artist progress in a single disk write + backup.
  */
+export function saveFullCurationPatch(
+  patch: FullCurationPatch,
+  options?: {
+    baseDir?: string;
+    contributor?: { query: string; scope: ArtistSearchScope };
+  }
+): CatalogCurationRegistry {
+  const filePath = resolveRegistryFilePath(options?.baseDir);
+  const existing = loadFullCurationRegistry(options?.baseDir);
+  const nowIso = new Date().toISOString();
+
+  const nextOverrides = patch.overrides
+    ? patch.scopedEntryIds?.length
+      ? mergeCurationOverrides(existing, patch.overrides, patch.scopedEntryIds)
+      : sanitizeOverrides(patch.overrides)
+    : sanitizeOverrides(existing);
+
+  const nextStatuses: Record<string, SeriesStatusRecord> = {
+    ...(existing.seriesStatuses ?? {}),
+  };
+  if (patch.seriesStatuses) {
+    if (patch.scopedStatusKeys && patch.scopedStatusKeys.length > 0) {
+      for (const k of patch.scopedStatusKeys) {
+        delete nextStatuses[k];
+      }
+    }
+    const cleanIncomingStatuses = sanitizeSeriesStatuses(patch.seriesStatuses);
+    Object.assign(nextStatuses, cleanIncomingStatuses);
+  }
+
+  const nextHistory: Record<string, CurationHistoryEntry[]> = {
+    ...(existing.artistHistory ?? {}),
+  };
+  if (patch.artistKey && Array.isArray(patch.historyForArtist)) {
+    const cleanKey = patch.artistKey.trim().slice(0, 160);
+    if (cleanKey) {
+      const cleanList = sanitizeArtistHistoryEntries(patch.historyForArtist);
+      if (cleanList.length > 0) {
+        nextHistory[cleanKey] = cleanList;
+      } else {
+        delete nextHistory[cleanKey];
+      }
+    }
+  }
+
+  const nextRules =
+    patch.classificationRules !== undefined
+      ? sanitizeClassificationRules(patch.classificationRules)
+      : existing.classificationRules;
+
+  const nextQueue =
+    patch.artistQueue !== undefined ? sanitizeArtistQueue(patch.artistQueue) : existing.artistQueue;
+
+  const nextProgress: Record<string, ArtistProgressRecord> = {
+    ...(existing.artistProgress ?? {}),
+  };
+  if (patch.artistProgressEntry && patch.artistProgressEntry.query?.trim()) {
+    const cleanEntry = sanitizeArtistProgressMap({
+      entry: patch.artistProgressEntry,
+    });
+    Object.assign(nextProgress, cleanEntry);
+  }
+
+  const contributors = Array.isArray(existing.contributors) ? [...existing.contributors] : [];
+  if (options?.contributor?.query?.trim()) {
+    const q = options.contributor.query.trim();
+    const s = options.contributor.scope;
+    const filtered = contributors.filter(
+      (c) => !(c.query.toLowerCase() === q.toLowerCase() && c.scope === s)
+    );
+    filtered.unshift({ query: q, scope: s, updatedAt: nowIso });
+    contributors.length = 0;
+    contributors.push(...filtered.slice(0, 100));
+  }
+
+  const record = buildRegistryRecord(
+    {
+      schemaVersion: 3,
+      ...nextOverrides,
+      contributors,
+      seriesStatuses: nextStatuses,
+      artistHistory: nextHistory,
+      classificationRules: nextRules,
+      artistQueue: nextQueue,
+      artistProgress: nextProgress,
+      updatedAt: nowIso,
+    },
+    nowIso
+  );
+
+  writeFileAtomically(filePath, JSON.stringify(record, null, 2) + '\n');
+  return record;
+}
+
+export function listCurationBackups(baseDir?: string): CurationBackupSummary[] {
+  const filePath = resolveRegistryFilePath(baseDir);
+  const backupsDir = resolveBackupsDir(filePath);
+  try {
+    if (!fs.existsSync(backupsDir)) return [];
+    const files = fs
+      .readdirSync(backupsDir)
+      .filter((f) => /^catalog-curation-.*\.json$/.test(f))
+      .sort()
+      .reverse();
+    return files.map((filename) => {
+      const fullPath = path.join(backupsDir, filename);
+      const stat = fs.statSync(fullPath);
+      return {
+        filename,
+        createdAt: stat.mtime.toISOString(),
+        sizeBytes: stat.size,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function restoreCurationBackup(
+  backupFilename: string,
+  baseDir?: string
+): CatalogCurationRegistry {
+  if (!/^catalog-curation-[A-Za-z0-9_-]+\.json$/.test(backupFilename)) {
+    throw new Error('Invalid backup filename.');
+  }
+  const filePath = resolveRegistryFilePath(baseDir);
+  const backupsDir = resolveBackupsDir(filePath);
+  const backupPath = path.resolve(backupsDir, backupFilename);
+  if (!backupPath.startsWith(backupsDir + path.sep) || !fs.existsSync(backupPath)) {
+    throw new Error('Requested curation backup was not found.');
+  }
+
+  const raw = fs.readFileSync(backupPath, 'utf8');
+  const parsed = JSON.parse(raw) as Partial<CatalogCurationRegistry>;
+  const nowIso = new Date().toISOString();
+  const record = buildRegistryRecord(
+    {
+      schemaVersion: 3,
+      ...sanitizeOverrides(parsed),
+      contributors: Array.isArray(parsed.contributors) ? parsed.contributors : undefined,
+      seriesStatuses: sanitizeSeriesStatuses(parsed.seriesStatuses),
+      artistHistory: sanitizeArtistHistoryMap(parsed.artistHistory),
+      classificationRules: sanitizeClassificationRules(parsed.classificationRules),
+      artistQueue: sanitizeArtistQueue(parsed.artistQueue),
+      artistProgress: sanitizeArtistProgressMap(parsed.artistProgress),
+      updatedAt: nowIso,
+    },
+    nowIso
+  );
+
+  writeFileAtomically(filePath, JSON.stringify(record, null, 2) + '\n');
+  return record;
+}
+
 export function loadArtistOverrides(
   _query: string,
   _scope: ArtistSearchScope = 'artist',
@@ -435,9 +1030,6 @@ export function loadArtistOverrides(
   return loadGlobalCuration(baseDir);
 }
 
-/**
- * Saves curation decisions to the single shared registry outside `.cache/`.
- */
 export function saveArtistOverrides(
   query: string,
   scope: ArtistSearchScope,
@@ -453,7 +1045,7 @@ export function saveArtistOverrides(
   });
 
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     query: trimmed,
     scope,
     forcedMerges: saved.forcedMerges,

@@ -32,6 +32,8 @@ interface SeriesMergeWindowModalProps {
   selectedSeries: ArtistSeriesGroup[];
   resolvedCovers?: Record<string, string | null | undefined>;
   splitCountByEntryId?: Record<string, number>;
+  /** Defaults to 'docked' side panel so the main catalog grid stays visible */
+  defaultDocked?: boolean;
   onClose: () => void;
   onApply: (lanes: MergeSeriesLane[]) => void;
 }
@@ -40,6 +42,7 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
   selectedSeries,
   resolvedCovers,
   splitCountByEntryId,
+  defaultDocked = true,
   onClose,
   onApply,
 }) => {
@@ -47,6 +50,7 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
   const [coverOptions, setCoverOptions] = useState<MergeCoverOption[]>([]);
   const [openCoverPickerLaneId, setOpenCoverPickerLaneId] = useState<string | null>(null);
   const [customCoverInputs, setCustomCoverInputs] = useState<Record<string, string>>({});
+  const [isDocked, setIsDocked] = useState(defaultDocked);
 
   useEffect(() => {
     if (selectedSeries.length === 0) {
@@ -123,31 +127,43 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
     );
   };
 
-  return (
+  const containerClass = isDocked
+    ? 'fixed top-0 right-0 bottom-0 z-40 w-full sm:w-[540px] lg:w-[620px] xl:w-[680px] flex flex-col border-l border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] shadow-2xl overflow-hidden'
+    : 'w-full max-w-6xl max-h-[92vh] flex flex-col rounded-xl border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] shadow-2xl overflow-hidden';
+
+  const content = (
     <div
       role="dialog"
-      aria-modal="true"
-      aria-label="Series Merge Window"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-3 sm:p-5"
+      aria-modal={!isDocked}
+      aria-label="Series Merge Studio"
+      className={containerClass}
     >
-      <div className="w-full max-w-6xl max-h-[92vh] flex flex-col rounded-xl border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] shadow-2xl overflow-hidden">
-        {/* Sticky Header */}
-        <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-200 dark:border-[#242938] shrink-0">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <GitMerge className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
-                Series Merge &amp; Organization Studio
-              </h2>
-              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                · {lanes.length} series selected
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Move chapters between series, choose cover art, sort chronologically, and decide which
-              series stay or get deleted after merge.
-            </p>
+      {/* Sticky Header */}
+      <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-[#242938] shrink-0">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <GitMerge className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
+              Series Merge Studio
+            </h2>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              · {lanes.length} selected
+            </span>
           </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+            {isDocked
+              ? 'Docked panel — catalog stays visible on the left.'
+              : 'Move chapters between series, choose cover art, and pick kept vs. deleted series.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsDocked((prev) => !prev)}
+            className="h-7 px-2 rounded text-[11px] font-medium border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer whitespace-nowrap"
+          >
+            {isDocked ? 'Expand Modal' : 'Dock Side'}
+          </button>
           <button
             type="button"
             onClick={onClose}
@@ -157,16 +173,19 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+      </div>
 
-        {/* Multi-Lane Series Workspace */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-slate-50/70 dark:bg-[#0B0D12]">
-          <div
-            className={`grid gap-4 items-start ${
-              lanes.length === 2
+      {/* Multi-Lane Series Workspace */}
+      <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 bg-slate-50/70 dark:bg-[#0B0D12]">
+        <div
+          className={`grid gap-3.5 items-start ${
+            isDocked
+              ? 'grid-cols-1'
+              : lanes.length === 2
                 ? 'grid-cols-1 lg:grid-cols-2'
                 : 'grid-cols-1 lg:grid-cols-2 xl:grid-cols-3'
-            }`}
-          >
+          }`}
+        >
             {lanes.map((lane) => {
               const isDeleted = lane.disposition === 'delete';
               const isOnlyKept = !isDeleted && keptCount <= 1;
@@ -668,6 +687,15 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
           </div>
         </div>
       </div>
+  );
+
+  if (isDocked) {
+    return content;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-3 sm:p-5">
+      {content}
     </div>
   );
 };

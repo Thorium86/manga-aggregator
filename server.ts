@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import compression from 'compression';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -52,13 +52,22 @@ import { sharedAliasBridgeStore } from './src/modules/cache/AliasBridgeStore.ts'
 import { sharedResponseCache } from './src/modules/cache/PersistentResponseCache.ts';
 import { ALL_METADATA_SOURCES } from './src/modules/pipeline/SelectiveRegenerator.ts';
 import {
+  listCurationBackups,
   loadArtistOverrides,
+  loadFullCurationRegistry,
+  restoreCurationBackup,
   saveArtistOverrides,
+  saveFullCurationPatch,
+  type FullCurationPatch,
 } from './src/modules/compiler/overrideStore.ts';
 import {
   LocalChapterStore,
   MAX_LOCAL_DOWNLOAD_WORKS,
 } from './src/modules/pipeline/LocalChapterStore.ts';
+import {
+  BatchResolveManager,
+  type BatchResolverFn,
+} from './src/modules/pipeline/BatchResolveManager.ts';
 import type {
   AcquisitionSegmentDraft,
   AcquisitionSourceType,
@@ -115,6 +124,7 @@ const synopsisTranslator = new SynopsisTranslator();
 master.setTranslator(synopsisTranslator);
 artistCatalogAggregator.setTranslator(synopsisTranslator);
 const catalogBatchManager = new CatalogBatchManager(pipelineOrchestrator, master);
+const batchResolveManager = new BatchResolveManager((input) => master.process(input));
 const chapterAutoFinder = new ChapterAutoFinder(
   acquisitionEngine,
   nhentaiSourcer,
@@ -183,8 +193,20 @@ function extractUploadTokenHeader(req: Request): string | undefined | null {
   return trimmed;
 }
 
-async function startServer() {
+export interface CreateApiAppOptions {
+  batchResolver?: BatchResolverFn;
+}
+
+export function createApiApp(options?: CreateApiAppOptions) {
   const app = express();
+  const activeBatchResolveManager = options?.batchResolver
+    ? new BatchResolveManager(options.batchResolver)
+    : batchResolveManager;
+
+  // Per-route JSON parsers: never mount a global 256kb express.json() ahead of 15mb routes
+  const jsonSmall = express.json({ limit: '256kb' });
+  const jsonLarge = express.json({ limit: '15mb' });
+
   app.use(
     compression({
       filter: (req, res) => {
@@ -200,7 +222,6 @@ async function startServer() {
       },
     })
   );
-  app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/info', (_req: Request, res: Response) => {
     res.json({
@@ -217,7 +238,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/parse', (req: Request, res: Response) => {
+  app.post('/api/parse', jsonSmall, (req: Request, res: Response) => {
     const rawInput = validateRawInput(req.body?.rawInput);
     if (!rawInput) {
       res.status(400).json({
@@ -233,7 +254,7 @@ async function startServer() {
     res.json({ parsed, durationMs });
   });
 
-  app.post('/api/resolve', async (req: Request, res: Response) => {
+  app.post('/api/resolve', jsonSmall, async (req: Request, res: Response) => {
     const rawInput = validateRawInput(req.body?.rawInput);
     if (!rawInput) {
       res.status(400).json({
@@ -253,7 +274,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/resolve/selective', async (req: Request, res: Response) => {
+  app.post('/api/resolve/selective', jsonSmall, async (req: Request, res: Response) => {
     const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
     if (rawQuery.length > MAX_INPUT_LENGTH) {
       res.status(400).json({
@@ -452,7 +473,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/translate', async (req: Request, res: Response) => {
+  app.post('/api/translate', jsonSmall, async (req: Request, res: Response) => {
     const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     if (!rawText || rawText.length > 12000) {
       res.status(400).json({
@@ -561,7 +582,7 @@ async function startServer() {
     } as const;
   };
 
-  app.post('/api/artist/works', async (req: Request, res: Response) => {
+  app.post('/api/artist/works', jsonSmall, async (req: Request, res: Response) => {
     const parsedReq = parseArtistWorksRequest(req);
     if ('error' in parsedReq) {
       res.status(400).json({ error: parsedReq.error });
@@ -580,7 +601,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/artist/works/stream', async (req: Request, res: Response) => {
+  app.post('/api/artist/works/stream', jsonSmall, async (req: Request, res: Response) => {
     const parsedReq = parseArtistWorksRequest(req);
     if ('error' in parsedReq) {
       res.status(400).json({ error: parsedReq.error });
@@ -635,7 +656,7 @@ async function startServer() {
     res.json({ ok: true, overrides });
   });
 
-  app.put('/api/curation', (req: Request, res: Response) => {
+  app.put('/api/curation', jsonSmall, (req: Request, res: Response) => {
     const raw = req.body?.overrides;
     if (!raw || typeof raw !== 'object') {
       res.status(400).json({ ok: false, error: 'overrides object is required.' });
@@ -654,6 +675,103 @@ async function startServer() {
     res.json({ ok: true, overrides: saved });
   });
 
+  // Full v3 curation registry (overrides + seriesStatuses + per-artist undo history +
+  // saved classification rules + persisted artist queue + rolling backups)
+  app.get('/api/curation/state', (_req: Request, res: Response) => {
+    try {
+      const registry = loadFullCurationRegistry();
+      const backups = listCurationBackups();
+      res.json({ ok: true, registry, backups });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load curation state.',
+      });
+    }
+  });
+
+  app.put('/api/curation/state', jsonLarge, (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const patch: FullCurationPatch = {};
+      if (body.overrides && typeof body.overrides === 'object') {
+        patch.overrides = body.overrides as ChapterGroupingOverrides;
+      }
+      if (Array.isArray(body.scopedEntryIds)) {
+        patch.scopedEntryIds = body.scopedEntryIds.filter(
+          (id): id is string => typeof id === 'string'
+        );
+      }
+      if (typeof body.artistKey === 'string' && body.artistKey.trim()) {
+        patch.artistKey = body.artistKey.trim();
+      }
+      if (Array.isArray(body.historyForArtist)) {
+        patch.historyForArtist = body.historyForArtist as FullCurationPatch['historyForArtist'];
+      }
+      if (body.seriesStatuses && typeof body.seriesStatuses === 'object') {
+        patch.seriesStatuses = body.seriesStatuses as FullCurationPatch['seriesStatuses'];
+      }
+      if (Array.isArray(body.scopedStatusKeys)) {
+        patch.scopedStatusKeys = body.scopedStatusKeys.filter(
+          (k): k is string => typeof k === 'string'
+        );
+      }
+      if (Array.isArray(body.classificationRules)) {
+        patch.classificationRules =
+          body.classificationRules as FullCurationPatch['classificationRules'];
+      }
+      if (body.artistQueue && typeof body.artistQueue === 'object') {
+        patch.artistQueue = body.artistQueue as FullCurationPatch['artistQueue'];
+      }
+      if (body.artistProgressEntry && typeof body.artistProgressEntry === 'object') {
+        patch.artistProgressEntry =
+          body.artistProgressEntry as FullCurationPatch['artistProgressEntry'];
+      }
+
+      const contributor =
+        typeof body.artist === 'string' && body.artist.trim()
+          ? {
+              query: body.artist.trim(),
+              scope: (body.scope === 'circle' ? 'circle' : 'artist') as ArtistSearchScope,
+            }
+          : undefined;
+
+      const registry = saveFullCurationPatch(patch, { contributor });
+      const backups = listCurationBackups();
+      res.json({ ok: true, registry, backups });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save curation state.',
+      });
+    }
+  });
+
+  app.get('/api/curation/backups', (_req: Request, res: Response) => {
+    res.json({ ok: true, backups: listCurationBackups() });
+  });
+
+  app.post('/api/curation/backups/restore', jsonSmall, (req: Request, res: Response) => {
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+    if (!filename) {
+      res.status(400).json({ ok: false, error: 'Backup filename is required.' });
+      return;
+    }
+    try {
+      const registry = restoreCurationBackup(filename);
+      const backups = listCurationBackups();
+      res.json({ ok: true, registry, backups });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to restore backup.',
+      });
+    }
+  });
+
   // Backwards-compatible artist/circle override endpoints backed by the single shared registry
   app.get('/api/artist/overrides', (req: Request, res: Response) => {
     const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
@@ -666,7 +784,7 @@ async function startServer() {
     res.json({ ok: true, artist, scope, overrides });
   });
 
-  app.put('/api/artist/overrides', (req: Request, res: Response) => {
+  app.put('/api/artist/overrides', jsonSmall, (req: Request, res: Response) => {
     const artist = typeof req.body?.artist === 'string' ? req.body.artist.trim() : '';
     const scope = req.body?.scope === 'circle' ? 'circle' : 'artist';
     if (artist.length < 1 || artist.length > 120) {
@@ -697,7 +815,7 @@ async function startServer() {
     res.json({ ok: true, artist, scope, overrides: saved });
   });
 
-  app.post('/api/tags/normalize', (req: Request, res: Response) => {
+  app.post('/api/tags/normalize', jsonSmall, (req: Request, res: Response) => {
     const rawTags = req.body?.tags;
     if (!Array.isArray(rawTags) || rawTags.length === 0 || rawTags.length > 100) {
       res.status(400).json({ error: 'tags must be an array of 1 to 100 strings.' });
@@ -733,7 +851,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/archive/segment', (req: Request, res: Response) => {
+  app.post('/api/archive/segment', jsonSmall, (req: Request, res: Response) => {
     const entries = req.body?.entries;
     const filename = validateRawInput(req.body?.filename) ?? 'simulated_archive.cbz';
 
@@ -819,7 +937,7 @@ async function startServer() {
     }
   );
 
-  app.post('/api/batch', async (req: Request, res: Response) => {
+  app.post('/api/batch', jsonSmall, (req: Request, res: Response) => {
     const mode = req.body?.mode === 'resolve' ? 'resolve' : 'parse';
     const rawInputs = req.body?.inputs;
 
@@ -862,23 +980,42 @@ async function startServer() {
       return;
     }
 
-    // Sequential live resolution respects DLsiteSourcer's polite rate limit
-    const items = [];
-    for (const input of validatedInputs) {
-      const itemStart = performance.now();
-      const metadata = await master.process(input);
-      items.push({
-        input,
-        metadata,
-        durationMs: Math.round(performance.now() - itemStart),
-      });
-    }
-
-    res.json({
-      mode,
-      durationMs: Math.round(performance.now() - startedAt),
-      items,
+    // Launch live resolve batch on the background job manager (per-item error isolation + cancellation)
+    const job = activeBatchResolveManager.startJob(validatedInputs);
+    res.status(202).json({
+      ok: true,
+      mode: 'resolve',
+      jobId: job.jobId,
+      job,
     });
+  });
+
+  app.get('/api/batch/jobs/:jobId', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-f0-9]{10,40}$/i.test(jobId)) {
+      res.status(400).json({ ok: false, error: 'Invalid batch job ID.' });
+      return;
+    }
+    const job = activeBatchResolveManager.getJob(jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Batch resolve job not found or expired.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.post('/api/batch/jobs/:jobId/cancel', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!/^[a-f0-9]{10,40}$/i.test(jobId)) {
+      res.status(400).json({ ok: false, error: 'Invalid batch job ID.' });
+      return;
+    }
+    const job = activeBatchResolveManager.cancelJob(jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Batch resolve job not found or expired.' });
+      return;
+    }
+    res.json({ ok: true, job });
   });
 
   app.get('/api/mangadot/status', (_req: Request, res: Response) => {
@@ -897,13 +1034,22 @@ async function startServer() {
       return;
     }
 
-    const searchResult = await mangaDotClient.searchExistingTitles(q);
-    res.status(searchResult.ok ? 200 : searchResult.statusCode).json(searchResult);
+    try {
+      const searchResult = await mangaDotClient.searchExistingTitles(q);
+      res.status(searchResult.ok ? 200 : searchResult.statusCode).json(searchResult);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        statusCode: 502,
+        results: [],
+        error: err instanceof Error ? err.message : 'MangaDot search failed.',
+      });
+    }
   });
 
   app.post(
     '/api/mangadot/create',
-    express.json({ limit: '15mb' }),
+    jsonLarge,
     async (req: Request, res: Response) => {
       const rawDraft = req.body?.draft;
       if (!rawDraft || typeof rawDraft !== 'object') {
@@ -967,13 +1113,23 @@ async function startServer() {
         return;
       }
 
-      const result = await mangaDotClient.createEntry(draft, coverUpload, uploadTokenOverride);
-      res.status(result.ok ? 200 : result.statusCode).json(result);
+      try {
+        const result = await mangaDotClient.createEntry(draft, coverUpload, uploadTokenOverride);
+        res.status(result.ok ? 200 : result.statusCode).json(result);
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          statusCode: 502,
+          durationMs: 0,
+          endpointUrl: mangaDotClient.getStatus().endpointUrl,
+          error: err instanceof Error ? err.message : 'MangaDot entry creation failed.',
+        });
+      }
     }
   );
 
   // Batch check whether Artist Catalog titles already exist on MangaDot
-  app.post('/api/mangadot/batch-presence', async (req: Request, res: Response) => {
+  app.post('/api/mangadot/batch-presence', jsonSmall, async (req: Request, res: Response) => {
     const rawItems = req.body?.items;
     if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > 15) {
       res.status(400).json({
@@ -996,38 +1152,45 @@ async function startServer() {
       { id: string | number; title: string; url: string } | null
     > = {};
 
-    for (const entry of rawItems) {
-      if (!entry || typeof entry !== 'object') continue;
-      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
-      const title = typeof entry.title === 'string' ? entry.title.trim() : '';
-      if (!id || title.length < 2) continue;
+    try {
+      for (const entry of rawItems) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+        if (!id || title.length < 2) continue;
 
-      const search = await mangaDotClient.searchExistingTitles(title.slice(0, 120));
-      if (!search.ok || search.results.length === 0) {
-        matches[id] = null;
-        continue;
+        const search = await mangaDotClient.searchExistingTitles(title.slice(0, 120));
+        if (!search.ok || search.results.length === 0) {
+          matches[id] = null;
+          continue;
+        }
+
+        const normTarget = normalizeForCompare(title);
+        const best =
+          search.results.find((r) => {
+            const normCand = normalizeForCompare(r.title);
+            return (
+              normCand === normTarget ||
+              (normTarget.length >= 6 &&
+                normCand.length >= 6 &&
+                (normCand.includes(normTarget) || normTarget.includes(normCand)))
+            );
+          }) ?? null;
+
+        matches[id] = best ? { id: best.id, title: best.title, url: best.url } : null;
       }
 
-      const normTarget = normalizeForCompare(title);
-      const best =
-        search.results.find((r) => {
-          const normCand = normalizeForCompare(r.title);
-          return (
-            normCand === normTarget ||
-            (normTarget.length >= 6 &&
-              normCand.length >= 6 &&
-              (normCand.includes(normTarget) || normTarget.includes(normCand)))
-          );
-        }) ?? null;
-
-      matches[id] = best ? { id: best.id, title: best.title, url: best.url } : null;
+      res.json({ ok: true, matches });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Batch MangaDot presence check failed.',
+      });
     }
-
-    res.json({ ok: true, matches });
   });
 
   // Probe one or more nhentai / E-Hentai / ASMHentai / Hitomi.la URLs or IDs
-  app.post('/api/pipeline/probe', async (req: Request, res: Response) => {
+  app.post('/api/pipeline/probe', jsonSmall, async (req: Request, res: Response) => {
     const rawUrls = req.body?.urls;
     if (!Array.isArray(rawUrls) || rawUrls.length === 0 || rawUrls.length > 30) {
       res.status(400).json({
@@ -1047,8 +1210,15 @@ async function startServer() {
       return;
     }
 
-    const results = await Promise.all(sanitized.map((u) => acquisitionEngine.probeUrl(u)));
-    res.json({ ok: true, results });
+    try {
+      const results = await Promise.all(sanitized.map((u) => acquisitionEngine.probeUrl(u)));
+      res.json({ ok: true, results });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gallery probe failed.',
+      });
+    }
   });
 
   // Stage a local CBZ/ZIP archive in server memory and detect its internal chapters
@@ -1087,7 +1257,7 @@ async function startServer() {
   );
 
   // Three-tier compilation split boundary inspector (ArchiveInspector -> compiler page offsets -> manual)
-  app.post('/api/pipeline/inspect-split', async (req: Request, res: Response) => {
+  app.post('/api/pipeline/inspect-split', jsonSmall, async (req: Request, res: Response) => {
     const cbzToken =
       typeof req.body?.cbzToken === 'string' && /^[a-f0-9]{10,80}$/i.test(req.body.cbzToken.trim())
         ? req.body.cbzToken.trim()
@@ -1171,10 +1341,68 @@ async function startServer() {
     }
   });
 
+  // On-demand page thumbnail fetcher around suggested complete-edition split boundaries
+  // Supports both local staged CBZ archives and SSRF-guarded remote galleries
+  app.post('/api/pipeline/split-thumbnails', jsonSmall, async (req: Request, res: Response) => {
+    const cbzToken =
+      typeof req.body?.cbzToken === 'string' && /^[a-f0-9]{10,80}$/i.test(req.body.cbzToken.trim())
+        ? req.body.cbzToken.trim()
+        : undefined;
+    const rawSourceUrl = typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl.trim() : '';
+    let sourceUrl: string | undefined;
+    if (rawSourceUrl) {
+      if (rawSourceUrl.length > MAX_INPUT_LENGTH || !isAllowedAcquisitionUrl(rawSourceUrl)) {
+        res.status(400).json({
+          ok: false,
+          thumbnails: [],
+          error: 'Source URL must be from a trusted acquisition host.',
+        });
+        return;
+      }
+      sourceUrl = rawSourceUrl;
+    }
+    const pageNumbers = Array.isArray(req.body?.pageNumbers)
+      ? req.body.pageNumbers
+          .map((n: unknown) => Math.floor(Number(n)))
+          .filter((n: number) => Number.isInteger(n) && n >= 1 && n <= MAX_CH00_PAGES)
+          .slice(0, 12)
+      : [];
+
+    if ((!cbzToken && !sourceUrl) || pageNumbers.length === 0) {
+      res.status(400).json({
+        ok: false,
+        thumbnails: [],
+        error: 'Provide cbzToken or sourceUrl along with 1-12 pageNumbers.',
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const result = await acquisitionEngine.fetchSplitPageThumbnails({
+        cbzToken,
+        sourceUrl,
+        pageNumbers,
+        signal: controller.signal,
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        thumbnails: [],
+        error: err instanceof Error ? err.message : 'Unable to fetch split page thumbnails.',
+      });
+    }
+  });
+
   // Start automated MangaDot pipeline job (Create Entry / Attach ID -> Acquire -> Stitch -> Upload Chapters)
   app.post(
     '/api/pipeline/start',
-    express.json({ limit: '15mb' }),
+    jsonLarge,
     (req: Request, res: Response) => {
       const targetMode: PipelineTargetMode =
         req.body?.targetMode === 'existing-id' ? 'existing-id' : 'create-new';
@@ -1396,7 +1624,7 @@ async function startServer() {
   // Start concurrent Artist Catalog batch upload to MangaDot (default & cap: 8 simultaneous uploads)
   app.post(
     '/api/pipeline/batch/start',
-    express.json({ limit: '15mb' }),
+    jsonLarge,
     (req: Request, res: Response) => {
       const rawItems = req.body?.items;
       if (
@@ -1620,7 +1848,7 @@ async function startServer() {
     res.json({ ok: true, batch });
   });
 
-  app.post('/api/pipeline/batch/:batchId/cancel', (req: Request, res: Response) => {
+  app.post('/api/pipeline/batch/:batchId/cancel', jsonSmall, (req: Request, res: Response) => {
     const batchId = String(req.params.batchId || '').trim();
     if (!/^[a-f0-9]{10,40}$/i.test(batchId)) {
       res.status(400).json({ ok: false, error: 'Invalid batch ID.' });
@@ -1669,9 +1897,9 @@ async function startServer() {
 
   app.post(
     '/api/pipeline/local-download/start',
-    express.json({ limit: '15mb' }),
+    jsonLarge,
     (req: Request, res: Response) => {
-      const rawItems = req.body?.items;
+      const rawItems = req.body?.items ?? req.body?.works;
       if (
         !Array.isArray(rawItems) ||
         rawItems.length === 0 ||
@@ -2442,6 +2670,36 @@ async function startServer() {
     });
   });
 
+  // Consistent JSON error responses for malformed JSON or oversized payloads
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (!err || typeof err !== 'object') {
+      next(err);
+      return;
+    }
+    const statusErr = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status = statusErr.status ?? statusErr.statusCode;
+    if (status === 413 || statusErr.type === 'entity.too.large') {
+      res.status(413).json({
+        ok: false,
+        error: 'Request body exceeds the maximum allowed payload size for this endpoint.',
+      });
+      return;
+    }
+    if (status === 400 && statusErr.type === 'entity.parse.failed') {
+      res.status(400).json({
+        ok: false,
+        error: 'Malformed JSON request body.',
+      });
+      return;
+    }
+    next(err);
+  });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
   const httpServer = http.createServer(app);
   const isProd =
     process.env.NODE_ENV === 'production' ||
@@ -2561,7 +2819,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.MMH_SKIP_SERVER_LISTEN !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

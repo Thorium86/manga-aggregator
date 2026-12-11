@@ -4,12 +4,22 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  Flag,
+  GitFork,
   GitMerge,
   ImageOff,
   Loader2,
+  MoreHorizontal,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Upload,
 } from 'lucide-react';
-import type { ArtistSeriesGroup, CatalogBatchItemState } from '../types/api';
+import type {
+  ArtistSeriesGroup,
+  CatalogBatchItemState,
+  SeriesCurationState,
+} from '../types/api';
 import type { MissingInfoReport } from '../modules/pipeline/MissingInfoAuditor';
 import type { LoadAllItemStatus } from '../modules/pipeline/CatalogLoadAll';
 
@@ -27,6 +37,10 @@ export interface CatalogSeriesCardProps {
   chapterCount: number;
   uniqueLanguages: string[];
   hasCompilation00: boolean;
+  isProbableCompleteEdition?: boolean;
+  curationState?: SeriesCurationState;
+  isDoneStale?: boolean;
+  curationNote?: string;
   isEdited: boolean;
   loadStatus?: LoadAllItemStatus;
   missingReport?: MissingInfoReport;
@@ -42,6 +56,10 @@ export interface CatalogSeriesCardProps {
   onCoverMergeClick: (series: ArtistSeriesGroup) => void;
   onToggleExclude: (series: ArtistSeriesGroup) => void;
   onEnterViewport?: (series: ArtistSeriesGroup) => void;
+  onSelectSimilar?: (series: ArtistSeriesGroup) => void;
+  onSelectSameBaseTitle?: (series: ArtistSeriesGroup) => void;
+  onRequestUnmerge?: (series: ArtistSeriesGroup) => void;
+  onDragMergeDrop?: (sourceSeriesId: string, targetSeriesId: string) => void;
 }
 
 function CardBatchBadge({ item }: { item: CatalogBatchItemState }) {
@@ -97,6 +115,10 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
   chapterCount,
   uniqueLanguages,
   hasCompilation00,
+  isProbableCompleteEdition = false,
+  curationState = 'todo',
+  isDoneStale = false,
+  curationNote,
   isEdited,
   loadStatus,
   missingReport,
@@ -112,8 +134,14 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
   onCoverMergeClick,
   onToggleExclude,
   onEnterViewport,
+  onSelectSimilar,
+  onSelectSameBaseTitle,
+  onRequestUnmerge,
+  onDragMergeDrop,
 }: CatalogSeriesCardProps) {
   const [coverBroken, setCoverBroken] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const cardRef = useRef<HTMLElement | null>(null);
   const notifiedViewportRef = useRef(false);
 
@@ -149,10 +177,42 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
     return () => observer.disconnect();
   }, [onEnterViewport, series, loadStatus]);
 
+  const canUnmerge = Boolean(onRequestUnmerge && (series.isManualGroup || series.chapters.length > 1));
+
   return (
     <article
       ref={cardRef}
-      onClick={() => onSelect(series)}
+      data-series-id={series.id}
+      draggable={Boolean(onDragMergeDrop)}
+      onDragStart={(e) => {
+        if (!onDragMergeDrop) return;
+        e.dataTransfer.setData('text/x-series-id', series.id);
+        e.dataTransfer.effectAllowed = 'move';
+      }}
+      onDragOver={(e) => {
+        if (!onDragMergeDrop) return;
+        if (e.dataTransfer.types.includes('text/x-series-id')) {
+          e.preventDefault();
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        setDragOver(false);
+        if (!onDragMergeDrop) return;
+        const sourceId = e.dataTransfer.getData('text/x-series-id');
+        if (sourceId && sourceId !== series.id) {
+          e.preventDefault();
+          onDragMergeDrop(sourceId, series.id);
+        }
+      }}
+      onClick={() => {
+        if (menuOpen) {
+          setMenuOpen(false);
+          return;
+        }
+        onSelect(series);
+      }}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
@@ -161,12 +221,14 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
           onSelect(series);
         }
       }}
-      className={`group flex flex-col h-full bg-white dark:bg-[#12151E] border rounded-lg overflow-hidden transition-colors cursor-pointer ${
-        isMergeSelected || isBatchSelected || isActive
-          ? 'border-[#2563EB] dark:border-[#3B82F6] ring-1 ring-[#2563EB]/40'
-          : isExcluded
-            ? 'border-rose-300/80 dark:border-rose-900/60 bg-slate-50/70 dark:bg-[#10131B]'
-            : 'border-slate-200 dark:border-[#242938] hover:border-slate-300 dark:hover:border-[#343C52]'
+      className={`group relative flex flex-col h-full bg-white dark:bg-[#12151E] border rounded-lg overflow-hidden transition-colors cursor-pointer ${
+        dragOver
+          ? 'border-[#2563EB] ring-2 ring-[#2563EB]/60 bg-blue-50/40 dark:bg-blue-950/30'
+          : isMergeSelected || isBatchSelected || isActive
+            ? 'border-[#2563EB] dark:border-[#3B82F6] ring-1 ring-[#2563EB]/40'
+            : isExcluded
+              ? 'border-rose-300/80 dark:border-rose-900/60 bg-slate-50/70 dark:bg-[#10131B]'
+              : 'border-slate-200 dark:border-[#242938] hover:border-slate-300 dark:hover:border-[#343C52]'
       }`}
     >
       <div className="relative aspect-[3/4] bg-slate-100 dark:bg-[#0D1017] overflow-hidden">
@@ -217,6 +279,30 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
 
         <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
           {batchItem && <CardBatchBadge item={batchItem} />}
+          {curationState === 'done' && !isDoneStale && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#16A34A]/95 text-white rounded whitespace-nowrap">
+              <ShieldCheck className="w-2.5 h-2.5" />
+              <span>Done</span>
+            </span>
+          )}
+          {curationState === 'done' && isDoneStale && (
+            <span
+              title="Changed since verified — open drawer to re-verify"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#D97706]/95 text-white rounded whitespace-nowrap"
+            >
+              <ShieldAlert className="w-2.5 h-2.5" />
+              <span>Changed</span>
+            </span>
+          )}
+          {curationState === 'needs_attention' && (
+            <span
+              title={curationNote || 'Flagged as Needs attention'}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#D97706]/95 text-white rounded whitespace-nowrap"
+            >
+              <Flag className="w-2.5 h-2.5" />
+              <span>Flagged</span>
+            </span>
+          )}
           {badge.state === 'uploaded' && badge.mangaId !== undefined && (
             <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-600/95 text-white rounded tabular-nums">
               Uploaded #{badge.mangaId}
@@ -232,12 +318,77 @@ export const CatalogSeriesCard = React.memo(function CatalogSeriesCard({
               {chapterCount} ch · {uniqueLanguages.join('/')}
             </span>
           )}
-          {hasCompilation00 && (
+          {(hasCompilation00 || isProbableCompleteEdition) && (
             <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-purple-700/95 text-white rounded tabular-nums">
-              00 · Complete
+              {hasCompilation00 ? '00 · Complete' : 'Probable Complete'}
             </span>
           )}
         </div>
+
+        {/* Top-left Quick Actions Menu (Select Similar, Same Base Title, Unmerge) */}
+        {(onSelectSimilar || onSelectSameBaseTitle || canUnmerge) &&
+          !mergeSelectMode &&
+          !batchSelectMode && (
+            <div className="absolute top-2 left-2 z-20">
+              <button
+                type="button"
+                aria-label={`More actions for ${displayTitle}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMenuOpen((prev) => !prev);
+                }}
+                className="w-6 h-6 inline-flex items-center justify-center rounded bg-slate-950/75 hover:bg-slate-900 text-slate-100 border border-white/20 opacity-85 group-hover:opacity-100 cursor-pointer"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+              {menuOpen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="mt-1 w-44 rounded-lg border border-slate-200 dark:border-[#2A3042] bg-white dark:bg-[#151924] shadow-xl py-1 text-xs z-30"
+                >
+                  {onSelectSimilar && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSelectSimilar(series);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>Select similar</span>
+                    </button>
+                  )}
+                  {onSelectSameBaseTitle && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSelectSameBaseTitle(series);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
+                    >
+                      <GitMerge className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>Select same base title</span>
+                    </button>
+                  )}
+                  {canUnmerge && onRequestUnmerge && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onRequestUnmerge(series);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-[#D97706] dark:text-[#FBBF24] hover:bg-amber-50 dark:hover:bg-amber-950/30 cursor-pointer"
+                    >
+                      <GitFork className="w-3.5 h-3.5" />
+                      <span>Unmerge series…</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
         {/* On-Cover Merge Icon Button */}
         <button

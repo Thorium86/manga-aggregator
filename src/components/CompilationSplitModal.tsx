@@ -4,8 +4,10 @@ import {
   Archive,
   CheckCircle2,
   FolderTree,
+  Image as ImageIcon,
   Layers,
   Loader2,
+  Minus,
   Plus,
   RotateCcw,
   Scissors,
@@ -16,8 +18,11 @@ import {
 import type {
   AcquisitionSourceType,
   InspectSplitResponse,
+  PipelineChapterDraft,
+  SplitPageThumbnailItem,
   SplitProposalItem,
   SplitProposalMethod,
+  SplitThumbnailsResponse,
 } from '../types/api';
 import {
   buildNextSplitProposal,
@@ -41,12 +46,24 @@ export interface CompilationSplitTarget {
   /** Pre-loaded ranges when re-editing an existing split from Chapter Splits & Backups */
   initialProposals?: SplitProposalItem[];
   isEditingExistingSplit?: boolean;
+  /** Existing standalone chapters in this series used for post-split dedup choice */
+  existingStandaloneChapters?: PipelineChapterDraft[];
+}
+
+export interface SplitDedupChoiceMap {
+  /** chapterNumber -> 'split' | 'standalone' */
+  [chapterNumber: string]: 'split' | 'standalone';
 }
 
 interface CompilationSplitModalProps {
   target: CompilationSplitTarget | null;
   onClose: () => void;
-  onApproveSplit: (proposals: SplitProposalItem[], inspection: InspectSplitResponse) => void;
+  onApproveSplit: (
+    proposals: SplitProposalItem[],
+    inspection: InspectSplitResponse,
+    dedupChoices?: SplitDedupChoiceMap
+  ) => void;
+  onMarkIntentionalCompilation?: () => void;
 }
 
 const METHOD_META: Record<
@@ -170,6 +187,7 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   target,
   onClose,
   onApproveSplit,
+  onMarkIntentionalCompilation,
 }) => {
   const [loading, setLoading] = useState(false);
   const [probeNotice, setProbeNotice] = useState<string | null>(null);
@@ -177,6 +195,11 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   const [editableRows, setEditableRows] = useState<EditableSplitRow[]>([]);
   const [manualTotalPagesInput, setManualTotalPagesInput] = useState<string>('');
   const [splitDeniedReasons, setSplitDeniedReasons] = useState<string[] | null>(null);
+  const [thumbsByPage, setThumbsByPage] = useState<Record<number, SplitPageThumbnailItem>>({});
+  const [loadingThumbs, setLoadingThumbs] = useState(false);
+  const [thumbError, setThumbError] = useState<string | null>(null);
+  const [showDedupStep, setShowDedupStep] = useState(false);
+  const [dedupChoices, setDedupChoices] = useState<SplitDedupChoiceMap>({});
 
   const setRowsFromProposals = (proposals: SplitProposalItem[]) => {
     setEditableRows(proposals.map(proposalToEditableRow));
@@ -190,6 +213,10 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
       setProbeNotice(null);
       setManualTotalPagesInput('');
       setSplitDeniedReasons(null);
+      setThumbsByPage({});
+      setThumbError(null);
+      setShowDedupStep(false);
+      setDedupChoices({});
       return;
     }
 
@@ -348,6 +375,84 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   const allErrors = validation.errors;
   const methodMeta = inspection ? METHOD_META[inspection.method] : null;
 
+  // Detect collisions between split proposals and existing standalone chapters
+  const standaloneConflicts = (target.existingStandaloneChapters ?? [])
+    .filter((ex) => {
+      const exNum = (ex.chapterNumber || '').trim();
+      return (
+        exNum &&
+        exNum !== '00' &&
+        parsedProposals.some((p) => p.chapterNumber.trim() === exNum)
+      );
+    })
+    .map((ex) => ({
+      chapterNumber: ex.chapterNumber.trim(),
+      existing: ex,
+      split: parsedProposals.find((p) => p.chapterNumber.trim() === ex.chapterNumber.trim())!,
+    }));
+
+  const nudgeBoundary = (rowIdx: number, delta: number) => {
+    if (rowIdx < 0 || rowIdx >= editableRows.length - 1) return;
+    setSplitDeniedReasons(null);
+    setEditableRows((prev) => {
+      const curr = editableRowToProposal(prev[rowIdx]);
+      const next = editableRowToProposal(prev[rowIdx + 1]);
+      if (!Number.isInteger(curr.endPage) || !Number.isInteger(next.startPage)) return prev;
+      const newEnd = curr.endPage + delta;
+      if (newEnd < curr.startPage || newEnd >= next.endPage) return prev;
+      return prev.map((row, idx) => {
+        if (idx === rowIdx) return { ...row, endPageInput: String(newEnd) };
+        if (idx === rowIdx + 1) return { ...row, startPageInput: String(newEnd + 1) };
+        return row;
+      });
+    });
+  };
+
+  const fetchCutPointThumbnails = async () => {
+    if (!target.cbzToken && !target.sourceUrl) return;
+    const pagesToFetch: number[] = [];
+    for (let i = 0; i < parsedProposals.length - 1; i += 1) {
+      const endP = parsedProposals[i].endPage;
+      const nextStartP = parsedProposals[i + 1].startPage;
+      if (Number.isInteger(endP) && endP >= 1 && !thumbsByPage[endP]) pagesToFetch.push(endP);
+      if (Number.isInteger(nextStartP) && nextStartP >= 1 && !thumbsByPage[nextStartP]) {
+        pagesToFetch.push(nextStartP);
+      }
+    }
+    const uniquePages = Array.from(new Set(pagesToFetch)).slice(0, 12);
+    if (uniquePages.length === 0) return;
+
+    setLoadingThumbs(true);
+    setThumbError(null);
+    try {
+      const res = await fetch('/api/pipeline/split-thumbnails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cbzToken: target.cbzToken,
+          sourceUrl: target.sourceUrl,
+          pageNumbers: uniquePages,
+        }),
+      });
+      const data = (await res.json()) as SplitThumbnailsResponse;
+      if (!res.ok || !data.ok) {
+        setThumbError(data.error || 'Unable to load cut-point page thumbnails.');
+      } else {
+        setThumbsByPage((prev) => {
+          const next = { ...prev };
+          for (const item of data.thumbnails) {
+            next[item.pageNumber] = item;
+          }
+          return next;
+        });
+      }
+    } catch (err) {
+      setThumbError(err instanceof Error ? err.message : 'Unable to fetch page thumbnails.');
+    } finally {
+      setLoadingThumbs(false);
+    }
+  };
+
   const handleAttemptApprove = () => {
     if (loading || !inspection) return;
     if (allErrors.length > 0) {
@@ -355,10 +460,20 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
       return;
     }
     setSplitDeniedReasons(null);
-    onApproveSplit(parsedProposals, {
-      ...inspection,
-      totalPages,
-    });
+    if (standaloneConflicts.length > 0 && !showDedupStep) {
+      const initialChoices: SplitDedupChoiceMap = {};
+      for (const c of standaloneConflicts) {
+        initialChoices[c.chapterNumber] = 'split';
+      }
+      setDedupChoices(initialChoices);
+      setShowDedupStep(true);
+      return;
+    }
+    onApproveSplit(
+      parsedProposals,
+      { ...inspection, totalPages },
+      standaloneConflicts.length > 0 ? dedupChoices : undefined
+    );
   };
 
   return (
@@ -646,6 +761,188 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                 </span>
               </div>
 
+              {/* On-Demand Cut-Point Page Thumbnails + ±Page Nudges */}
+              {editableRows.length >= 2 && (target.cbzToken || target.sourceUrl) && (
+                <div className="rounded-lg border border-slate-200 dark:border-[#242938] bg-slate-50/70 dark:bg-[#0D1017] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
+                      <ImageIcon className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
+                      <span>Cut-Point Visual Previews &amp; ±Page Nudges</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingThumbs}
+                      onClick={() => void fetchCutPointThumbnails()}
+                      className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
+                    >
+                      {loadingThumbs ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ImageIcon className="w-3 h-3" />
+                      )}
+                      <span>
+                        {loadingThumbs
+                          ? 'Loading boundary pages…'
+                          : target.cbzToken
+                            ? 'Load Local CBZ Cut Previews'
+                            : 'Load Cut-Point Thumbnails'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {thumbError && (
+                    <p className="text-[11px] text-[#DC2626] dark:text-[#FCA5A5]">{thumbError}</p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {parsedProposals.slice(0, -1).map((prop, idx) => {
+                      const nextProp = parsedProposals[idx + 1];
+                      const leftThumb = thumbsByPage[prop.endPage];
+                      const rightThumb = thumbsByPage[nextProp.startPage];
+                      return (
+                        <div
+                          key={`cut-${idx}`}
+                          className="rounded border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] p-2.5 space-y-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                              Ch.{prop.chapterNumber} end p.{prop.endPage} | Ch.{nextProp.chapterNumber} start p.{nextProp.startPage}
+                            </span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => nudgeBoundary(idx, -5)}
+                                className="h-5 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] font-mono text-[10px] cursor-pointer"
+                              >
+                                -5
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => nudgeBoundary(idx, -1)}
+                                className="h-5 w-5 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer"
+                                title="Nudge cut -1 page"
+                              >
+                                <Minus className="w-2.5 h-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => nudgeBoundary(idx, 1)}
+                                className="h-5 w-5 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer"
+                                title="Nudge cut +1 page"
+                              >
+                                <Plus className="w-2.5 h-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => nudgeBoundary(idx, 5)}
+                                className="h-5 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] font-mono text-[10px] cursor-pointer"
+                              >
+                                +5
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            {[
+                              { label: `End p.${prop.endPage}`, thumb: leftThumb },
+                              { label: `Start p.${nextProp.startPage}`, thumb: rightThumb },
+                            ].map((slot) => (
+                              <div
+                                key={slot.label}
+                                className="rounded border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0B0D12] overflow-hidden"
+                              >
+                                <div className="aspect-[3/4] flex items-center justify-center overflow-hidden">
+                                  {slot.thumb?.dataUrl ? (
+                                    <img
+                                      src={slot.thumb.dataUrl}
+                                      alt={slot.label}
+                                      className="w-full h-full object-contain"
+                                    />
+                                  ) : (
+                                    <span className="text-[10px] text-slate-400 px-2 text-center">
+                                      {slot.thumb?.error || 'Click Load Previews'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="px-1.5 py-0.5 text-[10px] font-mono text-center bg-slate-50 dark:bg-[#151924] text-slate-600 dark:text-slate-300 tabular-nums">
+                                  {slot.label}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Post-Split Standalone Deduplication Chooser */}
+              {showDedupStep && standaloneConflicts.length > 0 && (
+                <div className="rounded-lg border-2 border-[#2563EB] bg-blue-50/70 dark:bg-blue-950/25 p-3.5 space-y-2.5 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-[#F1F5F9]">
+                      Choose Between Split Pieces &amp; Existing Standalone Chapters
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                      {standaloneConflicts.length} split chapter number
+                      {standaloneConflicts.length === 1 ? '' : 's'} already exist as standalone
+                      chapters in this series. Pick which copy to keep for each so you don’t create
+                      duplicates:
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    {standaloneConflicts.map((c) => {
+                      const picked = dedupChoices[c.chapterNumber] ?? 'split';
+                      return (
+                        <div
+                          key={c.chapterNumber}
+                          className="px-2.5 py-2 rounded border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-[#12151E] flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            Ch. {c.chapterNumber}
+                          </span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDedupChoices((prev) => ({
+                                  ...prev,
+                                  [c.chapterNumber]: 'split',
+                                }))
+                              }
+                              className={`h-7 px-2.5 rounded text-[11px] font-medium border cursor-pointer ${
+                                picked === 'split'
+                                  ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                                  : 'border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              Keep Split Piece ({c.split.pageCount}p)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDedupChoices((prev) => ({
+                                  ...prev,
+                                  [c.chapterNumber]: 'standalone',
+                                }))
+                              }
+                              className={`h-7 px-2.5 rounded text-[11px] font-medium border cursor-pointer ${
+                                picked === 'standalone'
+                                  ? 'bg-[#16A34A] border-[#16A34A] text-white'
+                                  : 'border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              Keep Existing Standalone
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {allErrors.length > 0 && !splitDeniedReasons && (
                 <div
                   role="alert"
@@ -675,14 +972,25 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-t border-slate-200 dark:border-[#242938] bg-slate-50/80 dark:bg-[#0E1119]">
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-9 px-3.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            Cancel
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-[#242938] bg-slate-50/80 dark:bg-[#0E1119]">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 px-3.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Cancel
+            </button>
+            {onMarkIntentionalCompilation && (
+              <button
+                type="button"
+                onClick={onMarkIntentionalCompilation}
+                className="h-9 px-3 rounded-md text-xs font-medium border border-purple-300 dark:border-purple-800/70 bg-purple-50 dark:bg-purple-950/30 text-purple-800 dark:text-purple-200 hover:bg-purple-100 dark:hover:bg-purple-950/50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Keep Unsplit (Intentional)
+              </button>
+            )}
+          </div>
 
           <button
             type="button"
@@ -700,9 +1008,11 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
               <CheckCircle2 className="w-3.5 h-3.5" />
             )}
             <span>
-              {target.isEditingExistingSplit
-                ? `Update Split (${editableRows.length} Chapter${editableRows.length === 1 ? '' : 's'})`
-                : `Create ${editableRows.length} Split Chapter${editableRows.length === 1 ? '' : 's'}`}
+              {showDedupStep
+                ? 'Apply Split & Dedup Choices'
+                : target.isEditingExistingSplit
+                  ? `Update Split (${editableRows.length} Chapter${editableRows.length === 1 ? '' : 's'})`
+                  : `Create ${editableRows.length} Split Chapter${editableRows.length === 1 ? '' : 's'}`}
             </span>
           </button>
         </div>

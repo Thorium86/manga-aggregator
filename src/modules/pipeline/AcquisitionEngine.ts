@@ -9,8 +9,10 @@ import type {
   AcquisitionSegmentDraft,
   AcquisitionSourceType,
   InspectSplitResponse,
+  SplitPageThumbnailItem,
   SplitProposalItem,
   SplitProposalMethod,
+  SplitThumbnailsResponse,
   StagedCbzChapterInfo,
 } from './types.ts';
 
@@ -877,6 +879,151 @@ export class AcquisitionEngine {
       proposals,
       notes,
       exceedsStandardCap: totalPages > MAX_PAGES_PER_CHAPTER,
+    };
+  }
+
+  /**
+   * Fetches on-demand page thumbnails for specific 1-based page numbers around
+   * suggested complete-edition split boundaries (local staged CBZ or SSRF-guarded remote gallery).
+   */
+  public async fetchSplitPageThumbnails(params: {
+    cbzToken?: string;
+    sourceUrl?: string;
+    pageNumbers: number[];
+    signal?: AbortSignal;
+  }): Promise<SplitThumbnailsResponse> {
+    const MAX_PREVIEW_PAGES = 12;
+    const MAX_THUMB_BYTES = 4 * 1024 * 1024;
+    const requestedPages = Array.from(
+      new Set(
+        params.pageNumbers
+          .map((n) => Math.floor(Number(n)))
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= MAX_CH00_PAGES)
+      )
+    )
+      .sort((a, b) => a - b)
+      .slice(0, MAX_PREVIEW_PAGES);
+
+    if (requestedPages.length === 0) {
+      return {
+        ok: false,
+        thumbnails: [],
+        error: 'Provide at least one valid 1-based page number.',
+      };
+    }
+
+    // 1. Local staged CBZ extraction (fast, offline)
+    if (params.cbzToken) {
+      this.pruneExpiredCbz();
+      const rec = this.stagedCbzs.get(params.cbzToken);
+      if (!rec) {
+        return {
+          ok: false,
+          sourceType: 'local-cbz',
+          thumbnails: [],
+          error: 'Staged CBZ archive expired. Re-upload the archive to preview pages.',
+        };
+      }
+      const flatPaths = rec.chapters.flatMap((c) => c.imagePaths);
+      const wantedPathByPage = new Map<number, string>();
+      for (const pageNum of requestedPages) {
+        const idx = pageNum - 1;
+        if (idx >= 0 && idx < flatPaths.length) {
+          wantedPathByPage.set(pageNum, flatPaths[idx]);
+        }
+      }
+      const extracted = await this.readSelectedZipImages(
+        rec.buffer,
+        new Set(wantedPathByPage.values())
+      );
+
+      const thumbnails: SplitPageThumbnailItem[] = requestedPages.map((pageNum) => {
+        const p = wantedPathByPage.get(pageNum);
+        if (!p) {
+          return { pageNumber: pageNum, error: 'Page out of bounds' };
+        }
+        const buf = extracted.get(p);
+        if (!buf || buf.length === 0) {
+          return { pageNumber: pageNum, error: 'Unable to read page image' };
+        }
+        if (buf.length > MAX_THUMB_BYTES) {
+          return { pageNumber: pageNum, error: 'Image exceeds 4 MB preview cap' };
+        }
+        const extMatch = p.match(/\.([a-z0-9]+)$/i);
+        const ext = extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
+        const mime = extToMime(ext);
+        return {
+          pageNumber: pageNum,
+          dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+        };
+      });
+
+      return {
+        ok: true,
+        sourceType: 'local-cbz',
+        totalPages: flatPaths.length,
+        thumbnails,
+      };
+    }
+
+    // 2. Remote SSRF-guarded gallery page fetch
+    if (!params.sourceUrl || !isAllowedAcquisitionUrl(params.sourceUrl)) {
+      return {
+        ok: false,
+        thumbnails: [],
+        error: 'Provide a staged cbzToken or a trusted remote gallery sourceUrl.',
+      };
+    }
+
+    const parsed = parseAcquisitionInput(params.sourceUrl);
+    if (!parsed) {
+      return {
+        ok: false,
+        thumbnails: [],
+        error: 'Unsupported remote gallery URL for split previews.',
+      };
+    }
+
+    const thumbnails: SplitPageThumbnailItem[] = [];
+    for (const pageNum of requestedPages) {
+      if (params.signal?.aborted) break;
+      try {
+        const seg: AcquisitionSegmentDraft = {
+          id: `preview-${pageNum}`,
+          sourceType: parsed.sourceType,
+          sourceId: parsed.sourceId,
+          sourceUrl: parsed.canonicalUrl,
+          pageRange: { startPage: pageNum, endPage: pageNum },
+          title: `Page ${pageNum}`,
+          probeStatus: 'ready',
+        };
+        const pages = await this.acquireSegmentPages(seg, {
+          signal: params.signal,
+          isCompilationCh00: true,
+        });
+        const img = pages[0];
+        if (!img || !img.bytes.length) {
+          thumbnails.push({ pageNumber: pageNum, error: 'Page not returned' });
+        } else if (img.bytes.length > MAX_THUMB_BYTES) {
+          thumbnails.push({ pageNumber: pageNum, error: 'Page image exceeds 4 MB preview cap' });
+        } else {
+          thumbnails.push({
+            pageNumber: pageNum,
+            dataUrl: `data:${img.mimeType};base64,${img.bytes.toString('base64')}`,
+          });
+        }
+      } catch (err) {
+        thumbnails.push({
+          pageNumber: pageNum,
+          error: err instanceof Error ? err.message : 'Preview unavailable',
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      sourceType: parsed.sourceType,
+      thumbnails,
     };
   }
 

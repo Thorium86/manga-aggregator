@@ -19,11 +19,17 @@ import {
   type BorderlineLinkDecision,
 } from '../types/api';
 
+import {
+  computeTitleDiffTokens,
+} from '../modules/pipeline/CurationWorkflowEngine';
+
 interface BorderlineLinksReviewPanelProps {
   candidates: BorderlineLinkCandidate[];
   seriesGroups: ArtistSeriesGroup[];
   entriesById: Map<string, ArtistCatalogEntry>;
   onDecide: (candidate: BorderlineLinkCandidate, decision: BorderlineLinkDecision) => void;
+  onBulkAcceptAbove?: (minScore: number) => void;
+  onBulkReject?: (candidatesToReject: BorderlineLinkCandidate[]) => void;
   onMoveChapterToSeries?: (entryId: string, sourceSeriesId: string, targetSeriesId: string) => void;
   onMergeWholeSeries?: (
     leftSeriesId: string,
@@ -308,6 +314,8 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
   seriesGroups,
   entriesById,
   onDecide,
+  onBulkAcceptAbove,
+  onBulkReject,
   onMoveChapterToSeries,
   onMergeWholeSeries,
   onOpenInMergeWindow,
@@ -315,17 +323,28 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
   onClose,
 }) => {
   const [filterMode, setFilterMode] = useState<'pending' | 'all'>('pending');
+  const [bulkThresholdPct, setBulkThresholdPct] = useState<number>(80);
 
-  const pendingCount = useMemo(
-    () => candidates.filter((c) => c.status === 'pending').length,
+  const rankedCandidates = useMemo(
+    () => [...candidates].sort((a, b) => b.score - a.score),
     [candidates]
   );
 
+  const pendingCandidates = useMemo(
+    () => rankedCandidates.filter((c) => c.status === 'pending'),
+    [rankedCandidates]
+  );
+  const pendingCount = pendingCandidates.length;
+
+  const eligibleForBulkAccept = useMemo(
+    () => pendingCandidates.filter((c) => Math.round(c.score * 100) >= bulkThresholdPct),
+    [pendingCandidates, bulkThresholdPct]
+  );
+
   const visibleCandidates = useMemo(() => {
-    if (filterMode === 'all') return candidates;
-    const pending = candidates.filter((c) => c.status === 'pending');
-    return pending.length > 0 ? pending : candidates;
-  }, [candidates, filterMode]);
+    if (filterMode === 'all') return rankedCandidates;
+    return pendingCandidates.length > 0 ? pendingCandidates : rankedCandidates;
+  }, [rankedCandidates, pendingCandidates, filterMode]);
 
   const seriesByEntryId = useMemo(() => {
     const map = new Map<string, ArtistSeriesGroup>();
@@ -341,70 +360,119 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
 
   return (
     <section
-      aria-label="Borderline links review queue"
+      aria-label="Ranked merge suggestions inbox"
       className="bg-white dark:bg-[#11141D] border border-amber-300/80 dark:border-amber-800/60 rounded-lg overflow-hidden"
     >
-      {/* Header */}
-      <div className="px-3.5 py-2.5 bg-amber-50/70 dark:bg-amber-950/25 border-b border-amber-200/80 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#FBBF24] shrink-0" />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
-                Borderline Links Review Queue
-              </h3>
-              <span className="font-mono text-[11px] font-semibold text-[#B45309] dark:text-[#FBBF24] tabular-nums">
-                {pendingCount} pending · {candidates.length} total
-              </span>
+      {/* Header + Bulk Accept / Reject Controls */}
+      <div className="px-3.5 py-2.5 bg-amber-50/70 dark:bg-amber-950/25 border-b border-amber-200/80 dark:border-amber-900/40 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#FBBF24] shrink-0" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
+                  Merge Suggestions Inbox
+                </h3>
+                <span className="font-mono text-[11px] font-semibold text-[#B45309] dark:text-[#FBBF24] tabular-nums">
+                  {pendingCount} pending · {candidates.length} ranked
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                Ranked side-by-side by score with title diffs, shared tags, page counts, chapter
+                moves, and bulk accept/reject.
+              </p>
             </div>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">
-              Inspect series chapters and source links, move individual chapters between series, or merge whole series together.
-            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="inline-flex rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#0B0D12] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setFilterMode('pending')}
+                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
+                  filterMode === 'pending'
+                    ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Pending ({pendingCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
+                  filterMode === 'all'
+                    ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                All ({candidates.length})
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close merge suggestions inbox"
+              className="h-7 w-7 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="inline-flex rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#0B0D12] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setFilterMode('pending')}
-              className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
-                filterMode === 'pending'
-                  ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              Pending ({pendingCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilterMode('all')}
-              className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
-                filterMode === 'all'
-                  ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              All ({candidates.length})
-            </button>
+        {/* Threshold Bulk Accept & Bulk Reject Bar */}
+        {pendingCount > 0 && (onBulkAcceptAbove || onBulkReject) && (
+          <div className="pt-2 border-t border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                <span>Threshold ≥ {bulkThresholdPct}%</span>
+                <input
+                  type="range"
+                  min={50}
+                  max={98}
+                  step={2}
+                  value={bulkThresholdPct}
+                  onChange={(e) => setBulkThresholdPct(Number(e.target.value))}
+                  className="w-24 accent-[#2563EB]"
+                />
+              </label>
+              {onBulkAcceptAbove && (
+                <button
+                  type="button"
+                  disabled={eligibleForBulkAccept.length === 0}
+                  onClick={() => onBulkAcceptAbove(bulkThresholdPct / 100)}
+                  className="h-7 px-2.5 inline-flex items-center gap-1 rounded bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-40 text-white text-[11px] font-semibold cursor-pointer tabular-nums whitespace-nowrap"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>
+                    Accept all ≥ {bulkThresholdPct}% ({eligibleForBulkAccept.length})
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {onBulkReject && (
+              <button
+                type="button"
+                onClick={() => onBulkReject(pendingCandidates)}
+                className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E2330] text-[11px] font-medium cursor-pointer tabular-nums whitespace-nowrap"
+              >
+                <Split className="w-3 h-3" />
+                <span>Reject all pending ({pendingCount})</span>
+              </button>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close borderline links review queue"
-            className="h-7 w-7 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        )}
       </div>
 
       {/* Candidate List */}
-      <div className="divide-y divide-slate-200/80 dark:divide-[#1E2330] max-h-[560px] overflow-y-auto">
+      <div className="divide-y divide-slate-200/80 dark:divide-[#1E2330] max-h-[580px] overflow-y-auto">
         {visibleCandidates.map((cand) => {
           const scorePct = Math.round(cand.score * 100);
           const leftSeries = seriesByEntryId.get(cand.leftEntryId) ?? null;
           const rightSeries = seriesByEntryId.get(cand.rightEntryId) ?? null;
+          const leftEntry = entriesById.get(cand.leftEntryId);
+          const rightEntry = entriesById.get(cand.rightEntryId);
           const isSameSeries = Boolean(leftSeries && rightSeries && leftSeries.id === rightSeries.id);
           const highlightIds = new Set([cand.leftEntryId, cand.rightEntryId]);
           const allowMergeWindow =
@@ -414,8 +482,22 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
             onMergeWholeSeries && leftSeries && rightSeries && leftSeries.id !== rightSeries.id
           );
 
+          // Side-by-side title diff, shared tags & page counts
+          const titleDiff = computeTitleDiffTokens(
+            leftSeries?.baseTitle || cand.leftTitle,
+            rightSeries?.baseTitle || cand.rightTitle
+          );
+          const leftTags = new Set(
+            (leftSeries?.mergedTags ?? leftEntry?.previewTags ?? []).map((t) => t.toLowerCase())
+          );
+          const sharedTags = (rightSeries?.mergedTags ?? rightEntry?.previewTags ?? []).filter(
+            (t) => leftTags.has(t.toLowerCase())
+          );
+          const leftPages = leftSeries?.totalPages ?? leftEntry?.pageCount;
+          const rightPages = rightSeries?.totalPages ?? rightEntry?.pageCount;
+
           return (
-            <div key={cand.id} className="p-3.5 space-y-3">
+            <div key={cand.id} className="p-3.5 space-y-2.5">
               {/* Top Evidence & Action Strip */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -429,10 +511,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                         : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
-                    · {isSameSeries ? 'Currently Merged in Same Series' : cand.actionTaken === 'auto-merged' ? 'Auto-Merged' : 'Currently Separate Series'}
+                    · {isSameSeries ? 'Same Series' : cand.actionTaken === 'auto-merged' ? 'Auto-Merged' : 'Separate Series'}
                   </span>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    · {cand.kind === 'same-work' ? 'Same Work' : 'Same Series'}
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    · {leftPages ? `${leftPages}p` : '?p'} vs {rightPages ? `${rightPages}p` : '?p'}
                   </span>
                   {cand.reasons.length > 0 && (
                     <span className="text-[11px] text-slate-600 dark:text-slate-400">
@@ -484,7 +566,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                     <button
                       type="button"
                       onClick={() => onOpenInMergeWindow(cand)}
-                      title="Open both series in the Series Merge Studio"
+                      title="Open both series in the Docked Merge Studio"
                       className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer whitespace-nowrap"
                     >
                       <GitMerge className="w-3.5 h-3.5" />
@@ -494,12 +576,53 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                 </div>
               </div>
 
+              {/* Title Diff & Shared Tags Strip */}
+              <div className="px-2.5 py-1.5 rounded border border-slate-200/80 dark:border-[#1E2330] bg-slate-50/70 dark:bg-[#0D1017] space-y-1 text-[11px]">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+                  <div className="min-w-0 leading-snug">
+                    <span className="font-mono text-[10px] text-slate-400 mr-1.5">L:</span>
+                    {titleDiff.left.map((tok, i) => (
+                      <span
+                        key={i}
+                        className={
+                          tok.status === 'shared'
+                            ? 'text-slate-900 dark:text-slate-100 font-medium mr-1'
+                            : 'text-[#B45309] dark:text-[#FBBF24] bg-amber-100/70 dark:bg-amber-950/50 px-0.5 rounded mr-1'
+                        }
+                      >
+                        {tok.text}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="min-w-0 leading-snug">
+                    <span className="font-mono text-[10px] text-slate-400 mr-1.5">R:</span>
+                    {titleDiff.right.map((tok, i) => (
+                      <span
+                        key={i}
+                        className={
+                          tok.status === 'shared'
+                            ? 'text-slate-900 dark:text-slate-100 font-medium mr-1'
+                            : 'text-[#1D4ED8] dark:text-[#93C5FD] bg-blue-100/70 dark:bg-blue-950/50 px-0.5 rounded mr-1'
+                        }
+                      >
+                        {tok.text}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                {sharedTags.length > 0 && (
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Shared tags ({sharedTags.length}): {sharedTags.slice(0, 10).join(' · ')}
+                  </p>
+                )}
+              </div>
+
               {/* Series & Chapters Comparison */}
               {isSameSeries && leftSeries ? (
                 <SeriesColumn
                   side="left"
                   series={leftSeries}
-                  fallbackEntry={entriesById.get(cand.leftEntryId)}
+                  fallbackEntry={leftEntry}
                   fallbackTitle={cand.leftTitle}
                   fallbackEntryId={cand.leftEntryId}
                   fallbackCoverUrl={cand.leftCoverUrl}
@@ -512,7 +635,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   <SeriesColumn
                     side="left"
                     series={leftSeries}
-                    fallbackEntry={entriesById.get(cand.leftEntryId)}
+                    fallbackEntry={leftEntry}
                     fallbackTitle={cand.leftTitle}
                     fallbackEntryId={cand.leftEntryId}
                     fallbackCoverUrl={cand.leftCoverUrl}
@@ -524,7 +647,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   <SeriesColumn
                     side="right"
                     series={rightSeries}
-                    fallbackEntry={entriesById.get(cand.rightEntryId)}
+                    fallbackEntry={rightEntry}
                     fallbackTitle={cand.rightTitle}
                     fallbackEntryId={cand.rightEntryId}
                     fallbackCoverUrl={cand.rightCoverUrl}

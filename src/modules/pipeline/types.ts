@@ -66,6 +66,21 @@ export interface InspectSplitResponse {
   error?: string;
 }
 
+export interface SplitPageThumbnailItem {
+  pageNumber: number;
+  dataUrl?: string;
+  imageUrl?: string;
+  error?: string;
+}
+
+export interface SplitThumbnailsResponse {
+  ok: boolean;
+  sourceType?: AcquisitionSourceType;
+  totalPages?: number;
+  thumbnails: SplitPageThumbnailItem[];
+  error?: string;
+}
+
 export interface PipelineChapterDraft {
   id: string;
   chapterNumber: string;
@@ -73,6 +88,7 @@ export interface PipelineChapterDraft {
   title: string;
   language: string;
   scanlationGroup: string;
+  chapterType?: 'chapter' | 'volume' | 'extra' | 'complete';
   scanlatorSource?: ScanlatorSourceKind;
   scanlatorCandidates?: ScanlatorCandidate[];
   segments: AcquisitionSegmentDraft[];

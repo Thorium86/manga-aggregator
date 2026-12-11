@@ -18,21 +18,26 @@ import {
   DownloadCloud,
   ExternalLink,
   FolderDown,
+  GitFork,
   GitMerge,
   HardDrive,
+  History,
   ImageOff,
   Layers,
   LayoutGrid,
   List,
   Loader2,
   Play,
+  Redo2,
   RefreshCw,
   RotateCcw,
   ScanSearch,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Split,
   Trash2,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -41,6 +46,7 @@ import type {
   ArtistCatalogListing,
   ArtistCatalogResponse,
   ArtistCatalogStreamEvent,
+  ArtistQueueItem,
   ArtistSearchScope,
   ArtistSeriesGroup,
   ArtistSourcerSummary,
@@ -112,13 +118,28 @@ import { SeriesBundleStrip } from './SeriesBundleStrip';
 import {
   CompilationSplitModal,
   type CompilationSplitTarget,
+  type SplitDedupChoiceMap,
 } from './CompilationSplitModal';
 import { SeriesMergeWindowModal } from './SeriesMergeWindowModal';
 import { BorderlineLinksReviewPanel } from './BorderlineLinksReviewPanel';
+import { CurationHistoryPanel } from './CurationHistoryPanel';
+import { SeriesUnmergeDialog } from './SeriesUnmergeDialog';
+import { SeriesPreflightPanel } from './SeriesPreflightPanel';
+import {
+  PublishGateConfirmModal,
+  type PublishGateUnverifiedItem,
+} from './PublishGateConfirmModal';
+import { FindRelatedSeriesPanel } from './FindRelatedSeriesPanel';
+import { ChapterTableAndLanesPanel } from './ChapterTableAndLanesPanel';
+import {
+  ArtistQueueSidebar,
+  type ActiveArtistCompletionStats,
+} from './ArtistQueueSidebar';
 import {
   applyBorderlineLinkDecision,
   applyMergeWindowPlan,
   buildInitialMergeLanes,
+  buildMemberSetKey,
   moveChapterBetweenLanes,
   restoreDiscardedEntries,
   type MergeSeriesLane,
@@ -128,10 +149,31 @@ import {
   migrateSplitsAcrossMerge,
   type SeriesSplitSourceSnapshot,
 } from '../modules/pipeline/ChapterSplitManager';
+import {
+  applyClassificationRulesToChapters,
+  computeSeriesVerificationFingerprint,
+  computeUnmergeAction,
+  detectProbableCompleteEditions,
+  evaluateSeriesPreflight,
+  findSeriesWithSameBaseTitle,
+  findSimilarSeries,
+  resolveSeriesStatusRecord,
+  type ProbableCompleteEditionInfo,
+  type ResolvedSeriesStatus,
+  type SeriesPreflightReport,
+  type UnmergeMode,
+} from '../modules/pipeline/CurationWorkflowEngine';
 import type {
+  ArtistProgressRecord,
+  ArtistQueueState,
   BorderlineLinkCandidate,
   BorderlineLinkDecision,
+  ClassificationRule,
+  CurationBackupSummary,
+  CurationHistoryEntry,
   SeriesBundleItem,
+  SeriesCurationState,
+  SeriesStatusRecord,
   SplitProposalItem,
 } from '../types/api';
 import {
@@ -218,6 +260,27 @@ function normalizeTitleRecordKey(title: string): string {
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
+
+function normalizeArtistCurationKey(
+  name: string,
+  targetScope: ArtistSearchScope = 'artist'
+): string {
+  const clean = (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!clean) return 'global';
+  return `${targetScope}:${clean}`;
+}
+
+interface RedoHistoryEntry {
+  label: string;
+  overridesAfter: ChapterGroupingOverrides;
+  sessionEditsAfter?: Record<string, WorkbenchEditSnapshot>;
+  selectionAfter?: {
+    selectedSeriesId?: string | null;
+    selectedMergeSeriesIds?: string[];
+  };
+}
+
+const EMPTY_ARTIST_QUEUE: ArtistQueueState = { items: [], updatedAt: '' };
 
 function getEntryExcludeKey(entry: ArtistCatalogEntry): string {
   if (entry.identifiers.dlsiteId) return `dl:${entry.identifiers.dlsiteId.toUpperCase()}`;
@@ -863,13 +926,53 @@ export function ArtistCatalogView({
 
   // Slide-over MangaDot upload drawer & selection state
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'upload' | 'sources'>('upload');
+  const [drawerTab, setDrawerTab] = useState<'upload' | 'chapters' | 'sources'>('upload');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null);
   const [showChapterSplitPanel, setShowChapterSplitPanel] = useState(false);
   const [mergeSelectMode, setMergeSelectMode] = useState(false);
   const [selectedMergeSeriesIds, setSelectedMergeSeriesIds] = useState<string[]>([]);
   const [mergeWindowOpen, setMergeWindowOpen] = useState(false);
+
+  // Persistent curation workflow state: statuses, per-artist undo/redo history, rules, queue, backups
+  const [curationStatusFilter, setCurationStatusFilter] = useState<
+    'all' | SeriesCurationState | 'stale'
+  >('all');
+  const [seriesStatuses, setSeriesStatuses] = useState<Record<string, SeriesStatusRecord>>({});
+  const [artistHistoryByKey, setArtistHistoryByKey] = useState<
+    Record<string, CurationHistoryEntry[]>
+  >({});
+  const [redoStackByKey, setRedoStackByKey] = useState<Record<string, RedoHistoryEntry[]>>({});
+  const [classificationRules, setClassificationRules] = useState<ClassificationRule[]>([]);
+  const [artistQueue, setArtistQueue] = useState<ArtistQueueState>(EMPTY_ARTIST_QUEUE);
+  const [artistProgressByKey, setArtistProgressByKey] = useState<
+    Record<string, ArtistProgressRecord>
+  >({});
+  const [curationBackups, setCurationBackups] = useState<CurationBackupSummary[]>([]);
+  const [showHistoryPanel, setShowHistoryPanel] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [unmergeTargetSeries, setUnmergeTargetSeries] = useState<ArtistSeriesGroup | null>(null);
+  const [postMergeToast, setPostMergeToast] = useState<{
+    label: string;
+    historyEntryId: string;
+  } | null>(null);
+  const [publishGatePending, setPublishGatePending] = useState<{
+    targetIds: string[];
+    doneIds: string[];
+    unverifiedItems: PublishGateUnverifiedItem[];
+  } | null>(null);
+  const [prefetchedArtistName, setPrefetchedArtistName] = useState<string | null>(null);
+  const [prefetchingArtistName, setPrefetchingArtistName] = useState<string | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+
+  // Marquee box-select for grouped grid
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
 
   // Concurrent MangaDot batch upload state (default: 8 simultaneous works, 10 chapters/work)
   const [batchSelectMode, setBatchSelectMode] = useState(false);
@@ -1037,7 +1140,11 @@ export function ArtistCatalogView({
 
   const getSeriesChapters = (series: ArtistSeriesGroup): PipelineChapterDraft[] => {
     const key = getSeriesEditKey(series.id);
-    return hydratedChaptersByKey[key] ?? buildInitialChaptersForSeries(series);
+    const base = hydratedChaptersByKey[key] ?? buildInitialChaptersForSeries(series);
+    if (classificationRules.length === 0) return base;
+    const artistKey = normalizeArtistCurationKey(catalog?.query || queryInput, catalog?.scope ?? scope);
+    const applied = applyClassificationRulesToChapters(base, classificationRules, artistKey);
+    return applied.appliedCount > 0 ? applied.chapters : base;
   };
 
   const getEntryChapters = (entry: ArtistCatalogEntry): PipelineChapterDraft[] => {
@@ -1106,6 +1213,25 @@ export function ArtistCatalogView({
       ...prev,
       [editKey]: snapshot,
     }));
+    // Automatically move untouched 'todo' series to 'in_progress' on first edit
+    if (snapshot.isDirty && editKey.startsWith('series:')) {
+      const sid = editKey.slice('series:'.length);
+      const targetSeries = seriesGroups.find((g) => g.id === sid);
+      if (targetSeries) {
+        const memberIds = targetSeries.chapters.map((c) => c.entryId);
+        const memberKey = buildMemberSetKey(memberIds);
+        const existing = seriesStatuses[memberKey];
+        if (!existing || existing.status === 'todo') {
+          const nextRec: SeriesStatusRecord = {
+            memberIds,
+            status: 'in_progress',
+            updatedAt: new Date().toISOString(),
+          };
+          setSeriesStatuses((prev) => ({ ...prev, [memberKey]: nextRec }));
+          persistCurationPatch({ seriesStatuses: { [memberKey]: nextRec } });
+        }
+      }
+    }
   };
 
   const handleResetEntryEdits = (editKey: string) => {
@@ -1230,6 +1356,81 @@ export function ArtistCatalogView({
     target: CompilationSplitTarget;
   } | null>(null);
 
+  const refreshCurationBackups = useCallback(async () => {
+    try {
+      const res = await fetch('/api/curation/backups');
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; backups?: CurationBackupSummary[] };
+      if (data.ok && Array.isArray(data.backups)) {
+        setCurationBackups(data.backups);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const hydrateCurationState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/curation/state');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        registry?: {
+          seriesStatuses?: Record<string, SeriesStatusRecord>;
+          artistHistory?: Record<string, CurationHistoryEntry[]>;
+          classificationRules?: ClassificationRule[];
+          artistQueue?: ArtistQueueState;
+          artistProgress?: Record<string, ArtistProgressRecord>;
+        };
+        backups?: CurationBackupSummary[];
+      };
+      if (!data.ok || !data.registry) return;
+      const reg = data.registry;
+      if (reg.seriesStatuses) setSeriesStatuses(reg.seriesStatuses);
+      if (reg.artistHistory) setArtistHistoryByKey(reg.artistHistory);
+      if (Array.isArray(reg.classificationRules)) setClassificationRules(reg.classificationRules);
+      if (reg.artistQueue) setArtistQueue(reg.artistQueue);
+      if (reg.artistProgress) setArtistProgressByKey(reg.artistProgress);
+      if (Array.isArray(data.backups)) setCurationBackups(data.backups);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void hydrateCurationState();
+    void refreshCurationBackups();
+  }, [hydrateCurationState, refreshCurationBackups]);
+
+  const persistCurationPatch = useCallback(
+    (patch: {
+      artist?: string;
+      scope?: ArtistSearchScope;
+      artistKey?: string;
+      overrides?: ChapterGroupingOverrides;
+      scopedEntryIds?: string[];
+      seriesStatuses?: Record<string, SeriesStatusRecord>;
+      scopedStatusKeys?: string[];
+      historyForArtist?: CurationHistoryEntry[];
+      classificationRules?: ClassificationRule[];
+      artistQueue?: ArtistQueueState;
+      artistProgressEntry?: ArtistProgressRecord;
+    }) => {
+      fetch('/api/curation/state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+        .then((res) => {
+          if (res.ok) void refreshCurationBackups();
+        })
+        .catch(() => {
+          // Non-fatal if disk persistence fails
+        });
+    },
+    [refreshCurationBackups]
+  );
+
   const persistArtistOverridesToDisk = (
     artistQuery: string,
     nextOverrides: ChapterGroupingOverrides,
@@ -1238,16 +1439,11 @@ export function ArtistCatalogView({
     if (!artistQuery.trim()) return;
     const effectiveScope =
       scopedEntryIds ?? (catalog ? catalog.entries.map((entry) => entry.id) : undefined);
-    fetch('/api/artist/overrides', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        artist: artistQuery.trim(),
-        overrides: nextOverrides,
-        ...(effectiveScope && effectiveScope.length > 0 ? { scopedEntryIds: effectiveScope } : {}),
-      }),
-    }).catch(() => {
-      // Non-fatal if disk persistence fails
+    persistCurationPatch({
+      artist: artistQuery.trim(),
+      scope: catalog?.scope ?? scope,
+      overrides: nextOverrides,
+      ...(effectiveScope && effectiveScope.length > 0 ? { scopedEntryIds: effectiveScope } : {}),
     });
   };
 
@@ -1610,7 +1806,17 @@ export function ArtistCatalogView({
           ? payload.seriesGroups
           : groupEntriesIntoSeries(payload.entries, loadedDiskOverrides);
       if (initialGroups.length > 0) {
-        setSelectedSeriesId((prev) => prev ?? initialGroups[0].id);
+        const isResumingSameArtist =
+          artistQueue.activeArtistName &&
+          normalizeArtistCurationKey(artistQueue.activeArtistName) ===
+            normalizeArtistCurationKey(clean) &&
+          Boolean(artistQueue.lastSeriesKey);
+        const resumedGroup = isResumingSameArtist
+          ? initialGroups.find(
+              (g) => buildMemberSetKey(g.chapters.map((c) => c.entryId)) === artistQueue.lastSeriesKey
+            )
+          : undefined;
+        setSelectedSeriesId((prev) => prev ?? resumedGroup?.id ?? initialGroups[0].id);
       }
 
       const histEntry: ArtistHistoryEntry = {
@@ -2478,17 +2684,406 @@ export function ArtistCatalogView({
     return counts;
   }, [sessionEdits, catalog]);
 
-  const handleMergeEntryIds = (entryIdsToCombine: string[]) => {
+  const currentArtistKey = useMemo(
+    () => normalizeArtistCurationKey(catalog?.query || queryInput, catalog?.scope ?? scope),
+    [catalog?.query, catalog?.scope, queryInput, scope]
+  );
+
+  const currentArtistHistory = useMemo(
+    () => artistHistoryByKey[currentArtistKey] ?? [],
+    [artistHistoryByKey, currentArtistKey]
+  );
+
+  const currentRedoStack = useMemo(
+    () => redoStackByKey[currentArtistKey] ?? [],
+    [redoStackByKey, currentArtistKey]
+  );
+
+  /**
+   * Single choke point for all grouping & curation mutations:
+   * - Snapshots previous overrides, sessionEdits (including page splits), and selection into per-artist history (cap 50)
+   * - Clears redo stack on new commit
+   * - Migrates page splits across newly formed groups
+   * - Marks affected untouched series as 'in_progress'
+   * - Atomically persists overrides + history entry + statuses to server v3 store with rolling backups
+   * - Shows post-action undo toast bar for merge/split/unmerge feedback
+   */
+  const commitCuration = (
+    label: string,
+    producer: () => {
+      nextOverrides: ChapterGroupingOverrides;
+      affectedOldSeriesIds?: Set<string>;
+      affectedMemberIds?: string[];
+      scopedEntryIds?: string[];
+      clearHydratedSeriesIds?: string[];
+      restoredSessionEdits?: Record<string, WorkbenchEditSnapshot>;
+      nextSelectedSeriesId?: string | null;
+      mergedCount?: number;
+      targetTitle?: string;
+      showToast?: boolean;
+      resetMergeSelection?: boolean;
+    } | null
+  ) => {
+    if (!catalog) return null;
+    const result = producer();
+    if (!result) return null;
+
+    const artistKey = normalizeArtistCurationKey(catalog.query, catalog.scope);
+    const historyEntry: CurationHistoryEntry = {
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      label,
+      overridesBefore: structuredClone(overrides),
+      sessionEditsBefore: Object.keys(sessionEdits).length > 0 ? structuredClone(sessionEdits) : undefined,
+      selectionBefore: {
+        selectedSeriesId,
+        selectedMergeSeriesIds: selectedMergeSeriesIds.length > 0 ? [...selectedMergeSeriesIds] : undefined,
+      },
+      affectedMemberIds: result.affectedMemberIds,
+      mergedCount: result.mergedCount,
+      targetTitle: result.targetTitle,
+    };
+
+    const nextGroups = groupEntriesIntoSeries(catalog.entries, result.nextOverrides);
+
+    if (result.clearHydratedSeriesIds && result.clearHydratedSeriesIds.length > 0) {
+      setHydratedChaptersByKey((prev) => {
+        const next = { ...prev };
+        for (const sid of result.clearHydratedSeriesIds!) {
+          delete next[getSeriesEditKey(sid)];
+        }
+        return next;
+      });
+    }
+
+    if (result.restoredSessionEdits) {
+      setSessionEdits(result.restoredSessionEdits);
+      setEditRevisions((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(result.restoredSessionEdits!)) {
+          next[k] = (next[k] ?? 0) + 1;
+        }
+        return next;
+      });
+    } else {
+      migrateSessionSplitsForGroups(nextGroups, result.affectedOldSeriesIds);
+    }
+
+    setOverrides(result.nextOverrides);
+    setOverridesEditedLocally(true);
+
+    // Update per-artist history (cap 50) & clear redo stack
+    setArtistHistoryByKey((prev) => {
+      const existing = prev[artistKey] ?? [];
+      const updated = [...existing, historyEntry].slice(-50);
+      return { ...prev, [artistKey]: updated };
+    });
+    setRedoStackByKey((prev) => ({ ...prev, [artistKey]: [] }));
+
+    // Automatically mark newly touched 'todo' series as 'in_progress'
+    const statusUpdates: Record<string, SeriesStatusRecord> = {};
+    if (result.affectedMemberIds && result.affectedMemberIds.length > 0) {
+      const affectedSet = new Set(result.affectedMemberIds);
+      const now = new Date().toISOString();
+      for (const g of nextGroups) {
+        if (!g.chapters.some((c) => affectedSet.has(c.entryId))) continue;
+        const memberIds = g.chapters.map((c) => c.entryId);
+        const memberKey = buildMemberSetKey(memberIds);
+        const existing = seriesStatuses[memberKey];
+        if (!existing || existing.status === 'todo') {
+          statusUpdates[memberKey] = {
+            memberIds,
+            status: 'in_progress',
+            updatedAt: now,
+          };
+        }
+      }
+      if (Object.keys(statusUpdates).length > 0) {
+        setSeriesStatuses((prev) => ({ ...prev, ...statusUpdates }));
+      }
+    }
+
+    const effectiveScope =
+      result.scopedEntryIds ?? catalog.entries.map((entry) => entry.id);
+
+    const nextHistoryList = [...(artistHistoryByKey[artistKey] ?? []), historyEntry].slice(-50);
+    persistCurationPatch({
+      artist: catalog.query.trim(),
+      scope: catalog.scope,
+      artistKey,
+      overrides: result.nextOverrides,
+      scopedEntryIds: effectiveScope,
+      historyForArtist: nextHistoryList,
+      ...(Object.keys(statusUpdates).length > 0 ? { seriesStatuses: statusUpdates } : {}),
+    });
+
+    if (result.resetMergeSelection) {
+      setMergeWindowOpen(false);
+      setMergeSelectMode(false);
+      setSelectedMergeSeriesIds([]);
+    }
+    if (result.nextSelectedSeriesId !== undefined) {
+      setSelectedSeriesId(result.nextSelectedSeriesId);
+    }
+    if (result.showToast !== false) {
+      setPostMergeToast({ label, historyEntryId: historyEntry.id });
+    }
+    return { nextGroups, historyEntry };
+  };
+
+  const handleUndo = useCallback(() => {
+    if (!catalog) return;
+    const artistKey = normalizeArtistCurationKey(catalog.query, catalog.scope);
+    const history = artistHistoryByKey[artistKey] ?? [];
+    if (history.length === 0) return;
+
+    const latest = history[history.length - 1];
+    const remainingHistory = history.slice(0, -1);
+
+    const redoEntry: RedoHistoryEntry = {
+      label: latest.label,
+      overridesAfter: structuredClone(overrides),
+      sessionEditsAfter: Object.keys(sessionEdits).length > 0 ? structuredClone(sessionEdits) : undefined,
+      selectionAfter: {
+        selectedSeriesId,
+        selectedMergeSeriesIds: [...selectedMergeSeriesIds],
+      },
+    };
+
+    setOverrides(latest.overridesBefore);
+    setOverridesEditedLocally(true);
+    setSessionEdits(
+      (latest.sessionEditsBefore as Record<string, WorkbenchEditSnapshot> | undefined) ?? {}
+    );
+    setEditRevisions((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(prev)) next[k] = (next[k] ?? 0) + 1;
+      return next;
+    });
+    if (latest.selectionBefore?.selectedSeriesId !== undefined) {
+      setSelectedSeriesId(latest.selectionBefore.selectedSeriesId);
+    }
+    setArtistHistoryByKey((prev) => ({ ...prev, [artistKey]: remainingHistory }));
+    setRedoStackByKey((prev) => ({
+      ...prev,
+      [artistKey]: [...(prev[artistKey] ?? []), redoEntry].slice(-50),
+    }));
+    setPostMergeToast(null);
+
+    persistCurationPatch({
+      artist: catalog.query.trim(),
+      scope: catalog.scope,
+      artistKey,
+      overrides: latest.overridesBefore,
+      scopedEntryIds: catalog.entries.map((e) => e.id),
+      historyForArtist: remainingHistory,
+    });
+  }, [
+    catalog,
+    artistHistoryByKey,
+    overrides,
+    sessionEdits,
+    selectedSeriesId,
+    selectedMergeSeriesIds,
+    persistCurationPatch,
+  ]);
+
+  const handleRedo = useCallback(() => {
+    if (!catalog) return;
+    const artistKey = normalizeArtistCurationKey(catalog.query, catalog.scope);
+    const redoStack = redoStackByKey[artistKey] ?? [];
+    if (redoStack.length === 0) return;
+
+    const latestRedo = redoStack[redoStack.length - 1];
+    const remainingRedo = redoStack.slice(0, -1);
+
+    const restoredHistEntry: CurationHistoryEntry = {
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      label: latestRedo.label,
+      overridesBefore: structuredClone(overrides),
+      sessionEditsBefore: Object.keys(sessionEdits).length > 0 ? structuredClone(sessionEdits) : undefined,
+      selectionBefore: {
+        selectedSeriesId,
+        selectedMergeSeriesIds: [...selectedMergeSeriesIds],
+      },
+    };
+
+    setOverrides(latestRedo.overridesAfter);
+    setOverridesEditedLocally(true);
+    setSessionEdits(latestRedo.sessionEditsAfter ?? {});
+    setEditRevisions((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(prev)) next[k] = (next[k] ?? 0) + 1;
+      return next;
+    });
+    if (latestRedo.selectionAfter?.selectedSeriesId !== undefined) {
+      setSelectedSeriesId(latestRedo.selectionAfter.selectedSeriesId);
+    }
+
+    const nextHistory = [...(artistHistoryByKey[artistKey] ?? []), restoredHistEntry].slice(-50);
+    setArtistHistoryByKey((prev) => ({ ...prev, [artistKey]: nextHistory }));
+    setRedoStackByKey((prev) => ({ ...prev, [artistKey]: remainingRedo }));
+    setPostMergeToast({ label: `Redid: ${latestRedo.label}`, historyEntryId: restoredHistEntry.id });
+
+    persistCurationPatch({
+      artist: catalog.query.trim(),
+      scope: catalog.scope,
+      artistKey,
+      overrides: latestRedo.overridesAfter,
+      scopedEntryIds: catalog.entries.map((e) => e.id),
+      historyForArtist: nextHistory,
+    });
+  }, [
+    catalog,
+    redoStackByKey,
+    artistHistoryByKey,
+    overrides,
+    sessionEdits,
+    selectedSeriesId,
+    selectedMergeSeriesIds,
+    persistCurationPatch,
+  ]);
+
+  // Global keyboard Undo/Redo shortcuts when not typing in an input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (currentArtistHistory.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if (
+        (e.key.toLowerCase() === 'z' && e.shiftKey) ||
+        e.key.toLowerCase() === 'y'
+      ) {
+        if (currentRedoStack.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [currentArtistHistory.length, currentRedoStack.length, handleUndo, handleRedo]);
+
+  // Auto-dismiss post-merge toast after 9 seconds
+  useEffect(() => {
+    if (!postMergeToast) return;
+    const timer = window.setTimeout(() => setPostMergeToast(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [postMergeToast]);
+
+  const handleRestoreBeforeHistory = (entryId: string) => {
+    if (!catalog) return;
+    const artistKey = normalizeArtistCurationKey(catalog.query, catalog.scope);
+    const history = artistHistoryByKey[artistKey] ?? [];
+    const idx = history.findIndex((h) => h.id === entryId);
+    if (idx < 0) return;
+
+    const target = history[idx];
+    const remainingHistory = history.slice(0, idx);
+
+    setOverrides(target.overridesBefore);
+    setOverridesEditedLocally(true);
+    setSessionEdits(
+      (target.sessionEditsBefore as Record<string, WorkbenchEditSnapshot> | undefined) ?? {}
+    );
+    setEditRevisions((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(prev)) next[k] = (next[k] ?? 0) + 1;
+      return next;
+    });
+    if (target.selectionBefore?.selectedSeriesId !== undefined) {
+      setSelectedSeriesId(target.selectionBefore.selectedSeriesId);
+    }
+    setArtistHistoryByKey((prev) => ({ ...prev, [artistKey]: remainingHistory }));
+    setRedoStackByKey((prev) => ({ ...prev, [artistKey]: [] }));
+    setPostMergeToast(null);
+
+    persistCurationPatch({
+      artist: catalog.query.trim(),
+      scope: catalog.scope,
+      artistKey,
+      overrides: target.overridesBefore,
+      scopedEntryIds: catalog.entries.map((e) => e.id),
+      historyForArtist: remainingHistory,
+    });
+  };
+
+  const handleRestoreDiskBackup = async (filename: string) => {
+    setRestoringBackup(true);
+    try {
+      const res = await fetch('/api/curation/backups/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename }),
+      });
+      if (!res.ok) return;
+      await hydrateCurationState();
+      await refreshCurationBackups();
+      if (catalog?.query) {
+        const ovRes = await fetch(
+          `/api/artist/overrides?artist=${encodeURIComponent(catalog.query)}`
+        );
+        if (ovRes.ok) {
+          const ovData = (await ovRes.json()) as {
+            ok?: boolean;
+            overrides?: ChapterGroupingOverrides;
+          };
+          if (ovData.ok && ovData.overrides) {
+            setOverrides(ovData.overrides);
+            setOverridesEditedLocally(true);
+          }
+        }
+      }
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
+  const handleUnmergeSeries = (series: ArtistSeriesGroup, mode: UnmergeMode) => {
+    if (!catalog) return;
+    const modeLabel =
+      mode === 'restore-snapshot'
+        ? `Restored previous grouping for "${series.baseTitle}"`
+        : mode === 'return-auto'
+          ? `Returned "${series.baseTitle}" to automatic grouping`
+          : `Separated "${series.baseTitle}" into ${series.chapters.length} individual works`;
+
+    commitCuration(modeLabel, () => {
+      const computed = computeUnmergeAction(overrides, series, mode, currentArtistHistory);
+      return {
+        nextOverrides: computed.nextOverrides,
+        affectedOldSeriesIds: new Set([series.id]),
+        affectedMemberIds: series.chapters.map((c) => c.entryId),
+        clearHydratedSeriesIds: [series.id],
+        restoredSessionEdits: computed.restoredSessionEdits as
+          | Record<string, WorkbenchEditSnapshot>
+          | undefined,
+        resetMergeSelection: true,
+      };
+    });
+    setUnmergeTargetSeries(null);
+  };
+
+  const handleMergeEntryIds = (
+    entryIdsToCombine: string[],
+    customLabel?: string,
+    openDrawerAfter = true
+  ) => {
     if (!catalog) return;
     const uniqueIncoming = Array.from(new Set(entryIdsToCombine));
     if (uniqueIncoming.length < 2) return;
 
     const incomingSet = new Set(uniqueIncoming);
-    const affectedOldSeriesIds = new Set(
-      seriesGroups
-        .filter((g) => g.chapters.some((c) => incomingSet.has(c.entryId)))
-        .map((g) => g.id)
+    const touchedSeries = seriesGroups.filter((g) =>
+      g.chapters.some((c) => incomingSet.has(c.entryId))
     );
+    const affectedOldSeriesIds = new Set(touchedSeries.map((g) => g.id));
     const mergedBucket = new Set<string>(uniqueIncoming);
     const remainingGroups: string[][] = [];
 
@@ -2508,19 +3103,27 @@ export function ArtistCatalogView({
       forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
     };
 
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
-    const createdSeries = nextGroups.find((g) =>
+    const previewGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    const createdSeries = previewGroups.find((g) =>
       g.chapters.some((ch) => mergedBucket.has(ch.entryId))
     );
+    const targetTitle = createdSeries?.baseTitle || touchedSeries[0]?.baseTitle || 'Series';
+    const label =
+      customLabel ||
+      `Merged ${Math.max(2, touchedSeries.length)} series into "${targetTitle}"`;
 
-    migrateSessionSplitsForGroups(nextGroups, affectedOldSeriesIds);
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
-    setMergeSelectMode(false);
-    setSelectedMergeSeriesIds([]);
-    if (createdSeries) {
-      setSelectedSeriesId(createdSeries.id);
+    commitCuration(label, () => ({
+      nextOverrides,
+      affectedOldSeriesIds,
+      affectedMemberIds: combinedArray,
+      clearHydratedSeriesIds: Array.from(affectedOldSeriesIds),
+      nextSelectedSeriesId: createdSeries?.id,
+      mergedCount: Math.max(2, touchedSeries.length),
+      targetTitle,
+      resetMergeSelection: true,
+    }));
+
+    if (createdSeries && openDrawerAfter) {
       setDrawerOpen(true);
     }
   };
@@ -2543,86 +3146,117 @@ export function ArtistCatalogView({
     );
   };
 
+  const handleSelectSimilar = (series: ArtistSeriesGroup) => {
+    const similar = findSimilarSeries(series, seriesGroups, 12);
+    const ids = [series.id, ...similar.map((s) => s.series.id)];
+    setBatchSelectMode(false);
+    setSelectedBatchIds([]);
+    setMergeSelectMode(true);
+    setSelectedMergeSeriesIds(Array.from(new Set(ids)));
+  };
+
+  const handleSelectSameBaseTitle = (series: ArtistSeriesGroup) => {
+    const matching = findSeriesWithSameBaseTitle(series, seriesGroups);
+    const ids = matching.map((s) => s.id);
+    setBatchSelectMode(false);
+    setSelectedBatchIds([]);
+    setMergeSelectMode(true);
+    setSelectedMergeSeriesIds(Array.from(new Set(ids)));
+  };
+
+  const handleDragMergeDrop = (sourceSeriesId: string, targetSeriesId: string) => {
+    if (sourceSeriesId === targetSeriesId) return;
+    const src = seriesGroups.find((g) => g.id === sourceSeriesId);
+    const dst = seriesGroups.find((g) => g.id === targetSeriesId);
+    if (!src || !dst) return;
+    const combined = [...dst.chapters.map((c) => c.entryId), ...src.chapters.map((c) => c.entryId)];
+    handleMergeEntryIds(
+      combined,
+      `Merged "${src.baseTitle}" into "${dst.baseTitle}"`,
+      false
+    );
+  };
+
+  const handlePullRelatedSeries = (
+    currentSeries: ArtistSeriesGroup,
+    candidateSeries: ArtistSeriesGroup
+  ) => {
+    const combined = [
+      ...currentSeries.chapters.map((c) => c.entryId),
+      ...candidateSeries.chapters.map((c) => c.entryId),
+    ];
+    handleMergeEntryIds(
+      combined,
+      `Pulled "${candidateSeries.baseTitle}" into "${currentSeries.baseTitle}"`,
+      true
+    );
+  };
+
   const handleApplyMergeWindow = (lanes: MergeSeriesLane[]) => {
     if (!catalog) return;
-    const { nextOverrides, primaryAnchorEntryId } = applyMergeWindowPlan(overrides, lanes);
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+    const keptLanes = lanes.filter((l) => l.disposition !== 'delete' && l.chapters.length > 0);
+    const targetTitle = keptLanes[0]?.customTitle || keptLanes[0]?.baseTitle || 'Series';
+    const label =
+      keptLanes.length === 1
+        ? `Merged ${lanes.length} series into "${targetTitle}"`
+        : `Reorganized ${lanes.length} series in Merge Studio`;
 
-    // Clear stale hydrated caches for affected series, while migrating any user page splits!
-    const affectedSeriesIds = new Set(lanes.map((l) => l.id));
-    setHydratedChaptersByKey((prev) => {
-      const next = { ...prev };
-      for (const sid of affectedSeriesIds) {
-        delete next[getSeriesEditKey(sid)];
-      }
-      return next;
+    commitCuration(label, () => {
+      const { nextOverrides, primaryAnchorEntryId } = applyMergeWindowPlan(overrides, lanes);
+      const previewGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+      const keptSeries = primaryAnchorEntryId
+        ? previewGroups.find((g) => g.chapters.some((ch) => ch.entryId === primaryAnchorEntryId))
+        : undefined;
+      return {
+        nextOverrides,
+        affectedOldSeriesIds: new Set(lanes.map((l) => l.id)),
+        affectedMemberIds: lanes.flatMap((l) => l.chapters.map((c) => c.entryId)),
+        clearHydratedSeriesIds: lanes.map((l) => l.id),
+        nextSelectedSeriesId: keptSeries?.id,
+        mergedCount: lanes.length,
+        targetTitle,
+        resetMergeSelection: true,
+      };
     });
-
-    migrateSessionSplitsForGroups(nextGroups, affectedSeriesIds);
-
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
-    setMergeWindowOpen(false);
-    setMergeSelectMode(false);
-    setSelectedMergeSeriesIds([]);
-
-    if (primaryAnchorEntryId) {
-      const keptSeries = nextGroups.find((g) =>
-        g.chapters.some((ch) => ch.entryId === primaryAnchorEntryId)
-      );
-      if (keptSeries) {
-        setSelectedSeriesId(keptSeries.id);
-      }
-    }
   };
 
   const handleRestoreDiscarded = () => {
     if (!catalog || discardedEntryCount === 0) return;
-    const nextOverrides = restoreDiscardedEntries(overrides);
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
+    commitCuration(`Restored ${discardedEntryCount} discarded chapter(s)`, () => ({
+      nextOverrides: restoreDiscardedEntries(overrides),
+      affectedMemberIds: overrides.discardedEntryIds,
+    }));
   };
 
   const handleSplitChapter = (entryId: string) => {
     if (!catalog) return;
-    const nextForcedMerges = overrides.forcedMerges
-      .map((group) => group.filter((id) => id !== entryId))
-      .filter((group) => group.length >= 2);
-    const nextForcedSplits = Array.from(new Set([...overrides.forcedSplits, entryId]));
-
-    const nextOverrides: ChapterGroupingOverrides = {
-      ...overrides,
-      forcedMerges: nextForcedMerges,
-      forcedSplits: nextForcedSplits,
-    };
-
     const currentSeries = seriesGroups.find((g) => g.id === selectedSeriesId);
+    const splitCh = currentSeries?.chapters.find((c) => c.entryId === entryId);
+    const chLabel = splitCh?.chapterLabel || splitCh?.entry.displayTitle || 'chapter';
     const siblingEntryId = currentSeries?.chapters.find((c) => c.entryId !== entryId)?.entryId;
 
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
-    migrateSessionSplitsForGroups(
-      nextGroups,
-      currentSeries ? new Set([currentSeries.id]) : undefined
-    );
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
-
-    if (siblingEntryId) {
-      const parentGroup = nextGroups.find((g) =>
-        g.chapters.some((c) => c.entryId === siblingEntryId)
-      );
-      if (parentGroup) {
-        setSelectedSeriesId(parentGroup.id);
-        return;
-      }
-    }
-    const splitGroup = nextGroups.find((g) => g.chapters.some((c) => c.entryId === entryId));
-    if (splitGroup) {
-      setSelectedSeriesId(splitGroup.id);
-    }
+    commitCuration(`Split "${chLabel}" out into standalone series`, () => {
+      const nextForcedMerges = overrides.forcedMerges
+        .map((group) => group.filter((id) => id !== entryId))
+        .filter((group) => group.length >= 2);
+      const nextForcedSplits = Array.from(new Set([...overrides.forcedSplits, entryId]));
+      const nextOverrides: ChapterGroupingOverrides = {
+        ...overrides,
+        forcedMerges: nextForcedMerges,
+        forcedSplits: nextForcedSplits,
+      };
+      const previewGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
+      const parentGroup = siblingEntryId
+        ? previewGroups.find((g) => g.chapters.some((c) => c.entryId === siblingEntryId))
+        : undefined;
+      const splitGroup = previewGroups.find((g) => g.chapters.some((c) => c.entryId === entryId));
+      return {
+        nextOverrides,
+        affectedOldSeriesIds: currentSeries ? new Set([currentSeries.id]) : undefined,
+        affectedMemberIds: currentSeries ? currentSeries.chapters.map((c) => c.entryId) : [entryId],
+        nextSelectedSeriesId: parentGroup?.id ?? splitGroup?.id,
+      };
+    });
   };
 
   const handleBorderlineDecision = (
@@ -2639,19 +3273,76 @@ export function ArtistCatalogView({
         )
         .map((g) => g.id)
     );
-    const nextOverrides = applyBorderlineLinkDecision(overrides, candidate, decision);
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
-    migrateSessionSplitsForGroups(nextGroups, affectedOldSeriesIds);
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    const scopedIds = Array.from(
-      new Set([
-        ...catalog.entries.map((e) => e.id),
-        candidate.leftEntryId,
-        candidate.rightEntryId,
-      ])
+    const label =
+      decision === 'confirmed'
+        ? `Confirmed link: "${candidate.leftTitle}" + "${candidate.rightTitle}"`
+        : `Kept separate: "${candidate.leftTitle}" / "${candidate.rightTitle}"`;
+
+    commitCuration(label, () => ({
+      nextOverrides: applyBorderlineLinkDecision(overrides, candidate, decision),
+      affectedOldSeriesIds,
+      affectedMemberIds: [candidate.leftEntryId, candidate.rightEntryId],
+      scopedEntryIds: Array.from(
+        new Set([
+          ...catalog.entries.map((e) => e.id),
+          candidate.leftEntryId,
+          candidate.rightEntryId,
+        ])
+      ),
+    }));
+  };
+
+  const handleBulkAcceptBorderlineAbove = (minScore: number) => {
+    if (!catalog) return;
+    const qualifying = borderlineLinks.filter(
+      (c) => c.status === 'pending' && c.score >= minScore
     );
-    persistArtistOverridesToDisk(catalog.query, nextOverrides, scopedIds);
+    if (qualifying.length === 0) return;
+
+    commitCuration(
+      `Accepted ${qualifying.length} link suggestion${qualifying.length === 1 ? '' : 's'} (≥ ${Math.round(minScore * 100)}%)`,
+      () => {
+        let workingOverrides = overrides;
+        const touchedMemberIds = new Set<string>();
+        for (const cand of qualifying) {
+          workingOverrides = applyBorderlineLinkDecision(workingOverrides, cand, 'confirmed');
+          touchedMemberIds.add(cand.leftEntryId);
+          touchedMemberIds.add(cand.rightEntryId);
+        }
+        const affectedOldSeriesIds = new Set(
+          seriesGroups
+            .filter((g) => g.chapters.some((c) => touchedMemberIds.has(c.entryId)))
+            .map((g) => g.id)
+        );
+        return {
+          nextOverrides: workingOverrides,
+          affectedOldSeriesIds,
+          affectedMemberIds: Array.from(touchedMemberIds),
+          clearHydratedSeriesIds: Array.from(affectedOldSeriesIds),
+          mergedCount: qualifying.length,
+        };
+      }
+    );
+  };
+
+  const handleBulkRejectBorderline = (candidatesToReject: BorderlineLinkCandidate[]) => {
+    if (!catalog || candidatesToReject.length === 0) return;
+    commitCuration(
+      `Rejected ${candidatesToReject.length} link suggestion${candidatesToReject.length === 1 ? '' : 's'}`,
+      () => {
+        let workingOverrides = overrides;
+        const touchedMemberIds = new Set<string>();
+        for (const cand of candidatesToReject) {
+          workingOverrides = applyBorderlineLinkDecision(workingOverrides, cand, 'rejected');
+          touchedMemberIds.add(cand.leftEntryId);
+          touchedMemberIds.add(cand.rightEntryId);
+        }
+        return {
+          nextOverrides: workingOverrides,
+          affectedMemberIds: Array.from(touchedMemberIds),
+        };
+      }
+    );
   };
 
   const canOpenBorderlineInMergeWindow = (candidate: BorderlineLinkCandidate): boolean => {
@@ -2687,25 +3378,25 @@ export function ArtistCatalogView({
     const targetSeries = seriesGroups.find((g) => g.id === targetSeriesId);
     if (!sourceSeries || !targetSeries) return;
 
-    const { lanes } = buildInitialMergeLanes([sourceSeries, targetSeries]);
-    const movedLanes = moveChapterBetweenLanes(lanes, entryId, sourceSeries.id, targetSeries.id).map(
-      (lane) =>
-        lane.id === sourceSeries.id && lane.chapters.length === 0
-          ? { ...lane, disposition: 'delete' as const }
-          : lane
-    );
-    const { nextOverrides } = applyMergeWindowPlan(overrides, movedLanes);
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
-    migrateSessionSplitsForGroups(nextGroups, new Set([sourceSeriesId, targetSeriesId]));
-    setHydratedChaptersByKey((prev) => {
-      const next = { ...prev };
-      delete next[getSeriesEditKey(sourceSeriesId)];
-      delete next[getSeriesEditKey(targetSeriesId)];
-      return next;
+    commitCuration(`Moved chapter into "${targetSeries.baseTitle}"`, () => {
+      const { lanes } = buildInitialMergeLanes([sourceSeries, targetSeries]);
+      const movedLanes = moveChapterBetweenLanes(lanes, entryId, sourceSeries.id, targetSeries.id).map(
+        (lane) =>
+          lane.id === sourceSeries.id && lane.chapters.length === 0
+            ? { ...lane, disposition: 'delete' as const }
+            : lane
+      );
+      const { nextOverrides } = applyMergeWindowPlan(overrides, movedLanes);
+      return {
+        nextOverrides,
+        affectedOldSeriesIds: new Set([sourceSeriesId, targetSeriesId]),
+        affectedMemberIds: [
+          ...sourceSeries.chapters.map((c) => c.entryId),
+          ...targetSeries.chapters.map((c) => c.entryId),
+        ],
+        clearHydratedSeriesIds: [sourceSeriesId, targetSeriesId],
+      };
     });
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
   };
 
   const handleBorderlineMergeWholeSeries = (
@@ -2729,34 +3420,34 @@ export function ArtistCatalogView({
       return;
     }
 
-    const incomingSet = new Set(combinedIds);
-    const mergedBucket = new Set<string>(combinedIds);
-    const remainingGroups: string[][] = [];
-    for (const existingGroup of overrides.forcedMerges) {
-      if (existingGroup.some((id) => incomingSet.has(id))) {
-        existingGroup.forEach((id) => mergedBucket.add(id));
-      } else {
-        remainingGroups.push(existingGroup);
+    const targetTitle = leftSeries?.baseTitle || rightSeries?.baseTitle || 'Series';
+    commitCuration(`Merged 2 series into "${targetTitle}"`, () => {
+      const incomingSet = new Set(combinedIds);
+      const mergedBucket = new Set<string>(combinedIds);
+      const remainingGroups: string[][] = [];
+      for (const existingGroup of overrides.forcedMerges) {
+        if (existingGroup.some((id) => incomingSet.has(id))) {
+          existingGroup.forEach((id) => mergedBucket.add(id));
+        } else {
+          remainingGroups.push(existingGroup);
+        }
       }
-    }
 
-    const baseOverrides: ChapterGroupingOverrides = {
-      ...overrides,
-      forcedMerges: [...remainingGroups, Array.from(mergedBucket)],
-      forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
-    };
-    const nextOverrides = applyBorderlineLinkDecision(baseOverrides, candidate, 'confirmed');
-    const nextGroups = groupEntriesIntoSeries(catalog.entries, nextOverrides);
-    migrateSessionSplitsForGroups(nextGroups, new Set([leftSeriesId, rightSeriesId]));
-    setHydratedChaptersByKey((prev) => {
-      const next = { ...prev };
-      delete next[getSeriesEditKey(leftSeriesId)];
-      delete next[getSeriesEditKey(rightSeriesId)];
-      return next;
+      const baseOverrides: ChapterGroupingOverrides = {
+        ...overrides,
+        forcedMerges: [...remainingGroups, Array.from(mergedBucket)],
+        forcedSplits: overrides.forcedSplits.filter((id) => !mergedBucket.has(id)),
+      };
+      const nextOverrides = applyBorderlineLinkDecision(baseOverrides, candidate, 'confirmed');
+      return {
+        nextOverrides,
+        affectedOldSeriesIds: new Set([leftSeriesId, rightSeriesId]),
+        affectedMemberIds: Array.from(mergedBucket),
+        clearHydratedSeriesIds: [leftSeriesId, rightSeriesId],
+        mergedCount: 2,
+        targetTitle,
+      };
     });
-    setOverrides(nextOverrides);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, nextOverrides);
   };
 
   const handleResetOverrides = () => {
@@ -2764,18 +3455,18 @@ export function ArtistCatalogView({
     const currentAnchorId =
       seriesGroups.find((g) => g.id === selectedSeriesId)?.primaryChapterId || selectedId;
 
-    const scopedIds = catalog.entries.map((entry) => entry.id);
-    setOverrides(EMPTY_OVERRIDES);
-    setOverridesEditedLocally(true);
-    persistArtistOverridesToDisk(catalog.query, EMPTY_OVERRIDES, scopedIds);
-    setMergeSelectMode(false);
-    setSelectedMergeSeriesIds([]);
-
-    const autoGroups = groupEntriesIntoSeries(catalog.entries, EMPTY_OVERRIDES);
-    const matching = currentAnchorId
-      ? autoGroups.find((g) => g.chapters.some((c) => c.entryId === currentAnchorId))
-      : autoGroups[0];
-    setSelectedSeriesId(matching?.id ?? autoGroups[0]?.id ?? null);
+    commitCuration('Reset all manual grouping overrides', () => {
+      const autoGroups = groupEntriesIntoSeries(catalog.entries, EMPTY_OVERRIDES);
+      const matching = currentAnchorId
+        ? autoGroups.find((g) => g.chapters.some((c) => c.entryId === currentAnchorId))
+        : autoGroups[0];
+      return {
+        nextOverrides: EMPTY_OVERRIDES,
+        scopedEntryIds: catalog.entries.map((entry) => entry.id),
+        nextSelectedSeriesId: matching?.id ?? autoGroups[0]?.id ?? null,
+        resetMergeSelection: true,
+      };
+    });
   };
 
   const handleSwitchViewMode = (nextMode: ViewMode) => {
@@ -2839,6 +3530,15 @@ export function ArtistCatalogView({
     setShowChapterSplitPanel(false);
     setShowRegenPanel(false);
     setDrawerOpen(true);
+    // Persist mid-artist resume cursor so reopening resumes on this series
+    if (catalog) {
+      const memberKey = buildMemberSetKey(series.chapters.map((c) => c.entryId));
+      updateArtistQueue({
+        ...artistQueue,
+        activeArtistName: catalog.query,
+        lastSeriesKey: memberKey,
+      });
+    }
   };
 
   const selectedEntry = useMemo(() => {
@@ -3105,6 +3805,563 @@ export function ArtistCatalogView({
     sessionEdits,
   ]);
 
+  // Per-series verification fingerprint, status (with staleness), probable complete editions, and 7-point preflight
+  const seriesVerificationById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        memberKey: string;
+        fingerprint: string;
+        statusInfo: ResolvedSeriesStatus;
+        preflight: SeriesPreflightReport;
+        probableCompleteEditions: ProbableCompleteEditionInfo[];
+        isProbableCompleteEdition: boolean;
+      }
+    >();
+    for (const series of seriesGroups) {
+      const editKey = getSeriesEditKey(series.id);
+      const saved = sessionEdits[editKey];
+      const chapters = saved?.isDirty ? saved.chapters : getSeriesChapters(series);
+      const splitBackups = saved?.splitBackups ?? [];
+      const fingerprint = computeSeriesVerificationFingerprint(series, chapters, splitBackups);
+      const excluded = isSeriesExcluded(series);
+      const statusInfo = resolveSeriesStatusRecord(
+        series,
+        seriesStatuses,
+        fingerprint,
+        excluded
+      );
+      const intentionalIds = statusInfo.record?.intentionalCompleteEditionIds ?? [];
+      const probableCompleteEditions = detectProbableCompleteEditions(
+        series,
+        chapters,
+        splitBackups,
+        intentionalIds
+      );
+      const preflight = evaluateSeriesPreflight({
+        series,
+        chapters,
+        effectiveTitle: getEffectiveSeriesTitle(series),
+        effectiveCoverUrl: getEffectiveSeriesCover(series),
+        hasLocalCover: Boolean(saved?.localCover),
+        missingReport: seriesMissingById.get(series.id),
+        borderlineLinks,
+        splitBackups,
+        intentionalCompleteEditionIds: intentionalIds,
+      });
+      map.set(series.id, {
+        memberKey: statusInfo.memberKey,
+        fingerprint,
+        statusInfo,
+        preflight,
+        probableCompleteEditions,
+        isProbableCompleteEdition: probableCompleteEditions.some(
+          (ce) => !ce.isSplit && !ce.isMarkedIntentional
+        ),
+      });
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    seriesGroups,
+    sessionEdits,
+    hydratedChaptersByKey,
+    seriesStatuses,
+    excludedUploads,
+    seriesMissingById,
+    borderlineLinks,
+    classificationRules,
+    resolvedCache,
+  ]);
+
+  const artistCompletionStats = useMemo<ActiveArtistCompletionStats | null>(() => {
+    if (!catalog || seriesGroups.length === 0) return null;
+    let done = 0;
+    let excluded = 0;
+    let flagged = 0;
+    let chaptersReady = 0;
+    for (const series of seriesGroups) {
+      const info = seriesVerificationById.get(series.id);
+      const state = info?.statusInfo.state ?? 'todo';
+      const isStale = Boolean(info?.statusInfo.isStale);
+      if (state === 'excluded') {
+        excluded += 1;
+      } else if (state === 'done' && !isStale) {
+        done += 1;
+        chaptersReady += getEffectiveSeriesCoverage(series).sourced;
+      } else if (state === 'needs_attention') {
+        flagged += 1;
+      }
+    }
+    const activeTotal = seriesGroups.length - excluded;
+    return {
+      total: seriesGroups.length,
+      done,
+      excluded,
+      flagged,
+      chaptersReady,
+      allFinished: activeTotal > 0 && done >= activeTotal,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, seriesGroups, seriesVerificationById, sessionEdits, hydratedChaptersByKey]);
+
+  // Persist artist progress ratio so artist history list shows checkmarks/progress across reloads
+  useEffect(() => {
+    if (!catalog || !artistCompletionStats || !currentArtistKey) return;
+    const prev = artistProgressByKey[currentArtistKey];
+    if (
+      prev &&
+      prev.total === artistCompletionStats.total &&
+      prev.done === artistCompletionStats.done &&
+      prev.excluded === artistCompletionStats.excluded &&
+      prev.flagged === artistCompletionStats.flagged
+    ) {
+      return;
+    }
+    const nextRecord: ArtistProgressRecord = {
+      query: catalog.query,
+      scope: catalog.scope,
+      total: artistCompletionStats.total,
+      done: artistCompletionStats.done,
+      excluded: artistCompletionStats.excluded,
+      flagged: artistCompletionStats.flagged,
+      updatedAt: new Date().toISOString(),
+    };
+    setArtistProgressByKey((p) => ({ ...p, [currentArtistKey]: nextRecord }));
+    const timer = window.setTimeout(() => {
+      persistCurationPatch({ artistProgressEntry: nextRecord });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [catalog, artistCompletionStats, currentArtistKey, artistProgressByKey, persistCurationPatch]);
+
+  // Background prefetch of next artist in the queue once the current artist catalog settles
+  useEffect(() => {
+    if (!catalog || searching) return;
+    const nextQueued = artistQueue.items.find(
+      (item) =>
+        item.status !== 'completed' &&
+        normalizeArtistCurationKey(item.artistName, item.scope) !== currentArtistKey
+    );
+    if (!nextQueued) return;
+    if (
+      prefetchedArtistName &&
+      normalizeArtistCurationKey(prefetchedArtistName, nextQueued.scope) ===
+        normalizeArtistCurationKey(nextQueued.artistName, nextQueued.scope)
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      prefetchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      prefetchAbortRef.current = ctrl;
+      setPrefetchingArtistName(nextQueued.artistName);
+      fetch('/api/artist/works', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          query: nextQueued.artistName,
+          scope: nextQueued.scope,
+          forceRefresh: false,
+        }),
+      })
+        .then((res) => {
+          if (res.ok && !ctrl.signal.aborted) {
+            setPrefetchedArtistName(nextQueued.artistName);
+          }
+        })
+        .catch(() => {
+          // Non-fatal background prefetch error
+        })
+        .finally(() => {
+          setPrefetchingArtistName((curr) =>
+            curr === nextQueued.artistName ? null : curr
+          );
+        });
+    }, 1500);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [catalog, searching, artistQueue.items, currentArtistKey, prefetchedArtistName]);
+
+  const handleSetSeriesStatus = (
+    series: ArtistSeriesGroup,
+    nextState: SeriesCurationState,
+    options?: { note?: string; acknowledgedChecks?: string[] }
+  ) => {
+    const info = seriesVerificationById.get(series.id);
+    const memberIds = series.chapters.map((c) => c.entryId);
+    const memberKey = info?.memberKey ?? buildMemberSetKey(memberIds);
+    const prevRec = info?.statusInfo.record;
+
+    if (nextState === 'excluded') {
+      if (!isSeriesExcluded(series)) handleToggleExcludeSeries(series);
+    } else if (isSeriesExcluded(series)) {
+      handleToggleExcludeSeries(series);
+    }
+
+    const nextRec: SeriesStatusRecord = {
+      memberIds,
+      status: nextState,
+      note: options?.note !== undefined ? options.note : prevRec?.note,
+      verifiedFingerprint:
+        nextState === 'done'
+          ? info?.fingerprint ?? computeSeriesVerificationFingerprint(series, getSeriesChapters(series))
+          : prevRec?.verifiedFingerprint,
+      acknowledgedChecks:
+        nextState === 'done'
+          ? options?.acknowledgedChecks
+          : prevRec?.acknowledgedChecks,
+      intentionalCompleteEditionIds: prevRec?.intentionalCompleteEditionIds,
+      updatedAt: new Date().toISOString(),
+    };
+
+    setSeriesStatuses((prev) => ({ ...prev, [memberKey]: nextRec }));
+    persistCurationPatch({ seriesStatuses: { [memberKey]: nextRec } });
+  };
+
+  const handleMarkCompleteEditionsIntentional = (series: ArtistSeriesGroup) => {
+    const info = seriesVerificationById.get(series.id);
+    if (!info) return;
+    const memberIds = series.chapters.map((c) => c.entryId);
+    const memberKey = info.memberKey;
+    const prevRec = info.statusInfo.record;
+    const idsToMark = info.probableCompleteEditions.flatMap((ce) =>
+      [ce.entryId, ce.chapterId].filter((v): v is string => Boolean(v))
+    );
+    const nextIntentional = Array.from(
+      new Set([...(prevRec?.intentionalCompleteEditionIds ?? []), ...idsToMark])
+    );
+    const nextRec: SeriesStatusRecord = {
+      memberIds,
+      status: prevRec?.status && prevRec.status !== 'todo' ? prevRec.status : 'in_progress',
+      note: prevRec?.note,
+      verifiedFingerprint: prevRec?.verifiedFingerprint,
+      acknowledgedChecks: prevRec?.acknowledgedChecks,
+      intentionalCompleteEditionIds: nextIntentional,
+      updatedAt: new Date().toISOString(),
+    };
+    setSeriesStatuses((prev) => ({ ...prev, [memberKey]: nextRec }));
+    persistCurationPatch({ seriesStatuses: { [memberKey]: nextRec } });
+  };
+
+  const handleDoneAndNext = (series: ArtistSeriesGroup, acknowledgedChecks?: string[]) => {
+    handleSetSeriesStatus(series, 'done', { acknowledgedChecks });
+    const list = filteredSeriesGroups.length > 0 ? filteredSeriesGroups : seriesGroups;
+    const currentIdx = list.findIndex((s) => s.id === series.id);
+    const candidates = [
+      ...list.slice(currentIdx + 1),
+      ...list.slice(0, Math.max(0, currentIdx)),
+    ];
+    const nextUndone = candidates.find((s) => {
+      if (s.id === series.id) return false;
+      const v = seriesVerificationById.get(s.id);
+      const st = v?.statusInfo.state ?? 'todo';
+      return st !== 'excluded' && (st !== 'done' || Boolean(v?.statusInfo.isStale));
+    });
+    if (nextUndone) {
+      setSelectedSeriesId(nextUndone.id);
+      setShowChapterSplitPanel(false);
+      setShowRegenPanel(false);
+    } else {
+      setDrawerOpen(false);
+    }
+  };
+
+  const handleStepDrawerSeries = (delta: -1 | 1) => {
+    const list = filteredSeriesGroups.length > 0 ? filteredSeriesGroups : seriesGroups;
+    if (list.length === 0 || !selectedSeriesId) return;
+    const idx = list.findIndex((s) => s.id === selectedSeriesId);
+    if (idx < 0) return;
+    const nextIdx = (idx + delta + list.length) % list.length;
+    setSelectedSeriesId(list[nextIdx].id);
+    setShowChapterSplitPanel(false);
+    setShowRegenPanel(false);
+  };
+
+  const handleSaveClassificationRules = (nextRules: ClassificationRule[]) => {
+    setClassificationRules(nextRules);
+    persistCurationPatch({ classificationRules: nextRules });
+  };
+
+  const handleUpdateChaptersFromTable = (
+    nextChapters: PipelineChapterDraft[],
+    actionLabel: string
+  ) => {
+    if (!activeDrawerData) return;
+    const editKey = activeDrawerData.editKey;
+    const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
+      draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata).draft,
+      targetMode:
+        activeDrawerData.badge.mangaId !== undefined ? 'existing-id' : 'create-new',
+      existingMangaId:
+        activeDrawerData.badge.mangaId !== undefined
+          ? String(activeDrawerData.badge.mangaId)
+          : '',
+      chapters: activeDrawerData.chapters,
+      splitBackups: [],
+      localCover: null,
+      isDirty: true,
+    };
+    handleSnapshotChange(editKey, {
+      ...baseSnapshot,
+      chapters: nextChapters,
+      isDirty: true,
+    });
+    setEditRevisions((prev) => ({ ...prev, [editKey]: (prev[editKey] ?? 0) + 1 }));
+    setRegenNoticeByKey((prev) => ({ ...prev, [editKey]: actionLabel }));
+  };
+
+  const handleSelectTitleFromPicker = (nextTitle: string) => {
+    if (!activeDrawerData || !nextTitle.trim()) return;
+    const editKey = activeDrawerData.editKey;
+    const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
+      draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata).draft,
+      targetMode:
+        activeDrawerData.badge.mangaId !== undefined ? 'existing-id' : 'create-new',
+      existingMangaId:
+        activeDrawerData.badge.mangaId !== undefined
+          ? String(activeDrawerData.badge.mangaId)
+          : '',
+      chapters: activeDrawerData.chapters,
+      splitBackups: [],
+      localCover: null,
+      isDirty: true,
+    };
+    handleSnapshotChange(editKey, {
+      ...baseSnapshot,
+      draft: { ...baseSnapshot.draft, title: nextTitle.trim() },
+      isDirty: true,
+    });
+    setEditRevisions((prev) => ({ ...prev, [editKey]: (prev[editKey] ?? 0) + 1 }));
+  };
+
+  const handleSelectCoverFromPicker = (nextCoverUrl: string) => {
+    if (!activeDrawerData || !nextCoverUrl.trim()) return;
+    const editKey = activeDrawerData.editKey;
+    const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
+      draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata).draft,
+      targetMode:
+        activeDrawerData.badge.mangaId !== undefined ? 'existing-id' : 'create-new',
+      existingMangaId:
+        activeDrawerData.badge.mangaId !== undefined
+          ? String(activeDrawerData.badge.mangaId)
+          : '',
+      chapters: activeDrawerData.chapters,
+      splitBackups: [],
+      localCover: null,
+      isDirty: true,
+    };
+    handleSnapshotChange(editKey, {
+      ...baseSnapshot,
+      draft: { ...baseSnapshot.draft, coverUrl: nextCoverUrl.trim() },
+      localCover: null,
+      isDirty: true,
+    });
+    setEditRevisions((prev) => ({ ...prev, [editKey]: (prev[editKey] ?? 0) + 1 }));
+  };
+
+  // Artist Queue handlers
+  const updateArtistQueue = (nextQueue: ArtistQueueState) => {
+    setArtistQueue(nextQueue);
+    persistCurationPatch({ artistQueue: nextQueue });
+  };
+
+  const handleAddQueueArtists = (names: string[], targetScope: ArtistSearchScope) => {
+    const existingKeys = new Set(
+      artistQueue.items.map((i) => normalizeArtistCurationKey(i.artistName, i.scope))
+    );
+    const now = new Date().toISOString();
+    const added: ArtistQueueItem[] = names
+      .map((n) => n.trim())
+      .filter((n) => n.length >= 2 && !existingKeys.has(normalizeArtistCurationKey(n, targetScope)))
+      .map((n) => {
+        existingKeys.add(normalizeArtistCurationKey(n, targetScope));
+        return {
+          artistName: n,
+          scope: targetScope,
+          status: 'queued' as const,
+        };
+      });
+    if (added.length === 0) return;
+    updateArtistQueue({
+      ...artistQueue,
+      items: [...artistQueue.items, ...added],
+      updatedAt: now,
+    });
+  };
+
+  const handleSelectQueueArtist = (artistName: string, targetScope: ArtistSearchScope) => {
+    const targetKey = normalizeArtistCurationKey(artistName, targetScope);
+    const nextItems: ArtistQueueItem[] = artistQueue.items.map((item) =>
+      normalizeArtistCurationKey(item.artistName, item.scope) === targetKey
+        ? { ...item, status: item.status === 'completed' ? ('completed' as const) : ('active' as const) }
+        : item
+    );
+    updateArtistQueue({
+      ...artistQueue,
+      activeArtistName: artistName,
+      items: nextItems,
+      updatedAt: new Date().toISOString(),
+    });
+    void runArtistSearch(artistName, targetScope);
+  };
+
+  const handleRemoveQueueArtist = (artistName: string) => {
+    const targetLower = artistName.trim().toLowerCase();
+    updateArtistQueue({
+      ...artistQueue,
+      items: artistQueue.items.filter(
+        (i) => i.artistName.trim().toLowerCase() !== targetLower
+      ),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleClearCompletedQueue = () => {
+    updateArtistQueue({
+      ...artistQueue,
+      items: artistQueue.items.filter((i) => i.status !== 'completed'),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleMarkArtistCompleteAndNext = () => {
+    const activeName = catalog?.query || queryInput;
+    const activeScope = catalog?.scope ?? scope;
+    const activeKey = normalizeArtistCurationKey(activeName, activeScope);
+    const now = new Date().toISOString();
+
+    let foundInQueue = false;
+    const nextItems: ArtistQueueItem[] = artistQueue.items.map((item) => {
+      if (normalizeArtistCurationKey(item.artistName, item.scope) === activeKey) {
+        foundInQueue = true;
+        return {
+          ...item,
+          status: 'completed' as const,
+          completedAt: now,
+          ...(artistCompletionStats
+            ? {
+                stats: {
+                  total: artistCompletionStats.total,
+                  done: artistCompletionStats.done,
+                  excluded: artistCompletionStats.excluded,
+                  flagged: artistCompletionStats.flagged,
+                  chaptersReady: artistCompletionStats.chaptersReady,
+                },
+              }
+            : {}),
+        };
+      }
+      return item;
+    });
+    if (!foundInQueue && activeName.trim()) {
+      nextItems.push({
+        artistName: activeName.trim(),
+        scope: activeScope,
+        status: 'completed',
+        completedAt: now,
+      });
+    }
+
+    const nextPending = nextItems.find(
+      (i) =>
+        i.status !== 'completed' &&
+        normalizeArtistCurationKey(i.artistName, i.scope) !== activeKey
+    );
+
+    if (artistCompletionStats && activeKey) {
+      const progressRec: ArtistProgressRecord = {
+        query: activeName.trim(),
+        scope: activeScope,
+        total: artistCompletionStats.total,
+        done: artistCompletionStats.done,
+        excluded: artistCompletionStats.excluded,
+        flagged: artistCompletionStats.flagged,
+        updatedAt: now,
+      };
+      setArtistProgressByKey((p) => ({ ...p, [activeKey]: progressRec }));
+      persistCurationPatch({ artistProgressEntry: progressRec });
+    }
+
+    updateArtistQueue({
+      items: nextItems,
+      activeArtistName: nextPending?.artistName,
+      lastSeriesKey: undefined,
+      updatedAt: now,
+    });
+
+    if (nextPending) {
+      void runArtistSearch(nextPending.artistName, nextPending.scope);
+    }
+  };
+
+  // Marquee box-select handlers for grouped series grid (Shift+drag or drag while in mergeSelectMode)
+  const handleGridMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (viewMode !== 'grouped' || displayLayout !== 'grid') return;
+    if (e.button !== 0) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, input, a, select')) return;
+    if (!e.shiftKey && !mergeSelectMode) return;
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    setMarqueeRect({ startX: x, startY: y, currentX: x, currentY: y });
+  };
+
+  const handleGridMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!marqueeRect) return;
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    setMarqueeRect((prev) =>
+      prev
+        ? {
+            ...prev,
+            currentX: e.clientX - rect.left,
+            currentY: e.clientY - rect.top,
+          }
+        : null
+    );
+  };
+
+  const handleGridMouseUp = () => {
+    if (!marqueeRect) return;
+    const container = gridContainerRef.current;
+    const minW = Math.abs(marqueeRect.currentX - marqueeRect.startX);
+    const minH = Math.abs(marqueeRect.currentY - marqueeRect.startY);
+    if (container && (minW > 12 || minH > 12)) {
+      const containerRect = container.getBoundingClientRect();
+      const left = containerRect.left + Math.min(marqueeRect.startX, marqueeRect.currentX);
+      const right = containerRect.left + Math.max(marqueeRect.startX, marqueeRect.currentX);
+      const top = containerRect.top + Math.min(marqueeRect.startY, marqueeRect.currentY);
+      const bottom = containerRect.top + Math.max(marqueeRect.startY, marqueeRect.currentY);
+
+      const hitIds: string[] = [];
+      const nodes = container.querySelectorAll<HTMLElement>('[data-series-id]');
+      nodes.forEach((node) => {
+        const r = node.getBoundingClientRect();
+        const intersects = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+        if (intersects) {
+          const sid = node.dataset.seriesId;
+          if (sid) hitIds.push(sid);
+        }
+      });
+
+      if (hitIds.length > 0) {
+        setBatchSelectMode(false);
+        setSelectedBatchIds([]);
+        setMergeSelectMode(true);
+        setSelectedMergeSeriesIds((prev) => Array.from(new Set([...prev, ...hitIds])));
+      }
+    }
+    setMarqueeRect(null);
+  };
+
   const filteredSeriesGroups = useMemo(() => {
     const q = deferredFilterText.trim().toLowerCase();
 
@@ -3115,6 +4372,19 @@ export function ArtistCatalogView({
       const excluded = isSeriesExcluded(series);
       if (!matchesUploadFilter(coverage, badge, excluded)) return false;
       if (!matchesMissingFilter(seriesMissingById.get(series.id))) return false;
+
+      if (curationStatusFilter !== 'all') {
+        const ver = seriesVerificationById.get(series.id);
+        const st = ver?.statusInfo.state ?? 'todo';
+        const isStale = Boolean(ver?.statusInfo.isStale);
+        if (curationStatusFilter === 'stale') {
+          if (!isStale) return false;
+        } else if (curationStatusFilter === 'done') {
+          if (st !== 'done' || isStale) return false;
+        } else if (st !== curationStatusFilter) {
+          return false;
+        }
+      }
 
       if (languageFilter !== 'all') {
         const targetCode = normalizeLangCode(languageFilter);
@@ -3215,6 +4485,8 @@ export function ArtistCatalogView({
     deferredFilterText,
     sortMode,
     sessionEdits,
+    curationStatusFilter,
+    seriesVerificationById,
   ]);
 
   const catalogMetrics = useMemo(() => {
@@ -3660,12 +4932,79 @@ export function ArtistCatalogView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode, filteredSeriesGroups, filteredEntries, excludedUploads, sessionEdits]);
 
-  const handleStartBatchUpload = async (overrideIds?: string[]) => {
+  const visibleDoneNotUploadedBatchIds = useMemo(() => {
+    if (viewMode !== 'grouped') return [];
+    return filteredSeriesGroups
+      .filter((s) => {
+        if (isSeriesExcluded(s)) return false;
+        const cov = getEffectiveSeriesCoverage(s);
+        const badge = resolveUploadBadge(getRecordForTitle(s.baseTitle));
+        const ver = seriesVerificationById.get(s.id);
+        return (
+          cov.sourced > 0 &&
+          badge.state !== 'uploaded' &&
+          ver?.statusInfo.state === 'done' &&
+          !ver?.statusInfo.isStale
+        );
+      })
+      .map((s) => s.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    viewMode,
+    filteredSeriesGroups,
+    uploadRecords,
+    excludedUploads,
+    sessionEdits,
+    seriesVerificationById,
+  ]);
+
+  const handleStartBatchUpload = async (
+    overrideIds?: string[],
+    options?: { bypassPublishGate?: boolean }
+  ) => {
     if (!catalog || startingBatch) return;
     const targetIds = overrideIds ?? selectedBatchIds;
     if (targetIds.length === 0) {
       setBatchError('Select at least one work with a gallery source to upload.');
       return;
+    }
+
+    // Publish Gate: warn with explicit confirmation if any selected series is not verified Done (or is stale)
+    if (viewMode === 'grouped' && !options?.bypassPublishGate) {
+      const unverifiedItems: PublishGateUnverifiedItem[] = [];
+      const doneIds: string[] = [];
+      for (const id of targetIds) {
+        const series = seriesGroups.find((g) => g.id === id);
+        if (!series || isSeriesExcluded(series)) continue;
+        const ver = seriesVerificationById.get(series.id);
+        const st = ver?.statusInfo.state ?? 'todo';
+        const isStale = Boolean(ver?.statusInfo.isStale);
+        if (st === 'done' && !isStale) {
+          doneIds.push(id);
+        } else {
+          unverifiedItems.push({
+            id: series.id,
+            title: getEffectiveSeriesTitle(series),
+            state: st,
+            isStale,
+            reason: isStale
+              ? 'Series changed since last Done verification'
+              : st === 'needs_attention'
+                ? ver?.statusInfo.record?.note || 'Flagged as Needs attention'
+                : ver?.preflight.failingChecks.length
+                  ? `${ver.preflight.failingChecks.length} preflight check(s) failing`
+                  : `Currently marked ${st.replace('_', ' ')}`,
+          });
+        }
+      }
+      if (unverifiedItems.length > 0) {
+        setPublishGatePending({
+          targetIds,
+          doneIds,
+          unverifiedItems,
+        });
+        return;
+      }
     }
 
     setBatchError(null);
@@ -4007,7 +5346,7 @@ export function ArtistCatalogView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           concurrency: Math.min(8, Math.max(1, chapterConcurrency)),
-          works,
+          items: works,
         }),
       });
       const data = (await res.json()) as {
@@ -4125,10 +5464,25 @@ export function ArtistCatalogView({
       {/* Compact Artist Search Header */}
       <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg p-4 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          <div className="flex items-baseline gap-2.5 min-w-0">
+          <div className="flex items-baseline gap-2.5 min-w-0 flex-wrap">
             <h1 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] whitespace-nowrap">
               Artist Catalog · MangaDot Uploader
             </h1>
+            {catalog && artistCompletionStats && (
+              <span
+                title={`${artistCompletionStats.done} verified done, ${artistCompletionStats.excluded} excluded, ${artistCompletionStats.flagged} flagged, ${artistCompletionStats.chaptersReady} chapters ready`}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold tabular-nums whitespace-nowrap ${
+                  artistCompletionStats.allFinished
+                    ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800/70'
+                    : 'bg-slate-100 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#262C3D]'
+                }`}
+              >
+                <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  {artistCompletionStats.done}/{artistCompletionStats.total} done
+                </span>
+              </span>
+            )}
             <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 hidden sm:inline">
               ·
             </span>
@@ -4235,19 +5589,32 @@ export function ArtistCatalogView({
                 <Clock className="w-3 h-3" />
                 <span>Recent:</span>
               </span>
-              {artistHistory.slice(0, 6).map((item) => (
-                <button
-                  key={`${item.scope}-${item.query}`}
-                  type="button"
-                  onClick={() => runArtistSearch(item.query, item.scope)}
-                  className="text-slate-700 dark:text-slate-300 hover:text-[#2563EB] dark:hover:text-[#60A5FA] hover:underline transition-colors cursor-pointer tabular-nums"
-                >
-                  {item.query}
-                  <span className="text-slate-400 dark:text-slate-500 ml-1">
-                    ({item.totalEntries})
-                  </span>
-                </button>
-              ))}
+              {artistHistory.slice(0, 8).map((item) => {
+                const prog = artistProgressByKey[normalizeArtistCurationKey(item.query, item.scope)];
+                const isComplete = Boolean(
+                  prog &&
+                    prog.total > 0 &&
+                    prog.done >= Math.max(1, prog.total - prog.excluded)
+                );
+                return (
+                  <button
+                    key={`${item.scope}-${item.query}`}
+                    type="button"
+                    onClick={() => runArtistSearch(item.query, item.scope)}
+                    className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-[#2563EB] dark:hover:text-[#60A5FA] hover:underline transition-colors cursor-pointer tabular-nums"
+                  >
+                    {isComplete && (
+                      <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    )}
+                    <span>{item.query}</span>
+                    <span className="text-slate-400 dark:text-slate-500">
+                      {prog && prog.total > 0
+                        ? `(${prog.done}/${prog.total})`
+                        : `(${item.totalEntries})`}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
             <button
               type="button"
@@ -4270,6 +5637,21 @@ export function ArtistCatalogView({
           </div>
         )}
       </section>
+
+      {/* Artist Queue, Background Prefetch & Artist Completion Banner */}
+      <ArtistQueueSidebar
+        queue={artistQueue}
+        activeArtistName={catalog?.query || queryInput}
+        activeScope={scope}
+        activeStats={artistCompletionStats}
+        prefetchedArtistName={prefetchedArtistName}
+        prefetchingArtistName={prefetchingArtistName}
+        onAddArtists={handleAddQueueArtists}
+        onSelectArtist={handleSelectQueueArtist}
+        onRemoveArtist={handleRemoveQueueArtist}
+        onClearCompleted={handleClearCompletedQueue}
+        onMarkArtistCompleteAndNext={handleMarkArtistCompleteAndNext}
+      />
 
       {/* MangaDot Upload Readiness Metrics Strip */}
       {catalog && (
@@ -4842,10 +6224,96 @@ export function ArtistCatalogView({
                         <span>Reset Grouping</span>
                       </button>
                     )}
+
+                    {/* Undo / Redo / History Controls */}
+                    <div className="inline-flex items-center gap-1 pl-1 border-l border-slate-200 dark:border-[#262C3D]">
+                      <button
+                        type="button"
+                        onClick={handleUndo}
+                        disabled={currentArtistHistory.length === 0}
+                        title={
+                          currentArtistHistory.length > 0
+                            ? `Undo: ${currentArtistHistory[currentArtistHistory.length - 1].label} (Ctrl+Z)`
+                            : 'Nothing to undo'
+                        }
+                        className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        <span>Undo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRedo}
+                        disabled={currentRedoStack.length === 0}
+                        title={
+                          currentRedoStack.length > 0
+                            ? `Redo: ${currentRedoStack[currentRedoStack.length - 1].label} (Ctrl+Shift+Z)`
+                            : 'Nothing to redo'
+                        }
+                        className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Redo2 className="w-3.5 h-3.5" />
+                        <span>Redo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowHistoryPanel((prev) => !prev)}
+                        title="View curation action history and rolling disk backups"
+                        className={`h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer tabular-nums ${
+                          showHistoryPanel
+                            ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                            : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330]'
+                        }`}
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>History ({currentArtistHistory.length})</span>
+                      </button>
+                    </div>
                   </>
                 )}
               </div>
             </div>
+
+            {/* Verification Status Filter Row (Grouped View) */}
+            {viewMode === 'grouped' && (
+              <div className="pt-2 border-t border-slate-100 dark:border-[#1E2330] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div
+                  role="group"
+                  aria-label="Filter by curation verification state"
+                  className="inline-flex flex-wrap items-center gap-1"
+                >
+                  <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 mr-1">
+                    Verification:
+                  </span>
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'todo', label: 'Todo' },
+                      { id: 'in_progress', label: 'In progress' },
+                      { id: 'needs_attention', label: 'Needs attention' },
+                      { id: 'done', label: 'Done' },
+                      { id: 'stale', label: 'Changed since verified' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCurationStatusFilter(opt.id)}
+                      className={`h-6 px-2 text-[11px] font-medium rounded border transition-colors cursor-pointer ${
+                        curationStatusFilter === opt.id
+                          ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                          : 'bg-slate-50 dark:bg-[#181C27] border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222736]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-slate-400 dark:text-slate-500 hidden md:inline">
+                  Tip: Drag any card onto another to merge, or Shift+drag to box-select cards
+                </span>
+              </div>
+            )}
 
             {/* Active Merge Selection Bar */}
             {mergeSelectMode && viewMode === 'grouped' && (
@@ -4857,8 +6325,8 @@ export function ArtistCatalogView({
                   </span>
                   <span className="text-slate-500 dark:text-slate-400">
                     {selectedMergeSeriesIds.length < 2
-                      ? 'Click at least one more series card or cover merge icon to open the Merge Window.'
-                      : 'Ready — open the Merge Window to switch chapters, pick cover art, sort chronologically, and choose kept vs. deleted series.'}
+                      ? 'Click or box-drag at least one more series card to open the docked Merge Studio.'
+                      : 'Ready — open the docked Merge Studio to reorganize chapters, pick covers, and choose kept vs. deleted series.'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -4879,7 +6347,7 @@ export function ArtistCatalogView({
                     className="h-7 px-3 inline-flex items-center gap-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums"
                   >
                     <GitMerge className="w-3.5 h-3.5" />
-                    <span>Open Merge Window ({selectedMergeSeriesIds.length})</span>
+                    <span>Open Merge Studio ({selectedMergeSeriesIds.length})</span>
                   </button>
                 </div>
               </div>
@@ -4892,6 +6360,19 @@ export function ArtistCatalogView({
                   <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
                     {selectedBatchIds.length} selected
                   </span>
+                  {viewMode === 'grouped' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedBatchIds(visibleDoneNotUploadedBatchIds.slice(0, 100))
+                      }
+                      disabled={visibleDoneNotUploadedBatchIds.length === 0}
+                      className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-emerald-400/60 dark:border-emerald-700/70 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/55 disabled:opacity-40 cursor-pointer tabular-nums font-medium"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>All Done &amp; Not Uploaded ({visibleDoneNotUploadedBatchIds.length})</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSelectedBatchIds(visibleReadyBatchIds.slice(0, 100))}
@@ -5069,13 +6550,28 @@ export function ArtistCatalogView({
             />
           )}
 
-          {/* Borderline Links Review Queue */}
+          {/* Per-Artist Curation Action History & Rolling Backups Panel */}
+          {showHistoryPanel && (
+            <CurationHistoryPanel
+              artistLabel={catalog.query}
+              history={currentArtistHistory}
+              backups={curationBackups}
+              restoringBackup={restoringBackup}
+              onRestoreBefore={handleRestoreBeforeHistory}
+              onRestoreBackup={(filename) => void handleRestoreDiskBackup(filename)}
+              onClose={() => setShowHistoryPanel(false)}
+            />
+          )}
+
+          {/* Ranked Suggestions Inbox (Borderline Links Review Queue) */}
           {showBorderlineReview && borderlineLinks.length > 0 && (
             <BorderlineLinksReviewPanel
               candidates={borderlineLinks}
               seriesGroups={seriesGroups}
               entriesById={new Map(catalog.entries.map((e) => [e.id, e]))}
               onDecide={handleBorderlineDecision}
+              onBulkAcceptAbove={handleBulkAcceptBorderlineAbove}
+              onBulkReject={handleBulkRejectBorderline}
               onMoveChapterToSeries={handleBorderlineMoveChapter}
               onMergeWholeSeries={handleBorderlineMergeWholeSeries}
               onOpenInMergeWindow={handleOpenBorderlineInMergeWindow}
@@ -5090,6 +6586,7 @@ export function ArtistCatalogView({
               <EmptyFilterState
                 onReset={() => {
                   setUploadFilter('all');
+                  setCurationStatusFilter('all');
                   setShowMissingOnly(false);
                   setMissingKindFilter('all');
                   setLanguageFilter('all');
@@ -5097,69 +6594,99 @@ export function ArtistCatalogView({
                 }}
               />
             ) : displayLayout === 'grid' ? (
-              <CatalogVirtualizedGrid
-                items={filteredSeriesGroups}
-                getKey={(series) => series.id}
-                renderItem={(series) => {
-                  const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
-                  const isEdited = Boolean(savedEdit?.isDirty);
-                  const displayTitle = getEffectiveSeriesTitle(series);
-                  const displayCover = getEffectiveSeriesCover(series);
-                  const coverage = getEffectiveSeriesCoverage(series);
-                  const effectiveRows =
-                    isEdited && savedEdit ? savedEdit.chapters : getSeriesChapters(series);
-                  const loadStatus = loadAllState.itemStatusById[series.id];
-                  const uniqueChapterNumbers = Array.from(
-                    new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
-                  );
-                  const uniqueLanguages = Array.from(
-                    new Set(effectiveRows.map((r) => normalizeLangCode(r.language).toUpperCase()))
-                  );
-                  const hasCompilation00 =
-                    effectiveRows.some(
-                      (r) =>
-                        r.chapterNumber.trim() === '00' ||
-                        r.title.trim().toUpperCase() === 'COMPLETE EDITION'
-                    ) || series.chapters.some((c) => c.chapterKind === 'compilation');
-                  const chapterCount = uniqueChapterNumbers.length;
-                  const missingReport = seriesMissingById.get(series.id);
-                  const badge = resolveUploadBadge(getRecordForTitle(series.baseTitle));
-                  const batchItem = batchItemById.get(series.id);
-                  const isExcluded = isSeriesExcluded(series);
-                  const isMergeSelected = selectedMergeSeriesIds.includes(series.id);
-                  const isBatchSelected = selectedBatchIds.includes(series.id);
-                  const isActive = drawerOpen && selectedSeriesId === series.id;
-                  const dateLabel = formatDateRange(series.releaseDate, series.latestReleaseDate);
+              <div
+                ref={gridContainerRef}
+                onMouseDown={handleGridMouseDown}
+                onMouseMove={handleGridMouseMove}
+                onMouseUp={handleGridMouseUp}
+                onMouseLeave={handleGridMouseUp}
+                className="relative select-none"
+              >
+                <CatalogVirtualizedGrid
+                  items={filteredSeriesGroups}
+                  getKey={(series) => series.id}
+                  renderItem={(series) => {
+                    const savedEdit = sessionEdits[getSeriesEditKey(series.id)];
+                    const isEdited = Boolean(savedEdit?.isDirty);
+                    const displayTitle = getEffectiveSeriesTitle(series);
+                    const displayCover = getEffectiveSeriesCover(series);
+                    const coverage = getEffectiveSeriesCoverage(series);
+                    const effectiveRows =
+                      isEdited && savedEdit ? savedEdit.chapters : getSeriesChapters(series);
+                    const loadStatus = loadAllState.itemStatusById[series.id];
+                    const uniqueChapterNumbers = Array.from(
+                      new Set(effectiveRows.map((r) => r.chapterNumber.trim() || '1'))
+                    );
+                    const uniqueLanguages = Array.from(
+                      new Set(effectiveRows.map((r) => normalizeLangCode(r.language).toUpperCase()))
+                    );
+                    const hasCompilation00 =
+                      effectiveRows.some(
+                        (r) =>
+                          r.chapterNumber.trim() === '00' ||
+                          r.title.trim().toUpperCase() === 'COMPLETE EDITION'
+                      ) || series.chapters.some((c) => c.chapterKind === 'compilation');
+                    const chapterCount = uniqueChapterNumbers.length;
+                    const missingReport = seriesMissingById.get(series.id);
+                    const badge = resolveUploadBadge(getRecordForTitle(series.baseTitle));
+                    const batchItem = batchItemById.get(series.id);
+                    const isExcluded = isSeriesExcluded(series);
+                    const isMergeSelected = selectedMergeSeriesIds.includes(series.id);
+                    const isBatchSelected = selectedBatchIds.includes(series.id);
+                    const isActive = drawerOpen && selectedSeriesId === series.id;
+                    const dateLabel = formatDateRange(series.releaseDate, series.latestReleaseDate);
+                    const verInfo = seriesVerificationById.get(series.id);
 
-                  return (
-                    <CatalogSeriesCard
-                      series={series}
-                      displayTitle={displayTitle}
-                      displayCover={displayCover}
-                      dateLabel={dateLabel}
-                      coverage={coverage}
-                      chapterCount={chapterCount}
-                      uniqueLanguages={uniqueLanguages}
-                      hasCompilation00={hasCompilation00}
-                      isEdited={isEdited}
-                      loadStatus={loadStatus}
-                      missingReport={missingReport}
-                      badge={badge}
-                      batchItem={batchItem}
-                      isExcluded={isExcluded}
-                      isMergeSelected={isMergeSelected}
-                      isBatchSelected={isBatchSelected}
-                      isActive={isActive}
-                      mergeSelectMode={mergeSelectMode}
-                      batchSelectMode={batchSelectMode}
-                      onSelect={handleSelectSeries}
-                      onCoverMergeClick={handleCoverMergeClick}
-                      onToggleExclude={handleToggleExcludeSeries}
-                      onEnterViewport={handleSeriesEnterViewport}
-                    />
-                  );
-                }}
-              />
+                    return (
+                      <CatalogSeriesCard
+                        series={series}
+                        displayTitle={displayTitle}
+                        displayCover={displayCover}
+                        dateLabel={dateLabel}
+                        coverage={coverage}
+                        chapterCount={chapterCount}
+                        uniqueLanguages={uniqueLanguages}
+                        hasCompilation00={hasCompilation00}
+                        isProbableCompleteEdition={verInfo?.isProbableCompleteEdition}
+                        curationState={verInfo?.statusInfo.state}
+                        isDoneStale={verInfo?.statusInfo.isStale}
+                        curationNote={verInfo?.statusInfo.record?.note}
+                        isEdited={isEdited}
+                        loadStatus={loadStatus}
+                        missingReport={missingReport}
+                        badge={badge}
+                        batchItem={batchItem}
+                        isExcluded={isExcluded}
+                        isMergeSelected={isMergeSelected}
+                        isBatchSelected={isBatchSelected}
+                        isActive={isActive}
+                        mergeSelectMode={mergeSelectMode}
+                        batchSelectMode={batchSelectMode}
+                        onSelect={handleSelectSeries}
+                        onCoverMergeClick={handleCoverMergeClick}
+                        onToggleExclude={handleToggleExcludeSeries}
+                        onEnterViewport={handleSeriesEnterViewport}
+                        onSelectSimilar={handleSelectSimilar}
+                        onSelectSameBaseTitle={handleSelectSameBaseTitle}
+                        onRequestUnmerge={(target) => setUnmergeTargetSeries(target)}
+                        onDragMergeDrop={handleDragMergeDrop}
+                      />
+                    );
+                  }}
+                />
+                {marqueeRect && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute z-30 border-2 border-[#2563EB] bg-[#2563EB]/15 rounded-xs"
+                    style={{
+                      left: Math.min(marqueeRect.startX, marqueeRect.currentX),
+                      top: Math.min(marqueeRect.startY, marqueeRect.currentY),
+                      width: Math.abs(marqueeRect.currentX - marqueeRect.startX),
+                      height: Math.abs(marqueeRect.currentY - marqueeRect.startY),
+                    }}
+                  />
+                )}
+              </div>
             ) : (
               <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg divide-y divide-slate-100 dark:divide-[#1E2330]">
                 {filteredSeriesGroups.map((series) => {
@@ -5969,18 +7496,29 @@ export function ArtistCatalogView({
                   </button>
 
                   {activeDrawerData.series && activeDrawerData.series.chapters.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowChapterSplitPanel((prev) => !prev)}
-                      className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                        showChapterSplitPanel
-                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
-                          : 'bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-slate-100 dark:hover:bg-[#222736]'
-                      }`}
-                    >
-                      <Split className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Split Grouping</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setUnmergeTargetSeries(activeDrawerData.series)}
+                        title="Unmerge this series (restore snapshot, return to auto, or separate all)"
+                        className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-slate-100 dark:hover:bg-[#222736] transition-colors cursor-pointer"
+                      >
+                        <GitFork className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Unmerge</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowChapterSplitPanel((prev) => !prev)}
+                        className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          showChapterSplitPanel
+                            ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                            : 'bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-slate-100 dark:hover:bg-[#222736]'
+                        }`}
+                      >
+                        <Split className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Split Grouping</span>
+                      </button>
+                    </>
                   )}
 
                   {activeDrawerData.primaryEntry && (
@@ -6029,6 +7567,21 @@ export function ArtistCatalogView({
                   >
                     MangaDot Upload
                   </button>
+                  {activeDrawerData.series && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={drawerTab === 'chapters'}
+                      onClick={() => setDrawerTab('chapters')}
+                      className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                        drawerTab === 'chapters'
+                          ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Chapter Table &amp; Lanes ({activeDrawerData.effectiveChapters.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="tab"
@@ -6107,6 +7660,55 @@ export function ArtistCatalogView({
 
             {/* Drawer Body — keep MangaDotUploadWorkbench mounted across tab switches to preserve state */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {/* 7-Point Automatic Preflight Verification & "Done & Next" Stepper */}
+              {activeDrawerData.series && (() => {
+                const ver = seriesVerificationById.get(activeDrawerData.series.id);
+                if (!ver) return null;
+                const activeList =
+                  filteredSeriesGroups.length > 0 ? filteredSeriesGroups : seriesGroups;
+                const currentIdx = Math.max(
+                  0,
+                  activeList.findIndex((s) => s.id === activeDrawerData.series!.id)
+                );
+                const hasNextUndone = activeList.some((s) => {
+                  if (s.id === activeDrawerData.series!.id) return false;
+                  const v = seriesVerificationById.get(s.id);
+                  const st = v?.statusInfo.state ?? 'todo';
+                  return st !== 'excluded' && (st !== 'done' || Boolean(v?.statusInfo.isStale));
+                });
+                return (
+                  <SeriesPreflightPanel
+                    seriesIndex={currentIdx}
+                    totalSeriesCount={activeList.length}
+                    statusInfo={ver.statusInfo}
+                    preflight={ver.preflight}
+                    hasNextUndone={hasNextUndone}
+                    onStepPrev={() => handleStepDrawerSeries(-1)}
+                    onStepNext={() => handleStepDrawerSeries(1)}
+                    onSetState={(nextState, opts) =>
+                      handleSetSeriesStatus(activeDrawerData.series!, nextState, opts)
+                    }
+                    onDoneAndNext={(acks) => handleDoneAndNext(activeDrawerData.series!, acks)}
+                    onMarkAllCompleteEditionsIntentional={
+                      ver.isProbableCompleteEdition
+                        ? () => handleMarkCompleteEditionsIntentional(activeDrawerData.series!)
+                        : undefined
+                    }
+                  />
+                );
+              })()}
+
+              {/* Find Related Series — pull ranked candidates directly into this series */}
+              {activeDrawerData.series && (
+                <FindRelatedSeriesPanel
+                  currentSeries={activeDrawerData.series}
+                  allSeries={seriesGroups}
+                  onPullSeriesIntoCurrent={(candidate) =>
+                    handlePullRelatedSeries(activeDrawerData.series!, candidate)
+                  }
+                />
+              )}
+
               {/* Chapter Cover Art / First Page Strip */}
               {activeDrawerData.effectiveChapters.length > 0 && (
                 <section
@@ -6266,6 +7868,9 @@ export function ArtistCatalogView({
                           title: c.entry.displayTitle,
                           pageCount: c.entry.pageCount!,
                         }));
+                      const existingStandalone = activeDrawerData.effectiveChapters.filter(
+                        (ch) => !/^(?:0|00)$/.test(ch.chapterNumber.trim()) && ch.chapterType !== 'complete'
+                      );
                       setBundleSplitContext({
                         bundle,
                         target: {
@@ -6275,6 +7880,7 @@ export function ArtistCatalogView({
                           sourceTypeHint: acqEd?.source === 'nhentai' ? 'nhentai' : 'e-hentai',
                           seriesChapterPageCounts:
                             siblingCounts.length >= 2 ? siblingCounts : undefined,
+                          existingStandaloneChapters: existingStandalone,
                         },
                       });
                     }}
@@ -6306,10 +7912,42 @@ export function ArtistCatalogView({
                 />
               </div>
 
+              {drawerTab === 'chapters' && activeDrawerData.series && (
+                <ChapterTableAndLanesPanel
+                  series={activeDrawerData.series}
+                  artistKey={currentArtistKey}
+                  chapters={activeDrawerData.effectiveChapters}
+                  currentTitle={activeDrawerData.title}
+                  currentCoverUrl={
+                    activeDrawerData.savedSnapshot?.draft.coverUrl ||
+                    activeDrawerData.metadata.coverUrl ||
+                    activeDrawerData.series.coverUrl ||
+                    ''
+                  }
+                  rules={classificationRules}
+                  onChangeChapters={handleUpdateChaptersFromTable}
+                  onSelectTitle={handleSelectTitleFromPicker}
+                  onSelectCover={handleSelectCoverFromPicker}
+                  onSaveRules={handleSaveClassificationRules}
+                />
+              )}
+
               <CompilationSplitModal
                 target={bundleSplitContext?.target ?? null}
                 onClose={() => setBundleSplitContext(null)}
-                onApproveSplit={(proposals: SplitProposalItem[]) => {
+                onMarkIntentionalCompilation={
+                  activeDrawerData.series
+                    ? () => {
+                        handleMarkCompleteEditionsIntentional(activeDrawerData.series!);
+                        setBundleSplitContext(null);
+                      }
+                    : undefined
+                }
+                onApproveSplit={(
+                  proposals: SplitProposalItem[],
+                  _inspection,
+                  dedupChoices?: SplitDedupChoiceMap
+                ) => {
                   if (!bundleSplitContext || !activeDrawerData) return;
                   const { bundle } = bundleSplitContext;
                   const acqEd =
@@ -6332,7 +7970,7 @@ export function ArtistCatalogView({
 
                   const editKey = activeDrawerData.editKey;
                   const baseSnapshot: WorkbenchEditSnapshot = activeDrawerData.savedSnapshot ?? {
-                    draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata),
+                    draft: buildMangaDotDraftFromMetadata(activeDrawerData.metadata).draft,
                     targetMode:
                       activeDrawerData.badge.mangaId !== undefined ? 'existing-id' : 'create-new',
                     existingMangaId:
@@ -6375,11 +8013,25 @@ export function ArtistCatalogView({
                       : [],
                   };
 
+                  // Filter proposals if the user chose 'standalone' for any conflicting chapter numbers
+                  const filteredProposals = dedupChoices
+                    ? proposals.filter((p) => dedupChoices[p.chapterNumber.trim()] !== 'standalone')
+                    : proposals;
+
+                  // Remove existing standalone chapters where the user chose 'split'
+                  const preFilteredChapters = dedupChoices
+                    ? baseSnapshot.chapters.filter((ch) => {
+                        if (ch.id === sourceChapter.id) return true;
+                        const num = ch.chapterNumber.trim();
+                        return dedupChoices[num] !== 'split';
+                      })
+                    : baseSnapshot.chapters;
+
                   const applied = applyUniversalChapterSplit({
-                    chapters: baseSnapshot.chapters,
+                    chapters: preFilteredChapters,
                     splitBackups: baseSnapshot.splitBackups ?? [],
                     sourceChapter,
-                    proposals,
+                    proposals: filteredProposals.length > 0 ? filteredProposals : proposals,
                     sourceLabel: bundle.entry.displayTitle,
                   });
 
@@ -6422,7 +8074,7 @@ export function ArtistCatalogView({
         </div>
       )}
 
-      {/* Interactive Dynamic Series Merge Window Modal */}
+      {/* Docked Side Panel / Modal Merge Studio */}
       {mergeWindowOpen && (
         <SeriesMergeWindowModal
           selectedSeries={selectedMergeSeriesIds
@@ -6432,9 +8084,90 @@ export function ArtistCatalogView({
             Object.entries(resolvedCache).map(([id, rec]) => [id, rec.metadata.coverUrl])
           )}
           splitCountByEntryId={splitCountByEntryId}
+          defaultDocked={true}
           onClose={() => setMergeWindowOpen(false)}
           onApply={handleApplyMergeWindow}
         />
+      )}
+
+      {/* Series Unmerge Dialog (3 choices: restore snapshot, return auto, separate all) */}
+      <SeriesUnmergeDialog
+        series={unmergeTargetSeries}
+        hasMatchingSnapshot={Boolean(
+          unmergeTargetSeries &&
+            currentArtistHistory.some((h) => {
+              const memberSet = new Set(unmergeTargetSeries.chapters.map((c) => c.entryId));
+              return (
+                h.affectedMemberIds?.some((id) => memberSet.has(id)) ||
+                h.overridesBefore.forcedMerges.some((g) => g.some((id) => memberSet.has(id)))
+              );
+            })
+        )}
+        snapshotLabel={
+          unmergeTargetSeries
+            ? [...currentArtistHistory].reverse().find((h) => {
+                const memberSet = new Set(unmergeTargetSeries.chapters.map((c) => c.entryId));
+                return (
+                  h.affectedMemberIds?.some((id) => memberSet.has(id)) ||
+                  h.overridesBefore.forcedMerges.some((g) => g.some((id) => memberSet.has(id)))
+                );
+              })?.label
+            : undefined
+        }
+        onUnmerge={handleUnmergeSeries}
+        onClose={() => setUnmergeTargetSeries(null)}
+      />
+
+      {/* Publish Gate Confirmation Modal (warns when uploading non-Done or stale series) */}
+      <PublishGateConfirmModal
+        open={Boolean(publishGatePending)}
+        totalRequested={publishGatePending?.targetIds.length ?? 0}
+        doneVerifiedCount={publishGatePending?.doneIds.length ?? 0}
+        unverifiedItems={publishGatePending?.unverifiedItems ?? []}
+        onProceedAll={() => {
+          const ids = publishGatePending?.targetIds;
+          setPublishGatePending(null);
+          if (ids && ids.length > 0) {
+            void handleStartBatchUpload(ids, { bypassPublishGate: true });
+          }
+        }}
+        onProceedOnlyDone={() => {
+          const ids = publishGatePending?.doneIds;
+          setPublishGatePending(null);
+          if (ids && ids.length > 0) {
+            void handleStartBatchUpload(ids, { bypassPublishGate: true });
+          }
+        }}
+        onCancel={() => setPublishGatePending(null)}
+      />
+
+      {/* Post-Merge / Curation Action Feedback Toast with Instant Undo */}
+      {postMergeToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-xl w-[calc(100%-2rem)] flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-slate-900 dark:bg-[#1E2436] text-white border border-slate-700 dark:border-[#333C56] shadow-2xl text-xs"
+        >
+          <span className="truncate font-medium">{postMergeToast.label}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleUndo}
+              className="px-2.5 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Undo2 className="w-3 h-3" />
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPostMergeToast(null)}
+              aria-label="Dismiss notification"
+              className="p-1 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
