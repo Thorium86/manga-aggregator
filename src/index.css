@@ -2,23 +2,143 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: "DM Sans Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "DM Sans Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Core semantic surfaces & ink */
+  --color-app: var(--c-app);
+  --color-rail: var(--c-rail);
+  --color-panel: var(--c-panel);
+  --color-raised: var(--c-raised);
+  --color-inset: var(--c-inset);
+  --color-hover: var(--c-hover);
+  --color-selected: var(--c-selected);
+  --color-line: var(--c-line);
+  --color-line-strong: var(--c-line-strong);
+  --color-fg: var(--c-fg);
+  --color-fg-muted: var(--c-fg-muted);
+  --color-fg-faint: var(--c-fg-faint);
+  --color-accent: var(--c-accent);
+  --color-accent-hover: var(--c-accent-hover);
+  --color-accent-fg: var(--c-accent-fg);
+  --color-accent-soft: var(--c-accent-soft);
+
+  /* Semantic status palette (the only chromatic accents in the workbench) */
+  --color-ok: var(--c-ok);
+  --color-ok-bg: var(--c-ok-bg);
+  --color-warn: var(--c-warn);
+  --color-warn-bg: var(--c-warn-bg);
+  --color-danger: var(--c-danger);
+  --color-danger-bg: var(--c-danger-bg);
+  --color-info: var(--c-info);
+  --color-info-bg: var(--c-info-bg);
+  --color-run: var(--c-run);
+  --color-run-bg: var(--c-run-bg);
+}
+
+:root {
+  color-scheme: light;
+  --c-app: #f4f5f8;
+  --c-rail: #ebeef3;
+  --c-panel: #ffffff;
+  --c-raised: #f8f9fb;
+  --c-inset: #eff1f5;
+  --c-hover: #e7ebf2;
+  --c-selected: #dbeafe;
+  --c-line: #d6dbe5;
+  --c-line-strong: #b4bdd0;
+  --c-fg: #0f172a;
+  --c-fg-muted: #475569;
+  --c-fg-faint: #64748b;
+  --c-accent: #2563eb;
+  --c-accent-hover: #1d4ed8;
+  --c-accent-fg: #ffffff;
+  --c-accent-soft: #eff6ff;
+
+  --c-ok: #15803d;
+  --c-ok-bg: #dcfce7;
+  --c-warn: #b45309;
+  --c-warn-bg: #fef3c7;
+  --c-danger: #b91c1c;
+  --c-danger-bg: #fee2e2;
+  --c-info: #1d4ed8;
+  --c-info-bg: #dbeafe;
+  --c-run: #6d28d9;
+  --c-run-bg: #ede9fe;
+
+  /* Density defaults (compact) */
+  --row-h: 28px;
+  --control-h: 28px;
+  --gap: 8px;
+}
+
+.dark {
+  color-scheme: dark;
+  --c-app: #0b0d12;
+  --c-rail: #10131b;
+  --c-panel: #12151e;
+  --c-raised: #181c27;
+  --c-inset: #0e1119;
+  --c-hover: #1d2230;
+  --c-selected: #172554;
+  --c-line: #242938;
+  --c-line-strong: #374057;
+  --c-fg: #f1f5f9;
+  --c-fg-muted: #94a3b8;
+  --c-fg-faint: #7c899e;
+  --c-accent: #3b82f6;
+  --c-accent-hover: #2563eb;
+  --c-accent-fg: #ffffff;
+  --c-accent-soft: #172554;
+
+  --c-ok: #4ade80;
+  --c-ok-bg: #052e16;
+  --c-warn: #fbbf24;
+  --c-warn-bg: #451a03;
+  --c-danger: #f87171;
+  --c-danger-bg: #450a0a;
+  --c-info: #60a5fa;
+  --c-info-bg: #172554;
+  --c-run: #a78bfa;
+  --c-run-bg: #2e1065;
+}
+
+[data-density="compact"] {
+  --row-h: 28px;
+  --control-h: 28px;
+  --gap: 8px;
+}
+
+[data-density="default"] {
+  --row-h: 34px;
+  --control-h: 32px;
+  --gap: 10px;
+}
+
+[data-density="comfortable"] {
+  --row-h: 42px;
+  --control-h: 36px;
+  --gap: 12px;
 }
 
 @layer base {
-  :root {
-    color-scheme: light;
-  }
-
-  .dark {
-    color-scheme: dark;
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
   }
 
   body {
     font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
     letter-spacing: 0;
+    background-color: var(--c-app);
+    color: var(--c-fg);
   }
 
   .dark body {
@@ -29,13 +149,12 @@
   h2,
   h3,
   h4 {
-    font-family: var(--font-display);
+    font-family: var(--font-sans);
     text-wrap: balance;
   }
 
   code,
-  pre,
-  kbd {
+  pre {
     font-family: var(--font-mono);
   }
 
@@ -44,21 +163,48 @@
   input:focus-visible,
   textarea:focus-visible,
   select:focus-visible,
-  summary:focus-visible {
-    outline: 2px solid #3b82f6;
-    outline-offset: 2px;
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--c-accent);
+    outline-offset: 1px;
   }
 }
 
-/* Smooth slide-over drawer keyframes using compositor-only transform/opacity */
-@keyframes drawerSlideIn {
+/* Workbench density helpers */
+.wb-row {
+  min-height: var(--row-h);
+}
+
+.wb-control {
+  height: var(--control-h);
+}
+
+/* Subtle workbench scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+/* Compositor-only animations */
+@keyframes panelSlideIn {
   from {
     opacity: 0;
-    transform: translateX(24px);
+    transform: translateX(16px);
   }
   to {
     opacity: 1;
     transform: translateX(0);
+  }
+}
+
+@keyframes modalScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
   }
 }
 
@@ -72,15 +218,20 @@
 }
 
 .animate-drawer-in {
-  animation: drawerSlideIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: panelSlideIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-modal-in {
+  animation: modalScaleIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-backdrop-in {
-  animation: backdropFadeIn 160ms ease-out forwards;
+  animation: backdropFadeIn 140ms ease-out forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-drawer-in,
+  .animate-modal-in,
   .animate-backdrop-in {
     animation: none;
   }

@@ -321,18 +321,18 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
   return (
     <section
       aria-label="Chapter classification table and language-lane matrix"
-      className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg overflow-hidden"
+      className="bg-panel border border-line rounded-lg overflow-hidden"
     >
       {/* Top Bar */}
-      <div className="px-3.5 py-2.5 bg-slate-50/80 dark:bg-[#151926] border-b border-slate-200 dark:border-[#242938] flex flex-wrap items-center justify-between gap-2">
+      <div className="px-3.5 py-2.5 bg-raised border-b border-line flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#0B0D12] p-0.5 text-[11px]">
+          <div className="inline-flex rounded border border-line bg-inset p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => setMode('table')}
               className={`px-2 py-0.5 rounded inline-flex items-center gap-1 font-medium cursor-pointer ${
                 mode === 'table'
-                  ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
+                  ? 'bg-slate-900 dark:bg-accent text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
@@ -344,7 +344,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
               onClick={() => setMode('lanes')}
               className={`px-2 py-0.5 rounded inline-flex items-center gap-1 font-medium cursor-pointer ${
                 mode === 'lanes'
-                  ? 'bg-slate-900 dark:bg-[#2563EB] text-white'
+                  ? 'bg-slate-900 dark:bg-accent text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
@@ -354,7 +354,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
           </div>
 
           {(diagnostics.duplicateIssues.length > 0 || diagnostics.gapNumbers.length > 0) && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#FBBF24] font-mono tabular-nums">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warn font-mono tabular-nums">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               {diagnostics.duplicateIssues.length > 0 && (
                 <span>{diagnostics.duplicateIssues.length} dup</span>
@@ -381,7 +381,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
           <button
             type="button"
             onClick={handleRenumberFromOrder}
-            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer whitespace-nowrap"
+            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-slate-700 dark:text-slate-200 font-medium hover:bg-hover cursor-pointer whitespace-nowrap"
           >
             <Hash className="w-3 h-3" />
             <span>Renumber</span>
@@ -390,7 +390,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             type="button"
             onClick={() => handleAutoSort('number')}
             title="Auto-sort chapters by number"
-            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer whitespace-nowrap"
+            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-slate-700 dark:text-slate-200 font-medium hover:bg-hover cursor-pointer whitespace-nowrap"
           >
             <ArrowUpDown className="w-3 h-3" />
             <span>Sort #</span>
@@ -399,7 +399,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             type="button"
             onClick={() => handleAutoSort('date')}
             title="Auto-sort chapters by release date"
-            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer whitespace-nowrap"
+            className="h-7 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-slate-700 dark:text-slate-200 font-medium hover:bg-hover cursor-pointer whitespace-nowrap"
           >
             <span>Sort Date</span>
           </button>
@@ -408,8 +408,8 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             onClick={() => setShowPickers((prev) => !prev)}
             className={`h-7 px-2 inline-flex items-center gap-1 rounded border font-medium cursor-pointer whitespace-nowrap ${
               showPickers
-                ? 'border-[#2563EB] bg-[#2563EB] text-white'
-                : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E2330]'
+                ? 'border-accent bg-accent text-white'
+                : 'border-line bg-panel text-slate-700 dark:text-slate-200 hover:bg-hover'
             }`}
           >
             <ImageIcon className="w-3 h-3" />
@@ -420,8 +420,8 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             onClick={() => setShowRulesPanel((prev) => !prev)}
             className={`h-7 px-2 inline-flex items-center gap-1 rounded border font-medium cursor-pointer whitespace-nowrap tabular-nums ${
               showRulesPanel
-                ? 'border-[#2563EB] bg-[#2563EB] text-white'
-                : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E2330]'
+                ? 'border-accent bg-accent text-white'
+                : 'border-line bg-panel text-slate-700 dark:text-slate-200 hover:bg-hover'
             }`}
           >
             <Wand2 className="w-3 h-3" />
@@ -432,7 +432,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
 
       {/* Title & Cover Pickers across Sources */}
       {showPickers && (
-        <div className="px-3.5 py-3 border-b border-slate-200 dark:border-[#242938] bg-slate-50/50 dark:bg-[#0D1017] space-y-3">
+        <div className="px-3.5 py-3 border-b border-line bg-inset space-y-3">
           {sourceCandidates.titles.length > 0 && (
             <div className="space-y-1.5">
               <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
@@ -448,8 +448,8 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                       onClick={() => onSelectTitle(opt.title)}
                       className={`px-2 py-1 rounded border text-[11px] text-left max-w-xs truncate transition-colors cursor-pointer ${
                         active
-                          ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-950/40 text-[#1D4ED8] dark:text-[#93C5FD] font-semibold'
-                          : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-700 dark:text-slate-300 hover:border-[#2563EB]'
+                          ? 'border-accent bg-blue-50 dark:bg-blue-950/40 text-accent font-semibold'
+                          : 'border-line bg-panel text-slate-700 dark:text-slate-300 hover:border-accent'
                       }`}
                       title={`${opt.source}: ${opt.title}`}
                     >
@@ -480,8 +480,8 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                       title={cov.label}
                       className={`relative w-14 h-20 rounded border overflow-hidden shrink-0 cursor-pointer transition-all ${
                         picked
-                          ? 'border-[#2563EB] ring-2 ring-[#2563EB]/40'
-                          : 'border-slate-200 dark:border-[#262C3D] opacity-85 hover:opacity-100'
+                          ? 'border-accent ring-2 ring-accent/40'
+                          : 'border-line opacity-85 hover:opacity-100'
                       }`}
                     >
                       <img
@@ -492,7 +492,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                         className="w-full h-full object-cover"
                       />
                       {picked && (
-                        <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-[#2563EB] text-white flex items-center justify-center">
+                        <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-accent text-white flex items-center justify-center">
                           <Check className="w-2.5 h-2.5" />
                         </span>
                       )}
@@ -510,16 +510,16 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
 
       {/* Saved Classification Rules Panel */}
       {showRulesPanel && (
-        <div className="px-3.5 py-3 border-b border-slate-200 dark:border-[#242938] bg-slate-50/70 dark:bg-[#0E1119] space-y-2.5 text-xs">
+        <div className="px-3.5 py-3 border-b border-line bg-inset space-y-2.5 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <p className="font-semibold text-slate-900 dark:text-[#F1F5F9]">
+            <p className="font-semibold text-fg">
               Saved Classification Rules (Auto-Applied on Future Loads)
             </p>
             {activeRules.length > 0 && (
               <button
                 type="button"
                 onClick={handleRunRulesNow}
-                className="h-6 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-medium cursor-pointer"
+                className="h-6 px-2 rounded bg-accent hover:bg-accent-hover text-white text-[11px] font-medium cursor-pointer"
               >
                 Apply Now
               </button>
@@ -530,7 +530,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             <select
               value={ruleScope}
               onChange={(e) => setRuleScope(e.target.value as 'artist' | 'global')}
-              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 px-2 rounded border border-line bg-inset text-xs"
             >
               <option value="artist">This Artist</option>
               <option value="global">Global</option>
@@ -538,7 +538,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             <select
               value={ruleField}
               onChange={(e) => setRuleField(e.target.value as 'title' | 'source' | 'scanlator')}
-              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 px-2 rounded border border-line bg-inset text-xs"
             >
               <option value="title">Title</option>
               <option value="source">Source URL</option>
@@ -547,7 +547,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             <select
               value={ruleOp}
               onChange={(e) => setRuleOp(e.target.value as 'contains' | 'regex' | 'equals')}
-              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 px-2 rounded border border-line bg-inset text-xs"
             >
               <option value="contains">contains</option>
               <option value="equals">equals</option>
@@ -558,7 +558,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
               value={rulePattern}
               onChange={(e) => setRulePattern(e.target.value)}
               placeholder="e.g. [Chinese]"
-              className="sm:col-span-3 h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="sm:col-span-3 h-7 px-2 rounded border border-line bg-inset text-xs"
             />
           </div>
 
@@ -567,7 +567,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             <select
               value={ruleActionLang}
               onChange={(e) => setRuleActionLang(e.target.value)}
-              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 px-2 rounded border border-line bg-inset text-xs"
             >
               <option value="">Language (unchanged)</option>
               {LANGUAGE_OPTIONS.map((opt) => (
@@ -581,12 +581,12 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
               value={ruleActionScanlator}
               onChange={(e) => setRuleActionScanlator(e.target.value)}
               placeholder="Scanlator (optional)"
-              className="h-7 w-40 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 w-40 px-2 rounded border border-line bg-inset text-xs"
             />
             <select
               value={ruleActionType}
               onChange={(e) => setRuleActionType(e.target.value as '' | ChapterTypeKind)}
-              className="h-7 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+              className="h-7 px-2 rounded border border-line bg-inset text-xs"
             >
               <option value="">Type (unchanged)</option>
               {CHAPTER_TYPE_OPTIONS.map((t) => (
@@ -598,17 +598,17 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             <button
               type="button"
               onClick={handleAddRule}
-              className="h-7 px-2.5 inline-flex items-center gap-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-medium cursor-pointer"
+              className="h-7 px-2.5 inline-flex items-center gap-1 rounded bg-accent hover:bg-accent-hover text-white font-medium cursor-pointer"
             >
               <Plus className="w-3 h-3" />
               <span>Save Rule</span>
             </button>
           </div>
 
-          {ruleError && <p className="text-[11px] text-[#DC2626] dark:text-[#FCA5A5]">{ruleError}</p>}
+          {ruleError && <p className="text-[11px] text-danger">{ruleError}</p>}
 
           {activeRules.length > 0 && (
-            <div className="divide-y divide-slate-200/70 dark:divide-[#1E2330] rounded border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E]">
+            <div className="divide-y divide-slate-200/70 divide-line rounded border border-line bg-panel">
               {activeRules.map((r) => (
                 <div key={r.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
                   <span className="truncate font-mono">
@@ -626,7 +626,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                     type="button"
                     onClick={() => onSaveRules(rules.filter((item) => item.id !== r.id))}
                     aria-label="Delete rule"
-                    className="p-1 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                    className="p-1 text-slate-400 hover:text-danger cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -640,14 +640,14 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
       {/* Bulk Set Bar when >= 1 row selected in Table Mode */}
       {mode === 'table' && selectedIds.size > 0 && (
         <div className="px-3.5 py-2 bg-blue-50/70 dark:bg-blue-950/25 border-b border-blue-200/80 dark:border-blue-900/50 flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-[#1D4ED8] dark:text-[#93C5FD] tabular-nums">
+          <span className="font-semibold text-accent tabular-nums">
             {selectedIds.size} selected
           </span>
           <select
             aria-label="Bulk set language"
             value={bulkLang}
             onChange={(e) => setBulkLang(e.target.value)}
-            className="h-7 px-2 rounded border border-blue-200 dark:border-blue-900 bg-white dark:bg-[#0B0D12] text-xs"
+            className="h-7 px-2 rounded border border-blue-200 dark:border-blue-900 bg-inset text-xs"
           >
             <option value="">Set Language…</option>
             {LANGUAGE_OPTIONS.map((opt) => (
@@ -661,13 +661,13 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
             value={bulkScanlator}
             onChange={(e) => setBulkScanlator(e.target.value)}
             placeholder="Set scanlator…"
-            className="h-7 w-36 px-2 rounded border border-blue-200 dark:border-blue-900 bg-white dark:bg-[#0B0D12] text-xs"
+            className="h-7 w-36 px-2 rounded border border-blue-200 dark:border-blue-900 bg-inset text-xs"
           />
           <select
             aria-label="Bulk set chapter type"
             value={bulkType}
             onChange={(e) => setBulkType(e.target.value as '' | ChapterTypeKind)}
-            className="h-7 px-2 rounded border border-blue-200 dark:border-blue-900 bg-white dark:bg-[#0B0D12] text-xs"
+            className="h-7 px-2 rounded border border-blue-200 dark:border-blue-900 bg-inset text-xs"
           >
             <option value="">Set Type…</option>
             {CHAPTER_TYPE_OPTIONS.map((t) => (
@@ -679,7 +679,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
           <button
             type="button"
             onClick={handleBulkApply}
-            className="h-7 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold cursor-pointer"
+            className="h-7 px-2.5 rounded bg-accent hover:bg-accent-hover text-white font-semibold cursor-pointer"
           >
             Apply to {selectedIds.size}
           </button>
@@ -697,7 +697,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
       {mode === 'table' ? (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-[#0E1119] text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-[#242938]">
+            <thead className="bg-inset text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-b border-line">
               <tr>
                 <th className="px-2 py-2 w-7">
                   <input
@@ -705,7 +705,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                     aria-label="Select all chapters"
                     checked={chapters.length > 0 && selectedIds.size === chapters.length}
                     onChange={toggleAll}
-                    className="rounded accent-[#2563EB]"
+                    className="rounded accent-accent"
                   />
                 </th>
                 <th className="px-1 py-2 w-5"></th>
@@ -716,7 +716,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                 <th className="px-2 py-2">Title &amp; Inferred Hints</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-[#1E2330]">
+            <tbody className="divide-y divide-line">
               {chapters.map((ch, idx) => {
                 const inf = inferencesById.get(ch.id);
                 const checked = selectedIds.has(ch.id);
@@ -730,7 +730,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                     className={`transition-colors ${
                       checked
                         ? 'bg-blue-50/50 dark:bg-blue-950/20'
-                        : 'hover:bg-slate-50/70 dark:hover:bg-[#171B26]/70'
+                        : 'hover:bg-hover/70'
                     }`}
                   >
                     <td className="px-2 py-1.5">
@@ -738,7 +738,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                         type="checkbox"
                         checked={checked}
                         onChange={() => toggleRow(ch.id)}
-                        className="rounded accent-[#2563EB]"
+                        className="rounded accent-accent"
                       />
                     </td>
                     <td className="px-1 py-1.5 text-slate-400 cursor-grab" title="Drag to reorder">
@@ -749,14 +749,14 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                         type="text"
                         value={ch.chapterNumber}
                         onChange={(e) => updateChapter(ch.id, { chapterNumber: e.target.value })}
-                        className="w-14 h-7 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] font-mono text-xs text-center tabular-nums"
+                        className="w-14 h-7 px-1.5 rounded border border-line bg-inset font-mono text-xs text-center tabular-nums"
                       />
                     </td>
                     <td className="px-2 py-1.5">
                       <select
                         value={normalizeLanguageCode(ch.language, 'en')}
                         onChange={(e) => updateChapter(ch.id, { language: e.target.value })}
-                        className="w-full h-7 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-xs"
+                        className="w-full h-7 px-1.5 rounded border border-line bg-inset text-xs"
                       >
                         {LANGUAGE_OPTIONS.map((opt) => (
                           <option key={opt.code} value={opt.code}>
@@ -777,7 +777,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                               : 'Scanlator…'
                         }
                         onChange={(e) => updateChapter(ch.id, { scanlationGroup: e.target.value })}
-                        className="w-full h-7 px-2 rounded border border-slate-200 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-xs"
+                        className="w-full h-7 px-2 rounded border border-line bg-inset text-xs"
                       />
                     </td>
                     <td className="px-2 py-1.5">
@@ -786,7 +786,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                         onChange={(e) =>
                           updateChapter(ch.id, { chapterType: e.target.value as ChapterTypeKind })
                         }
-                        className="w-full h-7 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-xs"
+                        className="w-full h-7 px-1.5 rounded border border-line bg-inset text-xs"
                       >
                         {CHAPTER_TYPE_OPTIONS.map((t) => (
                           <option key={t.value} value={t.value}>
@@ -796,7 +796,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                       </select>
                     </td>
                     <td className="px-2 py-1.5 min-w-[180px]">
-                      <p className="font-medium text-slate-900 dark:text-[#F1F5F9] truncate max-w-xs">
+                      <p className="font-medium text-fg truncate max-w-xs">
                         {ch.title || `Chapter ${ch.chapterNumber}`}
                       </p>
                       {inf && (inf.suggestedLanguage || inf.suggestedScanlator) && (
@@ -807,7 +807,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                               onClick={() =>
                                 updateChapter(ch.id, { language: inf.suggestedLanguage! })
                               }
-                              className="hover:text-[#2563EB] cursor-pointer"
+                              className="hover:text-accent cursor-pointer"
                             >
                               lang:{inf.suggestedLanguage} ({Math.round(inf.languageConfidence * 100)}%)
                             </button>
@@ -818,7 +818,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                               onClick={() =>
                                 updateChapter(ch.id, { scanlationGroup: inf.suggestedScanlator! })
                               }
-                              className="hover:text-[#2563EB] cursor-pointer"
+                              className="hover:text-accent cursor-pointer"
                             >
                               · tl:{inf.suggestedScanlator} ({Math.round(inf.scanlatorConfidence * 100)}%)
                             </button>
@@ -836,7 +836,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
         /* Language-Lane Matrix View */
         <div className="p-3.5 space-y-2.5 overflow-x-auto">
           {(laneMatrix.duplicateIssues.length > 0 || laneMatrix.gapNumbers.length > 0) && (
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#B45309] dark:text-[#FBBF24] bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 rounded px-3 py-1.5 font-mono tabular-nums">
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-warn bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 rounded px-3 py-1.5 font-mono tabular-nums">
               {laneMatrix.duplicateIssues.length > 0 && (
                 <span>Duplicates: {laneMatrix.duplicateIssues.join(', ')}</span>
               )}
@@ -848,7 +848,7 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
 
           <table className="w-full text-left text-xs border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 dark:border-[#242938] text-[11px] text-slate-500 dark:text-slate-400">
+              <tr className="border-b border-line text-[11px] text-slate-500 dark:text-slate-400">
                 <th className="py-1.5 pr-3 font-mono w-20">Chapter</th>
                 {laneMatrix.languages.map((lang) => (
                   <th key={lang} className="py-1.5 px-2 font-mono uppercase">
@@ -857,13 +857,13 @@ export const ChapterTableAndLanesPanel: React.FC<ChapterTableAndLanesPanelProps>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-[#1E2330]">
+            <tbody className="divide-y divide-line">
               {laneMatrix.rows.map((row) => (
                 <tr key={row.chapterKey}>
                   <td className="py-2 pr-3 font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
                     Ch. {row.chapterKey}
                     {row.hasDuplicateInLane && (
-                      <span className="ml-1 text-[10px] text-[#DC2626] dark:text-[#FCA5A5]">
+                      <span className="ml-1 text-[10px] text-danger">
                         (dup)
                       </span>
                     )}

@@ -76,13 +76,13 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
   return (
     <section
       aria-label="Artist curation queue and completion summary"
-      className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg overflow-hidden"
+      className="bg-panel border border-line rounded-lg overflow-hidden"
     >
       {/* Completion Banner when all series for current artist are Done/Excluded/Flagged */}
       {activeStats && activeStats.total > 0 && activeStats.allFinished && (
         <div className="px-3.5 py-2.5 bg-emerald-50/85 dark:bg-emerald-950/30 border-b border-emerald-200 dark:border-emerald-900/50 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 min-w-0">
-            <CheckCircle2 className="w-4 h-4 text-[#16A34A] dark:text-[#22C55E] shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-ok shrink-0" />
             <span className="font-semibold text-emerald-950 dark:text-emerald-100 tabular-nums">
               {activeArtistName} ready — {activeStats.done} done, {activeStats.excluded} excluded,{' '}
               {activeStats.flagged} flagged, {activeStats.chaptersReady} chapters ready
@@ -91,7 +91,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
           <button
             type="button"
             onClick={onMarkArtistCompleteAndNext}
-            className="h-7 px-3 inline-flex items-center gap-1.5 rounded bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            className="h-7 px-3 inline-flex items-center gap-1.5 rounded bg-ok hover:bg-ok/90 text-white font-semibold transition-colors cursor-pointer whitespace-nowrap"
           >
             <span>
               {nextQueued
@@ -104,13 +104,13 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
       )}
 
       {/* Header */}
-      <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-[#151926]">
+      <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-raised">
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className="inline-flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-[#F1F5F9] cursor-pointer"
+          className="inline-flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer"
         >
-          <ListChecks className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
+          <ListChecks className="w-3.5 h-3.5 text-accent" />
           <span>Artist Queue</span>
           <span className="font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400 tabular-nums">
             ({completedCount}/{queue.items.length} done)
@@ -120,7 +120,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
 
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
           {prefetchingArtistName && (
-            <span className="inline-flex items-center gap-1 text-[#2563EB] dark:text-[#60A5FA] font-mono">
+            <span className="inline-flex items-center gap-1 text-accent font-mono">
               <Loader2 className="w-3 h-3 animate-spin" />
               <span>Prefetching {prefetchingArtistName}…</span>
             </span>
@@ -135,7 +135,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
             <button
               type="button"
               onClick={onMarkArtistCompleteAndNext}
-              className="h-6 px-2 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#12151E] text-slate-700 dark:text-slate-200 hover:border-[#2563EB] hover:text-[#2563EB] font-medium cursor-pointer whitespace-nowrap"
+              className="h-6 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-slate-700 dark:text-slate-200 hover:border-accent hover:text-accent font-medium cursor-pointer whitespace-nowrap"
             >
               <span>Complete → Next ({nextQueued.artistName})</span>
               <ArrowRight className="w-3 h-3" />
@@ -145,7 +145,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
       </div>
 
       {expanded && (
-        <div className="p-3.5 border-t border-slate-200 dark:border-[#242938] space-y-3">
+        <div className="p-3.5 border-t border-line space-y-3">
           {/* Paste list of artist names */}
           <div className="flex flex-col sm:flex-row gap-2">
             <textarea
@@ -153,14 +153,14 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
               value={pasteInput}
               onChange={(e) => setPasteInput(e.target.value)}
               placeholder="Paste artist or circle names (one per line or comma-separated)…"
-              className="flex-1 px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+              className="flex-1 px-2.5 py-1.5 rounded border border-line bg-inset text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-accent"
             />
             <div className="flex sm:flex-col gap-1.5 shrink-0">
               <select
                 aria-label="Queue entry search scope"
                 value={pasteScope}
                 onChange={(e) => setPasteScope(e.target.value as ArtistSearchScope)}
-                className="h-7 px-2 rounded border border-slate-200 dark:border-[#2A3042] bg-white dark:bg-[#0B0D12] text-xs"
+                className="h-7 px-2 rounded border border-line bg-inset text-xs"
               >
                 <option value="artist">Artist</option>
                 <option value="circle">Circle</option>
@@ -169,7 +169,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
                 type="button"
                 onClick={handlePasteSubmit}
                 disabled={!pasteInput.trim()}
-                className="h-7 px-3 inline-flex items-center justify-center gap-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                className="h-7 px-3 inline-flex items-center justify-center gap-1 rounded bg-accent hover:bg-accent-hover disabled:opacity-40 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add to Queue</span>
@@ -205,10 +205,10 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
                       key={`${item.scope}:${item.artistName}`}
                       className={`inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded border text-xs transition-colors ${
                         isActive
-                          ? 'border-[#2563EB] bg-blue-50 dark:bg-blue-950/35 text-[#1D4ED8] dark:text-[#93C5FD]'
+                          ? 'border-accent bg-blue-50 dark:bg-blue-950/35 text-accent'
                           : item.status === 'completed'
                             ? 'border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300'
-                            : 'border-slate-200 dark:border-[#262C3D] bg-slate-50 dark:bg-[#151924] text-slate-700 dark:text-slate-200'
+                            : 'border-line bg-raised text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <button
@@ -217,9 +217,9 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
                         className="inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {item.status === 'completed' ? (
-                          <CheckCircle2 className="w-3 h-3 text-[#16A34A] dark:text-[#22C55E]" />
+                          <CheckCircle2 className="w-3 h-3 text-ok" />
                         ) : isActive ? (
-                          <Play className="w-3 h-3 text-[#2563EB]" />
+                          <Play className="w-3 h-3 text-accent" />
                         ) : (
                           <Circle className="w-2.5 h-2.5 text-slate-400" />
                         )}
@@ -239,7 +239,7 @@ export const ArtistQueueSidebar: React.FC<ArtistQueueSidebarProps> = ({
                         type="button"
                         onClick={() => onRemoveArtist(item.artistName)}
                         aria-label={`Remove ${item.artistName} from queue`}
-                        className="p-0.5 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                        className="p-0.5 text-slate-400 hover:text-danger cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>

@@ -12,8 +12,6 @@ import {
   Circle,
   Copy,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileArchive,
   GitMerge,
   ImageOff,
@@ -26,6 +24,7 @@ import {
   RotateCcw,
   Scissors,
   Search,
+  Settings,
   Split,
   Square,
   Trash2,
@@ -33,6 +32,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useWorkbench } from '../state/WorkbenchContext';
 import type { CanonicalMetadata } from '../core/types';
 import { formatScanlatorSourceLabel } from '../modules/parsers/ScanlatorInferrer';
 import {
@@ -223,23 +223,15 @@ export function MangaDotUploadWorkbench({
   onSnapshotChange,
   storageKey,
   uploadToken,
-  onUploadTokenChange,
+  onUploadTokenChange: _onUploadTokenChange,
   onJobUpdate,
   onMetadataResolved,
   preferLocalStorage = false,
 }: MangaDotUploadWorkbenchProps) {
+  const { uploadToken: contextUploadToken, setSettingsDialogOpen } = useWorkbench();
   const [statusInfo, setStatusInfo] = useState<MangaDotStatusResponse | null>(null);
-  const [internalUploadToken, setInternalUploadToken] = useState('');
-  const [showUploadToken, setShowUploadToken] = useState(false);
-  const effectiveUploadToken = uploadToken ?? internalUploadToken;
+  const effectiveUploadToken = uploadToken ?? contextUploadToken;
   const trimmedUploadToken = effectiveUploadToken.trim();
-  const handleUploadTokenChange = (next: string) => {
-    if (onUploadTokenChange) {
-      onUploadTokenChange(next);
-    } else {
-      setInternalUploadToken(next);
-    }
-  };
   const [targetMode, setTargetMode] = useState<PipelineTargetMode>(() =>
     initialSnapshot
       ? initialSnapshot.targetMode
@@ -1422,13 +1414,13 @@ export function MangaDotUploadWorkbench({
       activeJob.chapters.some((c) => c.stage === 'failed' || c.stage === 'cancelled'));
 
   const inputClass =
-    'w-full h-8 px-2.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:bg-white dark:focus:bg-[#0E1118] focus:border-[#2563EB] dark:focus:border-[#3B82F6] transition-colors';
+    'w-full h-8 px-2.5 bg-inset border border-line rounded-md text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:bg-panel focus:border-accent focus:border-accent transition-colors';
 
   // ---- Reusable Sub-Blocks ----
 
   const targetAndEntrySection = (
-    <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-[#242938]">
+    <section className="bg-panel border border-line rounded-md p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-line">
         <div className="flex items-center gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
             1. MangaDot Target &amp; Entry
@@ -1438,7 +1430,7 @@ export function MangaDotUploadWorkbench({
         <div
           role="tablist"
           aria-label="MangaDot target mode"
-          className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#242938] rounded-md"
+          className="inline-flex items-center p-0.5 bg-inset border border-line rounded-md"
         >
           <button
             type="button"
@@ -1448,7 +1440,7 @@ export function MangaDotUploadWorkbench({
             onClick={() => setTargetMode('create-new')}
             className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
               targetMode === 'create-new'
-                ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
+                ? 'bg-raised text-slate-950 dark:text-white shadow-2xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
@@ -1462,7 +1454,7 @@ export function MangaDotUploadWorkbench({
             onClick={() => setTargetMode('existing-id')}
             className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
               targetMode === 'existing-id'
-                ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
+                ? 'bg-raised text-slate-950 dark:text-white shadow-2xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
@@ -1474,10 +1466,10 @@ export function MangaDotUploadWorkbench({
       {workbenchMissingReport.hasMissing && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-[#92400E] dark:text-[#FCD34D]"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-warn text-warn"
         >
           <div className="flex items-start gap-1.5 min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706] dark:text-[#FBBF24]" />
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-warn" />
             <div className="min-w-0">
               <span className="font-semibold">Missing info: </span>
               <span>
@@ -1496,7 +1488,7 @@ export function MangaDotUploadWorkbench({
               <button
                 type="button"
                 onClick={() => setEntryEditorOpen(true)}
-                className="text-[11px] font-medium text-[#B45309] dark:text-[#FBBF24] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                className="text-[11px] font-medium text-warn hover:underline whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Review Missing Fields
               </button>
@@ -1529,7 +1521,7 @@ export function MangaDotUploadWorkbench({
                 type="button"
                 onClick={handleCheckDuplicates}
                 disabled={searchingDupes || draft.title.trim().length < 2}
-                className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] disabled:opacity-40 border border-slate-200 dark:border-[#242938] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-raised hover:bg-hover disabled:opacity-40 border border-line rounded-md transition-colors whitespace-nowrap cursor-pointer"
               >
                 {searchingDupes ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1543,7 +1535,7 @@ export function MangaDotUploadWorkbench({
                   href={`https://mangadot.net/manga/${encodeURIComponent(existingMangaId.trim())}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
+                  className="h-8 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline whitespace-nowrap"
                 >
                   <span>Open</span>
                   <ExternalLink className="w-3 h-3" />
@@ -1577,7 +1569,7 @@ export function MangaDotUploadWorkbench({
                 }
               }}
               aria-label="Upload cover image override"
-              className="w-16 aspect-[3/4] shrink-0 rounded border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0B0D12] overflow-hidden flex items-center justify-center cursor-pointer relative group"
+              className="w-16 aspect-[3/4] shrink-0 rounded border border-line bg-inset overflow-hidden flex items-center justify-center cursor-pointer relative group"
             >
               {safePreviewCoverUrl && !coverFailed ? (
                 <>
@@ -1616,7 +1608,7 @@ export function MangaDotUploadWorkbench({
                   htmlFor="pipe-title"
                   className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1"
                 >
-                  Title <span className="text-[#DC2626] dark:text-[#EF4444]">*</span>
+                  Title <span className="text-danger">*</span>
                 </label>
                 <input
                   id="pipe-title"
@@ -1633,7 +1625,7 @@ export function MangaDotUploadWorkbench({
                 <button
                   type="button"
                   onClick={() => setEntryEditorOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline cursor-pointer"
                 >
                   {entryEditorOpen ? (
                     <ChevronDown className="w-3.5 h-3.5" />
@@ -1684,14 +1676,14 @@ export function MangaDotUploadWorkbench({
                 </button>
               </div>
               {coverError && (
-                <p className="text-[11px] text-[#DC2626] dark:text-[#F87171]">{coverError}</p>
+                <p className="text-[11px] text-danger">{coverError}</p>
               )}
             </div>
           </div>
 
           {/* Expandable Full MangaDot Metadata Form */}
           {entryEditorOpen && (
-            <div className="pt-3 border-t border-slate-100 dark:border-[#1D2230] space-y-3">
+            <div className="pt-3 border-t border-line space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
@@ -1741,7 +1733,7 @@ export function MangaDotUploadWorkbench({
                   <label className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                     <span>Authors</span>
                     {creatorsMissing && (
-                      <span className="inline-flex items-center gap-0.5 text-[#D97706] dark:text-[#F59E0B]">
+                      <span className="inline-flex items-center gap-0.5 text-warn">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>Missing</span>
                       </span>
@@ -1761,7 +1753,7 @@ export function MangaDotUploadWorkbench({
                   <label className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                     <span>Artists</span>
                     {creatorsMissing && (
-                      <span className="inline-flex items-center gap-0.5 text-[#D97706] dark:text-[#F59E0B]">
+                      <span className="inline-flex items-center gap-0.5 text-warn">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>Missing</span>
                       </span>
@@ -1784,7 +1776,7 @@ export function MangaDotUploadWorkbench({
                   <label className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                     <span>Cover HTTPS URL</span>
                     {!readiness.coverOk && (
-                      <span className="inline-flex items-center gap-0.5 text-[#DC2626] dark:text-[#F87171]">
+                      <span className="inline-flex items-center gap-0.5 text-danger">
                         <AlertCircle className="w-3 h-3 shrink-0" />
                         <span>Missing cover</span>
                       </span>
@@ -1838,7 +1830,7 @@ export function MangaDotUploadWorkbench({
                         .filter(Boolean),
                     }));
                   }}
-                  className="w-full p-2 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+                  className="w-full p-2 bg-inset border border-line rounded-md text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-accent focus:border-accent"
                 />
               </div>
 
@@ -1849,12 +1841,12 @@ export function MangaDotUploadWorkbench({
                       Description (non-MangaDex summary · DLsite/E-Hentai sources · Mihon table)
                     </label>
                     {!descriptionSummaryText ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B]">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warn">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>Missing description</span>
                       </span>
                     ) : descriptionHasCjk ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B]">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warn">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>Japanese text</span>
                       </span>
@@ -1868,8 +1860,8 @@ export function MangaDotUploadWorkbench({
                         onClick={() => void handleTranslateDescription()}
                         className={`inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer disabled:opacity-40 ${
                           CJK_REGEX.test(splitDescriptionSummaryAndFooter(draft.description).summary)
-                            ? 'text-[#D97706] dark:text-[#F59E0B] hover:underline'
-                            : 'text-[#2563EB] dark:text-[#60A5FA] hover:underline'
+                            ? 'text-warn hover:underline'
+                            : 'text-accent hover:underline'
                         }`}
                       >
                         {translatingDesc ? (
@@ -1894,7 +1886,7 @@ export function MangaDotUploadWorkbench({
                     >
                       {copiedDesc ? (
                         <>
-                          <Check className="w-3 h-3 text-[#16A34A] dark:text-[#22C55E]" />
+                          <Check className="w-3 h-3 text-ok" />
                           <span>Copied</span>
                         </>
                       ) : (
@@ -1914,14 +1906,14 @@ export function MangaDotUploadWorkbench({
                     setTranslateDescError(null);
                     setDraft((p) => ({ ...p, description: e.target.value }));
                   }}
-                  className={`w-full p-2.5 bg-slate-50 dark:bg-[#0B0D12] border rounded-md font-mono text-[11px] leading-relaxed text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6] ${
+                  className={`w-full p-2.5 bg-inset border rounded-md font-mono text-[11px] leading-relaxed text-slate-900 dark:text-slate-100 focus:outline-none focus:border-accent focus:border-accent ${
                     !descriptionSummaryText || descriptionHasCjk
                       ? 'border-amber-300 dark:border-amber-700/70'
-                      : 'border-slate-300 dark:border-[#2A3042]'
+                      : 'border-line'
                   }`}
                 />
                 {translateDescError && (
-                  <p className="mt-1 text-[11px] text-[#DC2626] dark:text-[#F87171]">
+                  <p className="mt-1 text-[11px] text-danger">
                     {translateDescError}
                   </p>
                 )}
@@ -1947,7 +1939,7 @@ export function MangaDotUploadWorkbench({
                         return { ...prev, genres: [...MANGADOT_BASE_GENRES, ...rest] };
                       })
                     }
-                    className="text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                    className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
                   >
                     Ensure Adult · Hentai · Doujinshi First
                   </button>
@@ -1986,8 +1978,8 @@ export function MangaDotUploadWorkbench({
                         aria-pressed={selected}
                         className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
                           selected
-                            ? 'bg-[#2563EB] dark:bg-[#3B82F6] text-white border-[#2563EB] dark:border-[#3B82F6]'
-                            : 'bg-slate-50 dark:bg-[#181C27] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#222736]'
+                            ? 'bg-accent text-white border-accent'
+                            : 'bg-raised text-slate-700 dark:text-slate-300 border-line hover:bg-hover'
                         }`}
                       >
                         {tag}
@@ -2003,12 +1995,12 @@ export function MangaDotUploadWorkbench({
 
       {/* MangaDot Duplicate Search Results (clickable to bind Existing ID) */}
       {dupeError && (
-        <div className="text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded px-2.5 py-1.5">
+        <div className="text-xs text-danger bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded px-2.5 py-1.5">
           {dupeError}
         </div>
       )}
       {dupeMatches !== null && (
-        <div className="pt-2.5 border-t border-slate-100 dark:border-[#1D2230] space-y-1.5">
+        <div className="pt-2.5 border-t border-line space-y-1.5">
           <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
             <span>MangaDot Search Matches ({dupeMatches.length})</span>
             <button
@@ -2020,11 +2012,11 @@ export function MangaDotUploadWorkbench({
             </button>
           </div>
           {dupeMatches.length === 0 ? (
-            <p className="text-xs text-[#16A34A] dark:text-[#22C55E]">
+            <p className="text-xs text-ok">
               No existing title matched — safe to create a new entry.
             </p>
           ) : (
-            <ul className="divide-y divide-slate-100 dark:divide-[#1D2230] text-xs">
+            <ul className="divide-y divide-line text-xs">
               {dupeMatches.slice(0, 5).map((m) => (
                 <li key={String(m.id)} className="py-1.5 flex items-center justify-between gap-2">
                   <span className="text-slate-800 dark:text-slate-200 truncate">
@@ -2039,7 +2031,7 @@ export function MangaDotUploadWorkbench({
                         setExistingMangaId(String(m.id));
                         setDupeMatches(null);
                       }}
-                      className="px-2 py-0.5 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50 dark:bg-[#192338] hover:bg-blue-100 dark:hover:bg-[#1F2C47] rounded cursor-pointer whitespace-nowrap"
+                      className="px-2 py-0.5 text-[11px] font-medium text-accent bg-accent-soft hover:bg-selected rounded cursor-pointer whitespace-nowrap"
                     >
                       Use #{m.id}
                     </button>
@@ -2064,8 +2056,8 @@ export function MangaDotUploadWorkbench({
   );
 
   const chapterQueueSection = (
-    <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-[#242938]">
+    <section className="bg-panel border border-line rounded-md p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-line">
         <div>
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 tabular-nums">
             2. Chapter Acquisition &amp; Stitching Queue ({chapters.length})
@@ -2084,8 +2076,8 @@ export function MangaDotUploadWorkbench({
               onClick={() => setShowMissingChaptersOnly((prev) => !prev)}
               className={`h-7 inline-flex items-center gap-1 px-2 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
                 showMissingChaptersOnly
-                  ? 'bg-[#D97706] border-[#D97706] text-white'
-                  : 'bg-amber-50 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/70 text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55'
+                  ? 'bg-warn border-warn text-white'
+                  : 'bg-amber-50 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/70 text-warn hover:bg-amber-100 dark:hover:bg-amber-950/55'
               }`}
             >
               <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -2098,7 +2090,7 @@ export function MangaDotUploadWorkbench({
               type="button"
               disabled={isRunning}
               onClick={handleMergeSelectedChapters}
-              className="h-7 inline-flex items-center gap-1 px-2.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] rounded transition-colors whitespace-nowrap cursor-pointer"
+              className="h-7 inline-flex items-center gap-1 px-2.5 text-xs font-medium text-white bg-accent hover:bg-accent-hover rounded transition-colors whitespace-nowrap cursor-pointer"
             >
               <GitMerge className="w-3.5 h-3.5" />
               <span>Merge {selectedChapterIds.length} into 1 Chapter</span>
@@ -2110,7 +2102,7 @@ export function MangaDotUploadWorkbench({
               type="button"
               disabled={isRunning}
               onClick={handleAutoNumber}
-              className="h-7 px-2 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200 dark:border-[#242938] rounded transition-colors whitespace-nowrap cursor-pointer"
+              className="h-7 px-2 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-raised hover:bg-hover border border-line rounded transition-colors whitespace-nowrap cursor-pointer"
             >
               Auto-Number 1..N
             </button>
@@ -2120,7 +2112,7 @@ export function MangaDotUploadWorkbench({
             type="button"
             disabled={isRunning}
             onClick={handleAddBlankChapter}
-            className="h-7 inline-flex items-center gap-1 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200 dark:border-[#242938] rounded transition-colors whitespace-nowrap cursor-pointer"
+            className="h-7 inline-flex items-center gap-1 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-raised hover:bg-hover border border-line rounded transition-colors whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-3 h-3" />
             <span>Add Chapter</span>
@@ -2139,12 +2131,12 @@ export function MangaDotUploadWorkbench({
               onChange={(e) => setIntakeUrlsText(e.target.value)}
               placeholder="Paste nhentai, E-Hentai, ASMHentai, or Hitomi.la URLs (one per line)..."
               aria-label="Paste gallery URLs to acquire"
-              className="flex-1 p-2 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:bg-white dark:focus:bg-[#0E1118] focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+              className="flex-1 p-2 bg-inset border border-line rounded-md font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:bg-panel focus:border-accent focus:border-accent"
             />
             <button
               type="submit"
               disabled={probingUrls || !intakeUrlsText.trim() || isRunning}
-              className="px-3 inline-flex flex-col items-center justify-center gap-1 bg-slate-900 dark:bg-[#222736] hover:bg-slate-800 dark:hover:bg-[#2B3245] disabled:opacity-40 text-white text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              className="px-3 inline-flex flex-col items-center justify-center gap-1 bg-slate-900 bg-raised hover:bg-slate-800 hover:bg-hover disabled:opacity-40 text-white text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
               {probingUrls ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2165,14 +2157,14 @@ export function MangaDotUploadWorkbench({
             const file = e.dataTransfer.files?.[0] ?? null;
             if (file) void handleStageCbzFile(file);
           }}
-          className="md:col-span-4 border border-dashed border-slate-300 dark:border-[#2A3042] rounded-md bg-slate-50 dark:bg-[#0B0D12] p-2.5 flex flex-col justify-between gap-1.5"
+          className="md:col-span-4 border border-dashed border-line rounded-md bg-inset p-2.5 flex flex-col justify-between gap-1.5"
         >
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               disabled={stagingCbz || isRunning}
               onClick={() => cbzInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-[#2563EB] dark:hover:text-[#60A5FA] cursor-pointer disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-accent cursor-pointer disabled:opacity-40"
             >
               {stagingCbz ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2198,7 +2190,7 @@ export function MangaDotUploadWorkbench({
               type="checkbox"
               checked={splitCbzChapters}
               onChange={(e) => setSplitCbzChapters(e.target.checked)}
-              className="rounded border-slate-300 dark:border-[#2A3042] text-[#2563EB]"
+              className="rounded border-line text-accent"
             />
             <span>Auto-split multi-chapter CBZ</span>
           </label>
@@ -2223,7 +2215,7 @@ export function MangaDotUploadWorkbench({
       {intakeError && (
         <div
           role="alert"
-          className="flex items-start gap-2 text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-2.5 py-2"
+          className="flex items-start gap-2 text-xs text-danger bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-2.5 py-2"
         >
           <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <span>{intakeError}</span>
@@ -2232,7 +2224,7 @@ export function MangaDotUploadWorkbench({
 
       {/* Language Filter Toggles & Multi-Language Summary Bar */}
       {chapters.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-50/90 dark:bg-[#0E1118] border border-slate-200/80 dark:border-[#222736] rounded-md text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-inset border border-line rounded-md text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-0.5">
               <Languages className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -2246,7 +2238,7 @@ export function MangaDotUploadWorkbench({
               className={`h-6 px-2 inline-flex items-center gap-1 text-[11px] font-medium rounded border transition-colors cursor-pointer tabular-nums ${
                 chapterLanguageFilter === 'all'
                   ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
-                  : 'bg-white dark:bg-[#151924] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] hover:bg-slate-100 dark:hover:bg-[#1C2130]'
+                  : 'bg-panel text-slate-600 dark:text-slate-300 border-line hover:bg-hover'
               }`}
             >
               <span>All Languages</span>
@@ -2267,7 +2259,7 @@ export function MangaDotUploadWorkbench({
                   }
                   className={`h-6 px-2 inline-flex items-center gap-1 text-[11px] font-semibold rounded border transition-colors cursor-pointer tabular-nums ${
                     active
-                      ? 'bg-[#2563EB] dark:bg-[#3B82F6] text-white border-[#2563EB] dark:border-[#3B82F6]'
+                      ? 'bg-accent text-white border-accent'
                       : `${langItem.meta.badgeClass} hover:opacity-90`
                   }`}
                 >
@@ -2286,7 +2278,7 @@ export function MangaDotUploadWorkbench({
               <button
                 type="button"
                 onClick={() => handleKeepOnlyLanguage(chapterLanguageFilter)}
-                className="h-6 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] dark:text-[#93C5FD] bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 border border-blue-200 dark:border-blue-800/70 rounded transition-colors cursor-pointer whitespace-nowrap"
+                className="h-6 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-accent bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 border border-blue-200 dark:border-blue-800/70 rounded transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Check className="w-3 h-3" />
                 <span>
@@ -2299,7 +2291,7 @@ export function MangaDotUploadWorkbench({
 
       {/* Editable Chapter Queue Table */}
       {chapters.length === 0 ? (
-        <div className="py-6 text-center border border-dashed border-slate-200 dark:border-[#242938] rounded-md">
+        <div className="py-6 text-center border border-dashed border-line rounded-md">
           <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
             No chapters queued yet
           </p>
@@ -2308,7 +2300,7 @@ export function MangaDotUploadWorkbench({
           </p>
         </div>
       ) : displayedChapters.length === 0 ? (
-        <div className="py-6 text-center border border-dashed border-slate-200 dark:border-[#242938] rounded-md space-y-1.5">
+        <div className="py-6 text-center border border-dashed border-line rounded-md space-y-1.5">
           <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
             No chapters match the active filter
           </p>
@@ -2318,13 +2310,13 @@ export function MangaDotUploadWorkbench({
               setShowMissingChaptersOnly(false);
               setChapterLanguageFilter('all');
             }}
-            className="text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+            className="text-xs font-medium text-accent hover:underline cursor-pointer"
           >
             Show all {chapters.length} chapters
           </button>
         </div>
       ) : (
-        <div className="divide-y divide-slate-100 dark:divide-[#1D2230] border border-slate-200 dark:border-[#242938] rounded-md overflow-hidden">
+        <div className="divide-y divide-line border border-line rounded-md overflow-hidden">
           {displayedChapters.map((ch) => {
             const realIdx = chapters.findIndex((c) => c.id === ch.id);
             const isSelected = selectedChapterIds.includes(ch.id);
@@ -2343,8 +2335,8 @@ export function MangaDotUploadWorkbench({
                 key={ch.id}
                 className={`p-2.5 space-y-2 transition-colors ${
                   isSelected
-                    ? 'bg-blue-50/50 dark:bg-[#172236]'
-                    : 'bg-white dark:bg-[#12151E] hover:bg-slate-50/70 dark:hover:bg-[#161A24]'
+                    ? 'bg-blue-50/50 bg-accent-soft'
+                    : 'bg-panel hover:bg-hover'
                 }`}
               >
                 {/* Row 1: Selection, Cover Thumbnail, Reorder, Inline Ch/Vol/Title/Lang Badge & Selector, Delete */}
@@ -2355,7 +2347,7 @@ export function MangaDotUploadWorkbench({
                     checked={isSelected}
                     disabled={isRunning}
                     onChange={() => toggleChapterSelect(ch.id)}
-                    className="rounded border-slate-300 dark:border-[#2A3042] text-[#2563EB] cursor-pointer"
+                    className="rounded border-line text-accent cursor-pointer"
                   />
 
                   {(() => {
@@ -2366,7 +2358,7 @@ export function MangaDotUploadWorkbench({
                     return (
                       <div
                         title={segCover ? `Cover / first page for Ch. ${ch.chapterNumber}` : `Series cover fallback for Ch. ${ch.chapterNumber}`}
-                        className="w-8 h-11 rounded overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] shrink-0 flex items-center justify-center"
+                        className="w-8 h-11 rounded overflow-hidden border border-line bg-inset shrink-0 flex items-center justify-center"
                       >
                         {thumbUrl ? (
                           <img
@@ -2412,12 +2404,12 @@ export function MangaDotUploadWorkbench({
                     aria-label="Chapter number"
                     title="Chapter number (00 for COMPLETE EDITION compilations)"
                     placeholder="Ch."
-                    className={`w-14 h-7 px-1.5 bg-slate-50 dark:bg-[#0B0D12] border rounded font-mono text-xs text-center text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:border-[#2563EB] ${
+                    className={`w-14 h-7 px-1.5 bg-inset border rounded font-mono text-xs text-center text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:border-accent ${
                       !ch.chapterNumber.trim()
                         ? 'border-red-300 dark:border-red-800/70'
                         : isCompilation00
                           ? 'border-purple-400 dark:border-purple-700 font-semibold'
-                          : 'border-slate-300 dark:border-[#2A3042]'
+                          : 'border-line'
                     }`}
                   />
 
@@ -2444,7 +2436,7 @@ export function MangaDotUploadWorkbench({
                   {siblingLangs.length > 1 && (
                     <span
                       title={`Chapter ${ch.chapterNumber} has ${siblingLangs.length} language versions (${siblingLangs.map((l) => l.toUpperCase()).join(', ')})`}
-                      className="h-7 px-1.5 inline-flex items-center text-[10px] font-medium rounded border bg-slate-100 dark:bg-[#181C27] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#262C3D] shrink-0 tabular-nums"
+                      className="h-7 px-1.5 inline-flex items-center text-[10px] font-medium rounded border bg-raised text-slate-600 dark:text-slate-300 border-line shrink-0 tabular-nums"
                     >
                       {siblingLangs.map((l) => l.toUpperCase()).join('/')}
                     </span>
@@ -2458,7 +2450,7 @@ export function MangaDotUploadWorkbench({
                     aria-label="Volume number"
                     title="Volume (optional)"
                     placeholder="Vol."
-                    className="w-12 h-7 px-1.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded font-mono text-xs text-center text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:border-[#2563EB]"
+                    className="w-12 h-7 px-1.5 bg-inset border border-line rounded font-mono text-xs text-center text-slate-900 dark:text-slate-100 tabular-nums focus:outline-none focus:border-accent"
                   />
 
                   <input
@@ -2468,7 +2460,7 @@ export function MangaDotUploadWorkbench({
                     onChange={(e) => updateChapterField(ch.id, 'title', e.target.value)}
                     aria-label="Chapter title"
                     placeholder="Chapter title"
-                    className="flex-1 min-w-[140px] h-7 px-2 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                    className="flex-1 min-w-[140px] h-7 px-2 bg-inset border border-line rounded text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-accent"
                   />
 
                   <select
@@ -2476,7 +2468,7 @@ export function MangaDotUploadWorkbench({
                     value={ch.language}
                     onChange={(e) => updateChapterField(ch.id, 'language', e.target.value)}
                     aria-label="Chapter language"
-                    className="h-7 px-1.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded font-mono text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB]"
+                    className="h-7 px-1.5 bg-inset border border-line rounded font-mono text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none focus:border-accent"
                   >
                     {LANGUAGE_OPTIONS.map((l) => (
                       <option key={l.code} value={l.code}>
@@ -2490,7 +2482,7 @@ export function MangaDotUploadWorkbench({
                     disabled={isRunning}
                     onClick={() => removeChapter(ch.id)}
                     aria-label={`Remove chapter ${ch.chapterNumber}`}
-                    className="p-1 text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] disabled:opacity-30 cursor-pointer"
+                    className="p-1 text-slate-400 hover:text-danger disabled:opacity-30 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -2504,14 +2496,14 @@ export function MangaDotUploadWorkbench({
                       <span>Source</span>
                     </span>
                     {!hasSources ? (
-                      <span className="inline-flex items-center gap-1 font-medium text-[#D97706] dark:text-[#F59E0B]">
+                      <span className="inline-flex items-center gap-1 font-medium text-warn">
                         <AlertTriangle className="w-3 h-3 shrink-0" />
                         <span>No acquirable source attached — attach gallery URL or CBZ</span>
                       </span>
                     ) : (
                       <>
                         {ch.segments.length > 1 && (
-                          <span className="font-semibold text-[#2563EB] dark:text-[#60A5FA] tabular-nums">
+                          <span className="font-semibold text-accent tabular-nums">
                             Stitched ({ch.segments.length} sources · {totalPages > 0 ? `${totalPages}p` : 'auto'})
                           </span>
                         )}
@@ -2527,7 +2519,7 @@ export function MangaDotUploadWorkbench({
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 title={seg.sourceUrl}
-                                className="inline-flex items-center gap-1 text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                                className="inline-flex items-center gap-1 text-accent hover:underline"
                               >
                                 <span className="font-sans font-medium">
                                   {SOURCE_DISPLAY_LABELS[seg.sourceType]}
@@ -2558,7 +2550,7 @@ export function MangaDotUploadWorkbench({
                                 type="button"
                                 onClick={() => removeSegment(ch.id, seg.id)}
                                 title="Remove source segment"
-                                className="text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] cursor-pointer"
+                                className="text-slate-400 hover:text-danger cursor-pointer"
                               >
                                 <X className="w-3 h-3" />
                               </button>
@@ -2578,7 +2570,7 @@ export function MangaDotUploadWorkbench({
                           <button
                             type="button"
                             onClick={() => setSplitModalState({ chapterId: ch.id })}
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer whitespace-nowrap"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline cursor-pointer whitespace-nowrap"
                             title="Split this chapter by manual Start → End page ranges and assign new chapter numbers (original is kept as backup)"
                           >
                             <Scissors className="w-3 h-3" />
@@ -2602,7 +2594,7 @@ export function MangaDotUploadWorkbench({
                           setAttachUrlInput('');
                           setAttachError(null);
                         }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline cursor-pointer whitespace-nowrap"
                       >
                         <Link2 className="w-3 h-3" />
                         <span>{hasSources ? '+ Stitch URL' : 'Attach URL'}</span>
@@ -2637,13 +2629,13 @@ export function MangaDotUploadWorkbench({
                           }
                         }}
                         placeholder="Paste nhentai, E-Hentai, ASMHentai, or Hitomi.la URL..."
-                        className="flex-1 h-7 px-2 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#2563EB]"
+                        className="flex-1 h-7 px-2 bg-inset border border-line rounded font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-accent"
                       />
                       <button
                         type="button"
                         disabled={attachingBusy || !attachUrlInput.trim()}
                         onClick={() => void handleAttachUrlToChapter(ch.id)}
-                        className="h-7 px-2.5 text-[11px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 rounded cursor-pointer whitespace-nowrap"
+                        className="h-7 px-2.5 text-[11px] font-medium text-white bg-accent hover:bg-accent-hover disabled:opacity-40 rounded cursor-pointer whitespace-nowrap"
                       >
                         {attachingBusy ? 'Probing...' : 'Attach'}
                       </button>
@@ -2656,7 +2648,7 @@ export function MangaDotUploadWorkbench({
                       </button>
                     </div>
                     {attachError && (
-                      <p className="text-[11px] text-[#DC2626] dark:text-[#F87171]">{attachError}</p>
+                      <p className="text-[11px] text-danger">{attachError}</p>
                     )}
                   </div>
                 )}
@@ -2692,10 +2684,10 @@ export function MangaDotUploadWorkbench({
                           }
                           aria-label={`Scanlator for chapter ${ch.chapterNumber}`}
                           placeholder={isRawJp ? 'Raw / Original' : 'Unknown scanlator...'}
-                          className={`w-44 sm:w-52 h-6 px-2 bg-slate-50 dark:bg-[#0B0D12] border rounded text-[11px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#2563EB] ${
+                          className={`w-44 sm:w-52 h-6 px-2 bg-inset border rounded text-[11px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-accent ${
                             !hasScanlator && !isRawJp
                               ? 'border-amber-300 dark:border-amber-700/70'
-                              : 'border-slate-300 dark:border-[#2A3042]'
+                              : 'border-line'
                           }`}
                         />
                       </div>
@@ -2711,7 +2703,7 @@ export function MangaDotUploadWorkbench({
                             <button
                               type="button"
                               onClick={() => applyScanlatorToAll(ch.scanlationGroup)}
-                              className="text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer whitespace-nowrap"
+                              className="text-[11px] font-medium text-accent hover:underline cursor-pointer whitespace-nowrap"
                             >
                               Apply to all
                             </button>
@@ -2722,7 +2714,7 @@ export function MangaDotUploadWorkbench({
                           Raw / Original
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 font-medium text-[#D97706] dark:text-[#F59E0B]">
+                        <span className="inline-flex items-center gap-1 font-medium text-warn">
                           <AlertTriangle className="w-3 h-3 shrink-0" />
                           <span>Needs scanlator</span>
                         </span>
@@ -2737,7 +2729,7 @@ export function MangaDotUploadWorkbench({
                               type="button"
                               onClick={() => pickScanlatorCandidate(ch.id, cand)}
                               title={`Use ${cand.name} (${formatScanlatorSourceLabel(cand.source)})`}
-                              className="px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-blue-50 dark:hover:bg-[#192338] hover:text-[#2563EB] dark:hover:text-[#60A5FA] border border-slate-200 dark:border-[#262C3D] rounded transition-colors cursor-pointer"
+                              className="px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-200 bg-raised hover:bg-blue-50 hover:bg-accent-soft hover:text-accent border border-line rounded transition-colors cursor-pointer"
                             >
                               {cand.name}
                             </button>
@@ -2755,11 +2747,11 @@ export function MangaDotUploadWorkbench({
 
       {/* Dedicated Separate Section: Chapter Splits & Original Backups (with Revert) */}
       {splitBackups.length > 0 && (
-        <div className="mt-4 pt-3.5 border-t border-slate-200 dark:border-[#242938] space-y-2.5">
+        <div className="mt-4 pt-3.5 border-t border-line space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <Archive className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
-              <h4 className="text-xs font-semibold text-slate-800 dark:text-[#F1F5F9]">
+              <Archive className="w-3.5 h-3.5 text-accent shrink-0" />
+              <h4 className="text-xs font-semibold text-fg">
                 Chapter Splits &amp; Backups
               </h4>
               <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -2771,7 +2763,7 @@ export function MangaDotUploadWorkbench({
             </span>
           </div>
 
-          <div className="divide-y divide-slate-200 dark:divide-[#242938] rounded-md border border-slate-200 dark:border-[#242938] bg-slate-50/70 dark:bg-[#0E1119] overflow-hidden">
+          <div className="divide-y divide-line rounded-md border border-line bg-inset overflow-hidden">
             {splitBackups.map((backup) => {
               const orig = backup.originalChapter;
               const origPages = orig.segments.reduce((sum, s) => sum + (s.pageCount || 0), 0);
@@ -2784,7 +2776,7 @@ export function MangaDotUploadWorkbench({
                 >
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono font-semibold text-slate-900 dark:text-[#F1F5F9] tabular-nums">
+                      <span className="font-mono font-semibold text-fg tabular-nums">
                         Backup Ch. {orig.chapterNumber || '?'}
                       </span>
                       <span aria-hidden="true" className="text-slate-400">
@@ -2819,7 +2811,7 @@ export function MangaDotUploadWorkbench({
                       <button
                         type="button"
                         onClick={() => setSplitModalState({ backupId: backup.id })}
-                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#171B26] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-[#2563EB] hover:text-[#2563EB] dark:hover:text-[#60A5FA] transition-colors cursor-pointer whitespace-nowrap"
+                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-line bg-white bg-raised text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-accent hover:text-accent transition-colors cursor-pointer whitespace-nowrap"
                       >
                         <Scissors className="w-3 h-3" />
                         <span>Edit Split</span>
@@ -2827,7 +2819,7 @@ export function MangaDotUploadWorkbench({
                       <button
                         type="button"
                         onClick={() => handleRevertChapterSplit(backup.id)}
-                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-[11px] font-medium text-[#B45309] dark:text-[#FBBF24] hover:bg-amber-100 dark:hover:bg-amber-950/55 transition-colors cursor-pointer whitespace-nowrap"
+                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-[11px] font-medium text-warn hover:bg-amber-100 dark:hover:bg-amber-950/55 transition-colors cursor-pointer whitespace-nowrap"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Revert to Original</span>
@@ -2844,16 +2836,16 @@ export function MangaDotUploadWorkbench({
   );
 
   const executionRail = (
-    <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4 space-y-3.5">
-      <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-[#242938]">
+    <section className="bg-panel border border-line rounded-md p-4 space-y-3.5">
+      <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
           3. Publish to MangaDot
         </h3>
         <span
           className={`text-xs font-medium tabular-nums ${
             readiness.canLaunch
-              ? 'text-[#16A34A] dark:text-[#22C55E]'
-              : 'text-[#D97706] dark:text-[#F59E0B]'
+              ? 'text-ok'
+              : 'text-warn'
           }`}
         >
           {readiness.sourcedChapters}/{readiness.totalChapters} ch ready
@@ -2861,7 +2853,7 @@ export function MangaDotUploadWorkbench({
       </div>
 
       {/* Live Readiness Checklist */}
-      <ul className="divide-y divide-slate-100 dark:divide-[#1D2230] text-xs">
+      <ul className="divide-y divide-line text-xs">
         <ReadinessItem
           status={readiness.targetOk ? 'pass' : 'fail'}
           label={targetMode === 'existing-id' ? 'Target Manga ID' : 'Entry Title'}
@@ -2974,75 +2966,30 @@ export function MangaDotUploadWorkbench({
         />
       </ul>
 
-      {/* Optional Session MangaDot Upload Token */}
-      <div className="pt-2.5 border-t border-slate-100 dark:border-[#1D2230] space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <label
-            htmlFor={`mangadot-upload-token-${variant}`}
-            className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300"
-          >
-            <KeyRound className="w-3 h-3 text-slate-400 dark:text-slate-500" />
-            <span>MangaDot Upload Token</span>
-          </label>
-          <a
-            href="https://mangadot.net/settings/upload-tokens"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-[10px] text-[#2563EB] dark:text-[#60A5FA] hover:underline"
-          >
-            <span>Get token</span>
-            <ExternalLink className="w-2.5 h-2.5" />
-          </a>
+      {/* MangaDot Auth / Token Configuration Link */}
+      <div className="pt-2.5 border-t border-line flex items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted min-w-0">
+          <KeyRound className="w-3 h-3 text-fg-faint shrink-0" />
+          <span className="truncate">
+            {trimmedUploadToken
+              ? 'Session token active (memory-only)'
+              : statusInfo?.configured
+                ? 'Using server credentials'
+                : 'No session token configured'}
+          </span>
         </div>
-
-        <div className="relative flex items-center">
-          <input
-            id={`mangadot-upload-token-${variant}`}
-            type={showUploadToken ? 'text' : 'password'}
-            value={effectiveUploadToken}
-            onChange={(e) => handleUploadTokenChange(e.target.value)}
-            disabled={isRunning}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={
-              statusInfo?.configured
-                ? 'Using server token (optional override)'
-                : 'Paste MangaDot upload token...'
-            }
-            className={`${inputClass} font-mono text-[11px] ${trimmedUploadToken ? 'pr-14' : 'pr-8'}`}
-          />
-          <div className="absolute right-1.5 flex items-center gap-0.5">
-            {trimmedUploadToken && !isRunning && (
-              <button
-                type="button"
-                onClick={() => handleUploadTokenChange('')}
-                aria-label="Clear upload token"
-                title="Clear upload token"
-                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowUploadToken((prev) => !prev)}
-              aria-label={showUploadToken ? 'Hide upload token' : 'Show upload token'}
-              title={showUploadToken ? 'Hide upload token' : 'Show upload token'}
-              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
-            >
-              {showUploadToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            </button>
-          </div>
-        </div>
-
-        <p className="text-[10px] leading-snug text-slate-500 dark:text-slate-400">
-          Optional session override (held in memory only, never saved to browser storage). Leave blank to use server{' '}
-          <span className="font-mono">MANGADOT_UPLOAD_TOKEN</span>.
-        </p>
+        <button
+          type="button"
+          onClick={() => setSettingsDialogOpen(true)}
+          className="h-6 px-2 inline-flex items-center gap-1 rounded border border-line bg-raised hover:bg-hover text-[11px] font-medium text-fg shrink-0 cursor-pointer transition-colors"
+        >
+          <Settings className="w-3 h-3" />
+          <span>Settings</span>
+        </button>
       </div>
 
       {statusInfo && (
-        <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 space-y-0.5 pt-1 border-t border-slate-100 dark:border-[#1D2230]">
+        <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 space-y-0.5 pt-1 border-t border-line">
           <div className="truncate">Entry: POST {statusInfo.createPath}</div>
           <div className="truncate">
             Batch: POST {statusInfo.batchInitPath || '/api/uploads/batch/init'}
@@ -3057,7 +3004,7 @@ export function MangaDotUploadWorkbench({
       {launchError && (
         <div
           role="alert"
-          className="flex items-start gap-2 text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-2.5 py-2"
+          className="flex items-start gap-2 text-xs text-danger bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-2.5 py-2"
         >
           <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <span>{launchError}</span>
@@ -3065,7 +3012,7 @@ export function MangaDotUploadWorkbench({
       )}
 
       {/* Concurrent Chapter Download Budget Dropdown */}
-      <div className="pt-2 border-t border-slate-100 dark:border-[#1D2230] flex items-center justify-between gap-2">
+      <div className="pt-2 border-t border-line flex items-center justify-between gap-2">
         <label
           htmlFor={`chapter-concurrency-${variant}`}
           className="text-[11px] font-medium text-slate-700 dark:text-slate-300"
@@ -3077,7 +3024,7 @@ export function MangaDotUploadWorkbench({
           disabled={isRunning}
           value={chapterConcurrency}
           onChange={(e) => handleChapterConcurrencyChange(Number(e.target.value))}
-          className="h-7 px-2 text-xs font-mono tabular-nums bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] disabled:opacity-50"
+          className="h-7 px-2 text-xs font-mono tabular-nums bg-inset border border-line rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-accent disabled:opacity-50"
         >
           {[1, 2, 4, 6, 8, 10, 15, 20].map((n) => (
             <option key={n} value={n}>
@@ -3094,7 +3041,7 @@ export function MangaDotUploadWorkbench({
             type="button"
             disabled={launching || !readiness.canLaunch}
             onClick={handleStartPipeline}
-            className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:bg-slate-200 dark:disabled:bg-[#1D2230] disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+            className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover disabled:bg-inset disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
           >
             {launching ? (
               <>
@@ -3116,7 +3063,7 @@ export function MangaDotUploadWorkbench({
           <button
             type="button"
             onClick={handleCancelJob}
-            className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 h-10 px-4 inline-flex items-center justify-center gap-2 bg-danger hover:bg-danger/90 text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
             <Square className="w-3.5 h-3.5" />
             <span>Cancel Pipeline Run</span>
@@ -3127,7 +3074,7 @@ export function MangaDotUploadWorkbench({
           <button
             type="button"
             onClick={handleRetryFailed}
-            className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200 dark:border-[#242938] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+            className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-raised hover:bg-hover border border-line rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Retry Failed</span>
@@ -3137,19 +3084,19 @@ export function MangaDotUploadWorkbench({
 
       {/* Live Execution Telemetry */}
       {activeJob && (
-        <div className="pt-3 border-t border-slate-200 dark:border-[#242938] space-y-2.5">
+        <div className="pt-3 border-t border-line space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-900 dark:text-slate-100">
               Run Status:{' '}
               <span
                 className={
                   activeJob.status === 'completed'
-                    ? 'text-[#16A34A] dark:text-[#22C55E]'
+                    ? 'text-ok'
                     : activeJob.status === 'running'
-                      ? 'text-[#2563EB] dark:text-[#60A5FA]'
+                      ? 'text-accent'
                       : activeJob.status === 'partial'
-                        ? 'text-[#D97706] dark:text-[#F59E0B]'
-                        : 'text-[#DC2626] dark:text-[#F87171]'
+                        ? 'text-warn'
+                        : 'text-danger'
                 }
               >
                 {activeJob.status}
@@ -3161,7 +3108,7 @@ export function MangaDotUploadWorkbench({
                 href={activeJob.mangaUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-accent hover:underline"
               >
                 <span>Manga #{activeJob.mangaId}</span>
                 <ExternalLink className="w-3 h-3" />
@@ -3170,18 +3117,18 @@ export function MangaDotUploadWorkbench({
           </div>
 
           {/* Entry Step Status */}
-          <div className="flex items-center justify-between gap-2 text-xs py-1.5 px-2.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#242938] rounded">
+          <div className="flex items-center justify-between gap-2 text-xs py-1.5 px-2.5 bg-inset border border-line rounded">
             <span className="text-slate-700 dark:text-slate-300 font-medium">
               Entry: {activeJob.entryTitle}
             </span>
             <span
               className={`font-medium whitespace-nowrap ${
                 activeJob.entryStage === 'created' || activeJob.entryStage === 'existing'
-                  ? 'text-[#16A34A] dark:text-[#22C55E]'
+                  ? 'text-ok'
                   : activeJob.entryStage === 'creating'
-                    ? 'text-[#2563EB] dark:text-[#60A5FA]'
+                    ? 'text-accent'
                     : activeJob.entryStage === 'failed'
-                      ? 'text-[#DC2626] dark:text-[#F87171]'
+                      ? 'text-danger'
                       : 'text-slate-500'
               }`}
             >
@@ -3194,11 +3141,11 @@ export function MangaDotUploadWorkbench({
           </div>
 
           {activeJob.entryError && (
-            <p className="text-[11px] text-[#DC2626] dark:text-[#F87171]">{activeJob.entryError}</p>
+            <p className="text-[11px] text-danger">{activeJob.entryError}</p>
           )}
 
           {/* Per-Chapter Live Progress */}
-          <div className="divide-y divide-slate-100 dark:divide-[#1D2230] border border-slate-200 dark:border-[#242938] rounded overflow-hidden">
+          <div className="divide-y divide-line border border-line rounded overflow-hidden">
             {activeJob.chapters.map((ch) => {
               const pct =
                 ch.stage === 'uploaded'
@@ -3210,7 +3157,7 @@ export function MangaDotUploadWorkbench({
                       : 0;
 
               return (
-                <div key={ch.chapterId} className="p-2 bg-white dark:bg-[#12151E] space-y-1 text-xs">
+                <div key={ch.chapterId} className="p-2 bg-panel space-y-1 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
                       <span className="font-mono text-slate-400 mr-1.5 tabular-nums">
@@ -3221,7 +3168,7 @@ export function MangaDotUploadWorkbench({
 
                     <div className="flex items-center gap-2 shrink-0 tabular-nums text-[11px]">
                       {ch.stage === 'acquiring' && (
-                        <span className="text-[#2563EB] dark:text-[#60A5FA] inline-flex items-center gap-1">
+                        <span className="text-accent inline-flex items-center gap-1">
                           <Loader2 className="w-3 h-3 animate-spin" />
                           <span>
                             Acquiring {ch.pagesAcquired}/{ch.totalPages || '?'}
@@ -3229,19 +3176,19 @@ export function MangaDotUploadWorkbench({
                         </span>
                       )}
                       {ch.stage === 'stitching' && (
-                        <span className="text-[#2563EB] dark:text-[#60A5FA] inline-flex items-center gap-1">
+                        <span className="text-accent inline-flex items-center gap-1">
                           <Loader2 className="w-3 h-3 animate-spin" />
                           <span>Stitching</span>
                         </span>
                       )}
                       {ch.stage === 'uploading' && (
-                        <span className="text-[#2563EB] dark:text-[#60A5FA] inline-flex items-center gap-1">
+                        <span className="text-accent inline-flex items-center gap-1">
                           <Loader2 className="w-3 h-3 animate-spin" />
                           <span>Uploading {formatBytes(ch.bytesUploaded)}</span>
                         </span>
                       )}
                       {ch.stage === 'uploaded' && (
-                        <span className="text-[#16A34A] dark:text-[#22C55E] font-medium inline-flex items-center gap-1">
+                        <span className="text-ok font-medium inline-flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3" />
                           <span>
                             Uploaded ({ch.totalPages}p · {formatBytes(ch.bytesUploaded)})
@@ -3251,7 +3198,7 @@ export function MangaDotUploadWorkbench({
                               href={ch.uploadedChapterUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-[#2563EB] dark:text-[#60A5FA] hover:underline ml-1"
+                              className="text-accent hover:underline ml-1"
                             >
                               <ExternalLink className="w-3 h-3" />
                             </a>
@@ -3259,7 +3206,7 @@ export function MangaDotUploadWorkbench({
                         </span>
                       )}
                       {ch.stage === 'failed' && (
-                        <span className="text-[#DC2626] dark:text-[#F87171] font-medium">
+                        <span className="text-danger font-medium">
                           Failed
                         </span>
                       )}
@@ -3275,16 +3222,16 @@ export function MangaDotUploadWorkbench({
                   {(ch.stage === 'acquiring' ||
                     ch.stage === 'stitching' ||
                     ch.stage === 'uploading') && (
-                    <div className="w-full h-1 bg-slate-100 dark:bg-[#1D2230] rounded-full overflow-hidden">
+                    <div className="w-full h-1 bg-raised rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-[#2563EB] dark:bg-[#3B82F6] transition-all duration-200"
+                        className="h-full bg-accent transition-all duration-200"
                         style={{ width: `${pct}%` }}
                       />
                     </div>
                   )}
 
                   {ch.error && (
-                    <p className="text-[11px] text-[#DC2626] dark:text-[#F87171] leading-snug">
+                    <p className="text-[11px] text-danger leading-snug">
                       {ch.error}
                     </p>
                   )}
@@ -3420,11 +3367,11 @@ function ReadinessItem({
     <li className="py-1.5 flex items-center justify-between gap-2">
       <div className="flex items-center gap-1.5 min-w-0">
         {status === 'pass' ? (
-          <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] dark:text-[#22C55E] shrink-0" />
+          <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0" />
         ) : status === 'fail' ? (
-          <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] dark:text-[#F87171] shrink-0" />
+          <AlertCircle className="w-3.5 h-3.5 text-danger shrink-0" />
         ) : status === 'warn' ? (
-          <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] dark:text-[#F59E0B] shrink-0" />
+          <AlertTriangle className="w-3.5 h-3.5 text-warn shrink-0" />
         ) : (
           <Circle className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
         )}
@@ -3433,11 +3380,11 @@ function ReadinessItem({
       <span
         className={`text-right truncate tabular-nums ${
           status === 'pass'
-            ? 'text-[#16A34A] dark:text-[#22C55E] font-medium'
+            ? 'text-ok font-medium'
             : status === 'fail'
-              ? 'text-[#DC2626] dark:text-[#F87171] font-medium'
+              ? 'text-danger font-medium'
               : status === 'warn'
-                ? 'text-[#D97706] dark:text-[#F59E0B] font-medium'
+                ? 'text-warn font-medium'
                 : 'text-slate-500 dark:text-slate-400'
         }`}
       >

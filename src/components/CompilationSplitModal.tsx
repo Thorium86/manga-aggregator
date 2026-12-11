@@ -13,7 +13,6 @@ import {
   Scissors,
   SlidersHorizontal,
   Trash2,
-  X,
 } from 'lucide-react';
 import type {
   AcquisitionSourceType,
@@ -29,10 +28,10 @@ import {
   suggestNextSplitChapterNumber,
   validateSplitProposals,
 } from '../modules/pipeline/ChapterSplitManager';
+import { Button, Input, Modal } from '../ui';
 
 export interface CompilationSplitTarget {
   label: string;
-  /** Original chapter number (used to seed sensible new chapter numbers on creation) */
   baseChapterNumber?: string;
   cbzToken?: string;
   sourceUrl?: string;
@@ -43,15 +42,12 @@ export interface CompilationSplitTarget {
     title?: string;
     pageCount: number;
   }>;
-  /** Pre-loaded ranges when re-editing an existing split from Chapter Splits & Backups */
   initialProposals?: SplitProposalItem[];
   isEditingExistingSplit?: boolean;
-  /** Existing standalone chapters in this series used for post-split dedup choice */
   existingStandaloneChapters?: PipelineChapterDraft[];
 }
 
 export interface SplitDedupChoiceMap {
-  /** chapterNumber -> 'split' | 'standalone' */
   [chapterNumber: string]: 'split' | 'standalone';
 }
 
@@ -66,25 +62,22 @@ interface CompilationSplitModalProps {
   onMarkIntentionalCompilation?: () => void;
 }
 
-const METHOD_META: Record<
-  SplitProposalMethod,
-  { label: string; icon: React.ReactNode }
-> = {
+const METHOD_META: Record<SplitProposalMethod, { label: string; icon: React.ReactNode }> = {
   'archive-folders': {
     label: 'ArchiveInspector Folders',
-    icon: <FolderTree className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />,
+    icon: <FolderTree className="w-3.5 h-3.5 text-ok" />,
   },
   'archive-filenames': {
     label: 'ArchiveInspector Filenames',
-    icon: <FolderTree className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />,
+    icon: <FolderTree className="w-3.5 h-3.5 text-ok" />,
   },
   'compiler-offsets': {
     label: 'Compiler Page-Count Offsets',
-    icon: <Layers className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA]" />,
+    icon: <Layers className="w-3.5 h-3.5 text-accent" />,
   },
   manual: {
     label: 'Manual Start → End Ranges',
-    icon: <SlidersHorizontal className="w-3.5 h-3.5 text-[#D97706] dark:text-[#F59E0B]" />,
+    icon: <SlidersHorizontal className="w-3.5 h-3.5 text-warn" />,
   },
 };
 
@@ -135,9 +128,7 @@ function buildManualFallbackInspection(target: CompilationSplitTarget): InspectS
     sourceType: target.sourceTypeHint ?? 'e-hentai',
     sourceLabel: target.label,
     proposals,
-    notes: [
-      'Define manual Start → End page ranges and assign each new chapter number below.',
-    ],
+    notes: ['Define manual Start → End page ranges and assign each new chapter number below.'],
     exceedsStandardCap: totalPages > 400,
   };
 }
@@ -220,7 +211,6 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
       return;
     }
 
-    // If there is no probeable URL or CBZ token, open directly in manual range mode
     if (!target.cbzToken && !target.sourceUrl) {
       const fallback = buildManualFallbackInspection(target);
       setInspection(fallback);
@@ -266,7 +256,6 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
           if (target.initialProposals && target.initialProposals.length > 0) {
             setRowsFromProposals(target.initialProposals);
           } else if (data.proposals.length > 0) {
-            // Seed chapter numbers based on target.baseChapterNumber when method is manual
             if (data.method === 'manual' && target.baseChapterNumber && data.proposals.length === 1) {
               const fallback = buildManualFallbackInspection({
                 ...target,
@@ -330,6 +319,10 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
     setEditableRows((prev) => [...prev, proposalToEditableRow(nextProposal)]);
   };
 
+  const validation = validateSplitProposals(parsedProposals, totalPages);
+  const allErrors = validation.errors;
+  const methodMeta = inspection ? METHOD_META[inspection.method] : null;
+
   const fillRemainingSplits = () => {
     if (validation.missingPageRanges.length === 0) return;
     setSplitDeniedReasons(null);
@@ -371,11 +364,6 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
     }
   };
 
-  const validation = validateSplitProposals(parsedProposals, totalPages);
-  const allErrors = validation.errors;
-  const methodMeta = inspection ? METHOD_META[inspection.method] : null;
-
-  // Detect collisions between split proposals and existing standalone chapters
   const standaloneConflicts = (target.existingStandaloneChapters ?? [])
     .filter((ex) => {
       const exNum = (ex.chapterNumber || '').trim();
@@ -440,9 +428,7 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
       } else {
         setThumbsByPage((prev) => {
           const next = { ...prev };
-          for (const item of data.thumbnails) {
-            next[item.pageNumber] = item;
-          }
+          for (const item of data.thumbnails) next[item.pageNumber] = item;
           return next;
         });
       }
@@ -462,9 +448,7 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
     setSplitDeniedReasons(null);
     if (standaloneConflicts.length > 0 && !showDedupStep) {
       const initialChoices: SplitDedupChoiceMap = {};
-      for (const c of standaloneConflicts) {
-        initialChoices[c.chapterNumber] = 'split';
-      }
+      for (const c of standaloneConflicts) initialChoices[c.chapterNumber] = 'split';
       setDedupChoices(initialChoices);
       setShowDedupStep(true);
       return;
@@ -477,530 +461,39 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Universal Chapter Split"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
-    >
-      <div className="w-full max-w-3xl max-h-[90vh] flex flex-col rounded-xl border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-[#242938]">
-          <div className="min-w-0 space-y-1">
-            <div className="flex items-center gap-2">
-              <Scissors className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-[#F1F5F9] truncate">
-                {target.isEditingExistingSplit ? 'Edit Chapter Split' : 'Split Chapter by Page Range'}
-              </h3>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {target.label}
-              {target.baseChapterNumber ? ` · Original Ch. ${target.baseChapterNumber}` : ''}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1A1F2E] transition-colors cursor-pointer"
-            aria-label="Close split modal"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {loading && (
-            <div className="flex items-center justify-center gap-2.5 py-12 text-sm text-slate-500 dark:text-slate-400">
-              <Loader2 className="w-4 h-4 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
-              <span>Inspecting source pages and chapter boundaries…</span>
-            </div>
-          )}
-
-          {!loading && inspection && (
-            <>
-              {/* Source metadata strip */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#242938] text-xs">
-                <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
-                  {methodMeta && (
-                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-900 dark:text-[#F1F5F9]">
-                      {methodMeta.icon}
-                      <span>{methodMeta.label}</span>
-                    </span>
-                  )}
-                  <span aria-hidden="true" className="text-slate-400">
-                    ·
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    {totalPages > 0 ? `${totalPages} total pages` : 'Manual page bounds'}
-                  </span>
-                  <span aria-hidden="true" className="text-slate-400">
-                    ·
-                  </span>
-                  <span className="font-mono text-slate-500 dark:text-slate-400">
-                    {inspection.sourceType}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>Total pages</span>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={manualTotalPagesInput}
-                      placeholder={inspection.totalPages > 0 ? String(inspection.totalPages) : 'Auto'}
-                      onChange={(e) => {
-                        setSplitDeniedReasons(null);
-                        setManualTotalPagesInput(e.target.value.replace(/[^\d]/g, ''));
-                      }}
-                      className="w-16 h-7 px-1.5 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={resetToProposals}
-                    className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-medium rounded border border-slate-200 dark:border-[#262C3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Reset Ranges</span>
-                  </button>
-                </div>
-              </div>
-
-              {probeNotice && (
-                <div className="rounded-lg border border-amber-300/70 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{probeNotice}</span>
-                </div>
-              )}
-
-              {/* Split Denied Warning Prompt (shown prominently when user attempts an incomplete/invalid split) */}
-              {splitDeniedReasons && splitDeniedReasons.length > 0 && (
-                <div
-                  role="alert"
-                  className="rounded-lg border-2 border-[#DC2626] dark:border-red-500 bg-red-50 dark:bg-red-950/45 px-4 py-3 text-xs text-red-900 dark:text-red-100 space-y-2"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-[#B91C1C] dark:text-[#FCA5A5]">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <span>Chapter Split Denied — Fix Input Limits &amp; Remaining Pages</span>
-                    </div>
-                    {validation.missingPageRanges.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={fillRemainingSplits}
-                        className="h-6 px-2.5 rounded text-[11px] font-semibold bg-[#DC2626] hover:bg-[#B91C1C] text-white transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        Add Missing Split{validation.missingPageRanges.length > 1 ? 's' : ''}
-                      </button>
-                    )}
-                  </div>
-                  <ul className="list-disc pl-5 space-y-1 text-[11px]">
-                    {splitDeniedReasons.map((reason, idx) => (
-                      <li key={idx}>{reason}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Backup Guarantee Notice */}
-              <div className="rounded-lg border border-slate-200 dark:border-[#242938] bg-slate-50/80 dark:bg-[#0E1119] px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2">
-                <Archive className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0 mt-0.5" />
-                <span>
-                  Type any Start → End page numbers freely. All pages
-                  {totalPages > 0 ? ` (1–${totalPages})` : ''} must be assigned with no leftover
-                  pages or limit violations before the split is accepted. Originals stay archived in{' '}
-                  <strong className="text-slate-900 dark:text-[#F1F5F9]">
-                    Chapter Splits &amp; Backups
-                  </strong>
-                  .
-                </span>
-              </div>
-
-              {/* Editable Start→End & New Chapter Number Table */}
-              <div className="rounded-lg border border-slate-200 dark:border-[#242938] overflow-hidden">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 dark:bg-[#0E1119] text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-[#242938]">
-                    <tr>
-                      <th className="px-3 py-2.5 w-28">New Ch. #</th>
-                      <th className="px-3 py-2.5">Chapter Title</th>
-                      <th className="px-3 py-2.5 w-24">Start Page</th>
-                      <th className="px-3 py-2.5 w-24">End Page</th>
-                      <th className="px-3 py-2.5 w-16 text-right">Pages</th>
-                      <th className="px-2 py-2.5 w-10"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-[#242938] bg-white dark:bg-[#12151E]">
-                    {editableRows.map((row, idx) => {
-                      const parsed = parsedProposals[idx];
-                      const startInvalid =
-                        !Number.isInteger(parsed.startPage) ||
-                        parsed.startPage < 1 ||
-                        (totalPages > 0 && parsed.startPage > totalPages);
-                      const endInvalid =
-                        !Number.isInteger(parsed.endPage) ||
-                        parsed.endPage < 1 ||
-                        (Number.isInteger(parsed.startPage) && parsed.endPage < parsed.startPage) ||
-                        (totalPages > 0 && parsed.endPage > totalPages);
-                      return (
-                        <tr
-                          key={idx}
-                          className="hover:bg-slate-50/70 dark:hover:bg-[#171B26] transition-colors"
-                        >
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              aria-label={`New chapter number for split ${idx + 1}`}
-                              placeholder="e.g. 1 or 1.5"
-                              value={row.chapterNumber}
-                              onChange={(e) => updateRow(idx, { chapterNumber: e.target.value })}
-                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
-                                !row.chapterNumber.trim()
-                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-slate-900 dark:text-slate-100'
-                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
-                              }`}
-                            />
-                          </td>
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              aria-label={`Title for split ${idx + 1}`}
-                              placeholder="Chapter title"
-                              value={row.title}
-                              onChange={(e) => updateRow(idx, { title: e.target.value })}
-                              className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:border-[#2563EB]"
-                            />
-                          </td>
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              aria-label={`Start page for split ${idx + 1}`}
-                              placeholder="1"
-                              value={row.startPageInput}
-                              onChange={(e) =>
-                                updateRow(idx, {
-                                  startPageInput: e.target.value.replace(/[^0-9-]/g, ''),
-                                })
-                              }
-                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
-                                startInvalid
-                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-red-900 dark:text-red-200'
-                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
-                              }`}
-                            />
-                          </td>
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              aria-label={`End page for split ${idx + 1}`}
-                              placeholder={totalPages > 0 ? String(totalPages) : '20'}
-                              value={row.endPageInput}
-                              onChange={(e) =>
-                                updateRow(idx, {
-                                  endPageInput: e.target.value.replace(/[^0-9-]/g, ''),
-                                })
-                              }
-                              className={`w-full h-8 px-2 rounded border font-mono text-xs tabular-nums focus:outline-none focus:border-[#2563EB] ${
-                                endInvalid
-                                  ? 'border-red-400 dark:border-red-700 bg-red-50/40 dark:bg-red-950/20 text-red-900 dark:text-red-200'
-                                  : 'border-slate-300 dark:border-[#2A3042] bg-slate-50 dark:bg-[#0B0D12] text-slate-900 dark:text-slate-100'
-                              }`}
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                            {parsed.pageCount > 0 ? `${parsed.pageCount}p` : '—'}
-                          </td>
-                          <td className="px-2 py-2 text-right">
-                            <button
-                              type="button"
-                              onClick={() => removeRow(idx)}
-                              className="p-1.5 rounded text-slate-400 hover:text-[#DC2626] dark:hover:text-[#F87171] hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
-                              title="Remove split range"
-                              aria-label={`Remove split row ${idx + 1}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={addNextRange}
-                    className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Split Range</span>
-                  </button>
-                  {validation.missingPageRanges.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={fillRemainingSplits}
-                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>
-                        Fill Remaining ({validation.leftoverPageCount}p)
-                      </span>
-                    </button>
-                  )}
-                </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {validation.coveredPages}
-                  {totalPages > 0 ? ` / ${totalPages}` : ''} pages across {editableRows.length} new
-                  chapter{editableRows.length === 1 ? '' : 's'}
-                </span>
-              </div>
-
-              {/* On-Demand Cut-Point Page Thumbnails + ±Page Nudges */}
-              {editableRows.length >= 2 && (target.cbzToken || target.sourceUrl) && (
-                <div className="rounded-lg border border-slate-200 dark:border-[#242938] bg-slate-50/70 dark:bg-[#0D1017] p-3 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-[#F1F5F9]">
-                      <ImageIcon className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
-                      <span>Cut-Point Visual Previews &amp; ±Page Nudges</span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={loadingThumbs}
-                      onClick={() => void fetchCutPointThumbnails()}
-                      className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
-                    >
-                      {loadingThumbs ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <ImageIcon className="w-3 h-3" />
-                      )}
-                      <span>
-                        {loadingThumbs
-                          ? 'Loading boundary pages…'
-                          : target.cbzToken
-                            ? 'Load Local CBZ Cut Previews'
-                            : 'Load Cut-Point Thumbnails'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {thumbError && (
-                    <p className="text-[11px] text-[#DC2626] dark:text-[#FCA5A5]">{thumbError}</p>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {parsedProposals.slice(0, -1).map((prop, idx) => {
-                      const nextProp = parsedProposals[idx + 1];
-                      const leftThumb = thumbsByPage[prop.endPage];
-                      const rightThumb = thumbsByPage[nextProp.startPage];
-                      return (
-                        <div
-                          key={`cut-${idx}`}
-                          className="rounded border border-slate-200 dark:border-[#242938] bg-white dark:bg-[#12151E] p-2.5 space-y-2 text-[11px]"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-                              Ch.{prop.chapterNumber} end p.{prop.endPage} | Ch.{nextProp.chapterNumber} start p.{nextProp.startPage}
-                            </span>
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => nudgeBoundary(idx, -5)}
-                                className="h-5 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] font-mono text-[10px] cursor-pointer"
-                              >
-                                -5
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => nudgeBoundary(idx, -1)}
-                                className="h-5 w-5 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer"
-                                title="Nudge cut -1 page"
-                              >
-                                <Minus className="w-2.5 h-2.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => nudgeBoundary(idx, 1)}
-                                className="h-5 w-5 inline-flex items-center justify-center rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] cursor-pointer"
-                                title="Nudge cut +1 page"
-                              >
-                                <Plus className="w-2.5 h-2.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => nudgeBoundary(idx, 5)}
-                                className="h-5 px-1.5 rounded border border-slate-200 dark:border-[#2A3042] hover:bg-slate-100 dark:hover:bg-[#1B202E] font-mono text-[10px] cursor-pointer"
-                              >
-                                +5
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2">
-                            {[
-                              { label: `End p.${prop.endPage}`, thumb: leftThumb },
-                              { label: `Start p.${nextProp.startPage}`, thumb: rightThumb },
-                            ].map((slot) => (
-                              <div
-                                key={slot.label}
-                                className="rounded border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0B0D12] overflow-hidden"
-                              >
-                                <div className="aspect-[3/4] flex items-center justify-center overflow-hidden">
-                                  {slot.thumb?.dataUrl ? (
-                                    <img
-                                      src={slot.thumb.dataUrl}
-                                      alt={slot.label}
-                                      className="w-full h-full object-contain"
-                                    />
-                                  ) : (
-                                    <span className="text-[10px] text-slate-400 px-2 text-center">
-                                      {slot.thumb?.error || 'Click Load Previews'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="px-1.5 py-0.5 text-[10px] font-mono text-center bg-slate-50 dark:bg-[#151924] text-slate-600 dark:text-slate-300 tabular-nums">
-                                  {slot.label}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Post-Split Standalone Deduplication Chooser */}
-              {showDedupStep && standaloneConflicts.length > 0 && (
-                <div className="rounded-lg border-2 border-[#2563EB] bg-blue-50/70 dark:bg-blue-950/25 p-3.5 space-y-2.5 text-xs">
-                  <div>
-                    <p className="font-semibold text-slate-900 dark:text-[#F1F5F9]">
-                      Choose Between Split Pieces &amp; Existing Standalone Chapters
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                      {standaloneConflicts.length} split chapter number
-                      {standaloneConflicts.length === 1 ? '' : 's'} already exist as standalone
-                      chapters in this series. Pick which copy to keep for each so you don’t create
-                      duplicates:
-                    </p>
-                  </div>
-                  <div className="space-y-1.5">
-                    {standaloneConflicts.map((c) => {
-                      const picked = dedupChoices[c.chapterNumber] ?? 'split';
-                      return (
-                        <div
-                          key={c.chapterNumber}
-                          className="px-2.5 py-2 rounded border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-[#12151E] flex flex-wrap items-center justify-between gap-2"
-                        >
-                          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                            Ch. {c.chapterNumber}
-                          </span>
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setDedupChoices((prev) => ({
-                                  ...prev,
-                                  [c.chapterNumber]: 'split',
-                                }))
-                              }
-                              className={`h-7 px-2.5 rounded text-[11px] font-medium border cursor-pointer ${
-                                picked === 'split'
-                                  ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                                  : 'border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300'
-                              }`}
-                            >
-                              Keep Split Piece ({c.split.pageCount}p)
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setDedupChoices((prev) => ({
-                                  ...prev,
-                                  [c.chapterNumber]: 'standalone',
-                                }))
-                              }
-                              className={`h-7 px-2.5 rounded text-[11px] font-medium border cursor-pointer ${
-                                picked === 'standalone'
-                                  ? 'bg-[#16A34A] border-[#16A34A] text-white'
-                                  : 'border-slate-200 dark:border-[#262C3D] text-slate-700 dark:text-slate-300'
-                              }`}
-                            >
-                              Keep Existing Standalone
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {allErrors.length > 0 && !splitDeniedReasons && (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 space-y-1"
-                >
-                  <p className="font-semibold flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    <span>Split validation warnings (must be resolved before splitting):</span>
-                  </p>
-                  {allErrors.map((msg, i) => (
-                    <p key={i} className="pl-5">
-                      • {msg}
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              {allErrors.length === 0 && validation.warnings.length > 0 && (
-                <div className="rounded-lg border border-amber-300/70 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-800 dark:text-amber-200 space-y-1">
-                  {validation.warnings.map((msg, i) => (
-                    <p key={i}>{msg}</p>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-[#242938] bg-slate-50/80 dark:bg-[#0E1119]">
+    <Modal
+      open={Boolean(target)}
+      onClose={onClose}
+      size="lg"
+      title={
+        <span className="inline-flex items-center gap-2">
+          <Scissors className="w-4 h-4 text-accent shrink-0" />
+          <span>
+            {target.isEditingExistingSplit ? 'Edit Chapter Split' : 'Split Chapter by Page Range'}
+          </span>
+        </span>
+      }
+      subtitle={`${target.label}${
+        target.baseChapterNumber ? ` · Original Ch. ${target.baseChapterNumber}` : ''
+      }`}
+      footer={
+        <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="h-9 px-3.5 rounded-md text-xs font-medium border border-slate-300 dark:border-[#2A3042] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] transition-colors cursor-pointer whitespace-nowrap"
-            >
+            <Button variant="secondary" size="sm" onClick={onClose}>
               Cancel
-            </button>
+            </Button>
             {onMarkIntentionalCompilation && (
-              <button
-                type="button"
-                onClick={onMarkIntentionalCompilation}
-                className="h-9 px-3 rounded-md text-xs font-medium border border-purple-300 dark:border-purple-800/70 bg-purple-50 dark:bg-purple-950/30 text-purple-800 dark:text-purple-200 hover:bg-purple-100 dark:hover:bg-purple-950/50 transition-colors cursor-pointer whitespace-nowrap"
-              >
+              <Button variant="secondary" size="sm" onClick={onMarkIntentionalCompilation}>
                 Keep Unsplit (Intentional)
-              </button>
+              </Button>
             )}
           </div>
 
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="sm"
             disabled={loading || !inspection}
             onClick={handleAttemptApprove}
-            className={`h-9 px-4 inline-flex items-center gap-1.5 rounded-md text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-              allErrors.length > 0
-                ? 'bg-amber-600 hover:bg-amber-700'
-                : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
-            }`}
           >
             {allErrors.length > 0 ? (
               <AlertTriangle className="w-3.5 h-3.5" />
@@ -1014,9 +507,410 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
                   ? `Update Split (${editableRows.length} Chapter${editableRows.length === 1 ? '' : 's'})`
                   : `Create ${editableRows.length} Split Chapter${editableRows.length === 1 ? '' : 's'}`}
             </span>
-          </button>
+          </Button>
         </div>
+      }
+    >
+      <div className="space-y-4">
+        {loading && (
+          <div className="flex items-center justify-center gap-2.5 py-12 text-[13px] text-fg-muted">
+            <Loader2 className="w-4 h-4 animate-spin text-accent" />
+            <span>Inspecting source pages and chapter boundaries…</span>
+          </div>
+        )}
+
+        {!loading && inspection && (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-line text-[12px]">
+              <div className="flex flex-wrap items-center gap-2 text-fg-muted">
+                {methodMeta && (
+                  <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+                    {methodMeta.icon}
+                    <span>{methodMeta.label}</span>
+                  </span>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  {totalPages > 0 ? `${totalPages} total pages` : 'Manual page bounds'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">{inspection.sourceType}</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
+                  <span>Total pages</span>
+                  <Input
+                    inputMode="numeric"
+                    value={manualTotalPagesInput}
+                    placeholder={inspection.totalPages > 0 ? String(inspection.totalPages) : 'Auto'}
+                    onChange={(e) => {
+                      setSplitDeniedReasons(null);
+                      setManualTotalPagesInput(e.target.value.replace(/[^\d]/g, ''));
+                    }}
+                    className="w-16 font-mono tabular-nums"
+                  />
+                </label>
+                <Button variant="secondary" size="xs" onClick={resetToProposals}>
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset Ranges</span>
+                </Button>
+              </div>
+            </div>
+
+            {probeNotice && (
+              <div className="rounded-md border border-warn/40 bg-warn-bg px-3 py-2 text-[12px] text-warn flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{probeNotice}</span>
+              </div>
+            )}
+
+            {splitDeniedReasons && splitDeniedReasons.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-md border-2 border-danger bg-danger-bg px-4 py-3 text-[12px] text-danger space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Chapter Split Denied — Fix Input Limits &amp; Remaining Pages</span>
+                  </div>
+                  {validation.missingPageRanges.length > 0 && (
+                    <Button variant="danger" size="xs" onClick={fillRemainingSplits}>
+                      Add Missing Split{validation.missingPageRanges.length > 1 ? 's' : ''}
+                    </Button>
+                  )}
+                </div>
+                <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                  {splitDeniedReasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="rounded-md border border-line bg-inset px-3 py-2 text-[12px] text-fg-muted flex items-start gap-2">
+              <Archive className="w-4 h-4 text-accent shrink-0 mt-0.5" />
+              <span>
+                Type any Start → End page numbers freely. All pages
+                {totalPages > 0 ? ` (1–${totalPages})` : ''} must be assigned with no leftover pages
+                or limit violations before the split is accepted. Originals stay archived in{' '}
+                <strong className="text-fg">Chapter Splits &amp; Backups</strong>.
+              </span>
+            </div>
+
+            <div className="rounded-md border border-line overflow-hidden">
+              <table className="w-full text-left text-[12px]">
+                <thead className="bg-raised text-[11px] font-medium text-fg-muted border-b border-line">
+                  <tr>
+                    <th className="px-3 py-2 w-28">New Ch. #</th>
+                    <th className="px-3 py-2">Chapter Title</th>
+                    <th className="px-3 py-2 w-24">Start Page</th>
+                    <th className="px-3 py-2 w-24">End Page</th>
+                    <th className="px-3 py-2 w-16 text-right">Pages</th>
+                    <th className="px-2 py-2 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line bg-panel">
+                  {editableRows.map((row, idx) => {
+                    const parsed = parsedProposals[idx];
+                    const startInvalid =
+                      !Number.isInteger(parsed.startPage) ||
+                      parsed.startPage < 1 ||
+                      (totalPages > 0 && parsed.startPage > totalPages);
+                    const endInvalid =
+                      !Number.isInteger(parsed.endPage) ||
+                      parsed.endPage < 1 ||
+                      (Number.isInteger(parsed.startPage) && parsed.endPage < parsed.startPage) ||
+                      (totalPages > 0 && parsed.endPage > totalPages);
+                    return (
+                      <tr key={idx} className="hover:bg-hover transition-colors">
+                        <td className="px-3 py-1.5">
+                          <Input
+                            aria-label={`New chapter number for split ${idx + 1}`}
+                            placeholder="e.g. 1 or 1.5"
+                            value={row.chapterNumber}
+                            invalid={!row.chapterNumber.trim()}
+                            onChange={(e) => updateRow(idx, { chapterNumber: e.target.value })}
+                            className="font-mono tabular-nums"
+                          />
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <Input
+                            aria-label={`Title for split ${idx + 1}`}
+                            placeholder="Chapter title"
+                            value={row.title}
+                            onChange={(e) => updateRow(idx, { title: e.target.value })}
+                          />
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <Input
+                            inputMode="numeric"
+                            aria-label={`Start page for split ${idx + 1}`}
+                            placeholder="1"
+                            value={row.startPageInput}
+                            invalid={startInvalid}
+                            onChange={(e) =>
+                              updateRow(idx, {
+                                startPageInput: e.target.value.replace(/[^0-9-]/g, ''),
+                              })
+                            }
+                            className="font-mono tabular-nums"
+                          />
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <Input
+                            inputMode="numeric"
+                            aria-label={`End page for split ${idx + 1}`}
+                            placeholder={totalPages > 0 ? String(totalPages) : '20'}
+                            value={row.endPageInput}
+                            invalid={endInvalid}
+                            onChange={(e) =>
+                              updateRow(idx, {
+                                endPageInput: e.target.value.replace(/[^0-9-]/g, ''),
+                              })
+                            }
+                            className="font-mono tabular-nums"
+                          />
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono tabular-nums text-fg-muted">
+                          {parsed.pageCount > 0 ? `${parsed.pageCount}p` : '—'}
+                        </td>
+                        <td className="px-2 py-1.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => removeRow(idx)}
+                            className="p-1.5 rounded text-fg-faint hover:text-danger hover:bg-danger-bg transition-colors cursor-pointer"
+                            title="Remove split range"
+                            aria-label={`Remove split row ${idx + 1}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="secondary" size="sm" onClick={addNextRange}>
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Split Range</span>
+                </Button>
+                {validation.missingPageRanges.length > 0 && (
+                  <Button variant="secondary" size="sm" onClick={fillRemainingSplits}>
+                    <Plus className="w-3.5 h-3.5 text-warn" />
+                    <span>Fill Remaining ({validation.leftoverPageCount}p)</span>
+                  </Button>
+                )}
+              </div>
+              <span className="text-[12px] font-mono tabular-nums text-fg-muted">
+                {validation.coveredPages}
+                {totalPages > 0 ? ` / ${totalPages}` : ''} pages across {editableRows.length} new
+                chapter{editableRows.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            {editableRows.length >= 2 && (target.cbzToken || target.sourceUrl) && (
+              <div className="rounded-md border border-line bg-inset p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
+                    <ImageIcon className="w-3.5 h-3.5 text-accent" />
+                    <span>Cut-Point Visual Previews &amp; ±Page Nudges</span>
+                  </div>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={loadingThumbs}
+                    onClick={() => void fetchCutPointThumbnails()}
+                  >
+                    {loadingThumbs ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-3 h-3" />
+                    )}
+                    <span>
+                      {loadingThumbs
+                        ? 'Loading boundary pages…'
+                        : target.cbzToken
+                          ? 'Load Local CBZ Cut Previews'
+                          : 'Load Cut-Point Thumbnails'}
+                    </span>
+                  </Button>
+                </div>
+
+                {thumbError && <p className="text-[11px] text-danger">{thumbError}</p>}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {parsedProposals.slice(0, -1).map((prop, idx) => {
+                    const nextProp = parsedProposals[idx + 1];
+                    const leftThumb = thumbsByPage[prop.endPage];
+                    const rightThumb = thumbsByPage[nextProp.startPage];
+                    return (
+                      <div
+                        key={`cut-${idx}`}
+                        className="rounded border border-line bg-panel p-2.5 space-y-2 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-fg tabular-nums">
+                            Ch.{prop.chapterNumber} end p.{prop.endPage} | Ch.
+                            {nextProp.chapterNumber} start p.{nextProp.startPage}
+                          </span>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => nudgeBoundary(idx, -5)}
+                              className="h-5 px-1.5 rounded border border-line hover:bg-hover font-mono text-[10px] cursor-pointer"
+                            >
+                              -5
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => nudgeBoundary(idx, -1)}
+                              className="h-5 w-5 inline-flex items-center justify-center rounded border border-line hover:bg-hover cursor-pointer"
+                              title="Nudge cut -1 page"
+                            >
+                              <Minus className="w-2.5 h-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => nudgeBoundary(idx, 1)}
+                              className="h-5 w-5 inline-flex items-center justify-center rounded border border-line hover:bg-hover cursor-pointer"
+                              title="Nudge cut +1 page"
+                            >
+                              <Plus className="w-2.5 h-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => nudgeBoundary(idx, 5)}
+                              className="h-5 px-1.5 rounded border border-line hover:bg-hover font-mono text-[10px] cursor-pointer"
+                            >
+                              +5
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          {[
+                            { label: `End p.${prop.endPage}`, thumb: leftThumb },
+                            { label: `Start p.${nextProp.startPage}`, thumb: rightThumb },
+                          ].map((slot) => (
+                            <div
+                              key={slot.label}
+                              className="rounded border border-line bg-inset overflow-hidden"
+                            >
+                              <div className="aspect-[3/4] flex items-center justify-center overflow-hidden">
+                                {slot.thumb?.dataUrl ? (
+                                  <img
+                                    src={slot.thumb.dataUrl}
+                                    alt={slot.label}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <span className="text-[10px] text-fg-faint px-2 text-center">
+                                    {slot.thumb?.error || 'Click Load Previews'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="px-1.5 py-0.5 text-[10px] font-mono text-center bg-raised text-fg-muted tabular-nums">
+                                {slot.label}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {showDedupStep && standaloneConflicts.length > 0 && (
+              <div className="rounded-md border-2 border-accent bg-accent-soft p-3.5 space-y-2.5 text-[12px]">
+                <div>
+                  <p className="font-semibold text-fg">
+                    Choose Between Split Pieces &amp; Existing Standalone Chapters
+                  </p>
+                  <p className="text-[11px] text-fg-muted mt-0.5">
+                    {standaloneConflicts.length} split chapter number
+                    {standaloneConflicts.length === 1 ? '' : 's'} already exist as standalone
+                    chapters in this series. Pick which copy to keep for each:
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  {standaloneConflicts.map((c) => {
+                    const picked = dedupChoices[c.chapterNumber] ?? 'split';
+                    return (
+                      <div
+                        key={c.chapterNumber}
+                        className="px-2.5 py-2 rounded border border-line bg-panel flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span className="font-mono font-semibold text-fg tabular-nums">
+                          Ch. {c.chapterNumber}
+                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant={picked === 'split' ? 'primary' : 'secondary'}
+                            size="xs"
+                            onClick={() =>
+                              setDedupChoices((prev) => ({
+                                ...prev,
+                                [c.chapterNumber]: 'split',
+                              }))
+                            }
+                          >
+                            Keep Split Piece ({c.split.pageCount}p)
+                          </Button>
+                          <Button
+                            variant={picked === 'standalone' ? 'primary' : 'secondary'}
+                            size="xs"
+                            onClick={() =>
+                              setDedupChoices((prev) => ({
+                                ...prev,
+                                [c.chapterNumber]: 'standalone',
+                              }))
+                            }
+                          >
+                            Keep Existing Standalone
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {allErrors.length > 0 && !splitDeniedReasons && (
+              <div
+                role="alert"
+                className="rounded-md border border-warn/40 bg-warn-bg px-3 py-2 text-[12px] text-warn space-y-1"
+              >
+                <p className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Split validation warnings (must be resolved before splitting):</span>
+                </p>
+                {allErrors.map((msg, i) => (
+                  <p key={i} className="pl-5">
+                    • {msg}
+                  </p>
+                ))}
+              </div>
+            )}
+
+            {allErrors.length === 0 && validation.warnings.length > 0 && (
+              <div className="rounded-md border border-warn/40 bg-warn-bg px-3 py-2 text-[12px] text-warn space-y-1">
+                {validation.warnings.map((msg, i) => (
+                  <p key={i}>{msg}</p>
+                ))}
+              </div>
+            )}
+          </>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 };

@@ -8,7 +8,7 @@ const CLI_COMMANDS = [
     cmd: 'npm test',
   },
   {
-    label: 'Run live CLI lookup with the default test input',
+    label: 'Run live CLI lookup with a release title',
     cmd: 'npm run cli -- "[Minamoto] Tsuma ni Damatte Sokubaikai ni Ikun ja Nakatta [Digital]"',
   },
   {
@@ -64,62 +64,39 @@ export function TestRunnerView() {
       {/* Summary Metrics Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <MetricCell label="Total Test Cases" value={suite ? String(suite.total) : '—'} />
-        <MetricCell
-          label="Passed"
-          value={suite ? String(suite.passed) : '—'}
-          tone="text-[#16A34A] dark:text-[#22C55E]"
-        />
+        <MetricCell label="Passed" value={suite ? String(suite.passed) : '—'} tone="text-ok" />
         <MetricCell
           label="Failed"
           value={suite ? String(suite.failed) : '—'}
-          tone={
-            suite && suite.failed > 0
-              ? 'text-[#DC2626] dark:text-[#F87171]'
-              : 'text-slate-950 dark:text-slate-100'
-          }
+          tone={suite && suite.failed > 0 ? 'text-danger' : 'text-fg'}
         />
         <MetricCell label="Execution Time" value={suite ? `${suite.durationMs} ms` : '—'} />
       </section>
 
       {/* Suite Table */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#242938]">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-line">
           <div>
-            <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-              Verification Suite
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            <h2 className="text-[14px] font-semibold text-fg">Verification Suite</h2>
+            <p className="text-[12px] text-fg-muted mt-0.5">
               Deterministic server assertions across{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">TitleParser</code>,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">TagNormalizer</code>,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">EHentaiSourcer</code>,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                MangaUpdatesSourcer
-              </code>
-              ,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">NHentaiSourcer</code>,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">MangaDexSourcer</code>
-              ,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                ArchiveInspector
-              </code>
-              ,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                MangaDotTagMapper
-              </code>
-              ,{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">
-                ArtistCatalogAggregator
-              </code>
-              , and{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">ChapterResolver</code>.
+              <code className="font-mono text-fg">TitleParser</code>,{' '}
+              <code className="font-mono text-fg">TagNormalizer</code>,{' '}
+              <code className="font-mono text-fg">EHentaiSourcer</code>,{' '}
+              <code className="font-mono text-fg">MangaUpdatesSourcer</code>,{' '}
+              <code className="font-mono text-fg">NHentaiSourcer</code>,{' '}
+              <code className="font-mono text-fg">MangaDexSourcer</code>,{' '}
+              <code className="font-mono text-fg">ArchiveInspector</code>,{' '}
+              <code className="font-mono text-fg">MangaDotTagMapper</code>,{' '}
+              <code className="font-mono text-fg">ArtistCatalogAggregator</code>, and{' '}
+              <code className="font-mono text-fg">ChapterResolver</code>.
             </p>
           </div>
           <button
             type="button"
             onClick={runSuite}
             disabled={loading}
-            className="h-8 inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 inline-flex items-center gap-1.5 px-3.5 text-[12px] font-medium text-accent-fg bg-accent hover:bg-accent-hover disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {loading ? (
               <>
@@ -136,13 +113,13 @@ export function TestRunnerView() {
         </div>
 
         {error && (
-          <div className="mt-3 text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2">
+          <div className="mt-3 text-[12px] text-danger bg-danger-bg border border-danger/30 rounded-md px-3 py-2">
             {error}
           </div>
         )}
 
         {suite && (
-          <div className="divide-y divide-slate-100 dark:divide-[#1D2230] mt-1">
+          <div className="divide-y divide-line mt-1">
             {suite.results.map((tc) => {
               const expanded = expandedId === tc.id;
               return (
@@ -154,43 +131,36 @@ export function TestRunnerView() {
                   >
                     <div className="flex items-start gap-2 min-w-0">
                       {expanded ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                        <ChevronDown className="w-3.5 h-3.5 text-fg-faint shrink-0 mt-0.5" />
                       ) : (
-                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                        <ChevronRight className="w-3.5 h-3.5 text-fg-faint shrink-0 mt-0.5" />
                       )}
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-900 dark:text-slate-100 group-hover:text-[#2563EB] dark:group-hover:text-[#60A5FA] transition-colors">
+                        <div className="text-[13px] font-medium text-fg group-hover:text-accent transition-colors">
                           {tc.name}
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 break-all">
+                        <div className="font-mono text-[11px] text-fg-muted mt-0.5 break-all">
                           {tc.input}
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5 shrink-0 text-xs tabular-nums">
+                    <div className="flex items-center gap-2.5 shrink-0 text-[12px] tabular-nums">
                       {tc.suite && (
                         <>
-                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 hidden sm:inline">
+                          <span className="font-mono text-[11px] text-fg-muted hidden sm:inline">
                             {tc.suite}
                           </span>
-                          <span
-                            aria-hidden="true"
-                            className="text-slate-300 dark:text-slate-600 hidden sm:inline"
-                          >
+                          <span aria-hidden="true" className="text-fg-faint hidden sm:inline">
                             ·
                           </span>
                         </>
                       )}
-                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="font-mono text-[11px] text-fg-muted">
                         {tc.durationMs} ms
                       </span>
                       <span
-                        className={`font-semibold ${
-                          tc.passed
-                            ? 'text-[#16A34A] dark:text-[#22C55E]'
-                            : 'text-[#DC2626] dark:text-[#F87171]'
-                        }`}
+                        className={`font-semibold ${tc.passed ? 'text-ok' : 'text-danger'}`}
                       >
                         {tc.passed ? 'Pass' : 'Fail'}
                       </span>
@@ -198,33 +168,29 @@ export function TestRunnerView() {
                   </button>
 
                   {expanded && (
-                    <div className="mt-2.5 ml-5.5 overflow-x-auto border-t border-slate-100 dark:border-[#1D2230] pt-2.5">
-                      <table className="w-full text-left border-collapse text-xs">
+                    <div className="mt-2.5 ml-5.5 overflow-x-auto border-t border-line pt-2.5">
+                      <table className="w-full text-left border-collapse text-[12px]">
                         <thead>
-                          <tr className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-[#242938]">
+                          <tr className="text-[11px] font-medium text-fg-muted border-b border-line">
                             <th className="py-1.5 pr-3 font-medium">Field</th>
                             <th className="py-1.5 pr-3 font-medium">Expected</th>
                             <th className="py-1.5 pr-3 font-medium">Actual</th>
                             <th className="py-1.5 text-right font-medium">Result</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-[#1D2230] font-mono text-[11px]">
+                        <tbody className="divide-y divide-line font-mono text-[11px]">
                           {tc.assertions.map((a) => (
                             <tr key={a.field}>
-                              <td className="py-1.5 pr-3 text-slate-700 dark:text-slate-300">
-                                {a.field}
-                              </td>
-                              <td className="py-1.5 pr-3 text-slate-500 dark:text-slate-400">
+                              <td className="py-1.5 pr-3 text-fg-muted">{a.field}</td>
+                              <td className="py-1.5 pr-3 text-fg-muted">
                                 {formatAssertionValue(a.expected)}
                               </td>
-                              <td className="py-1.5 pr-3 text-slate-900 dark:text-slate-100">
+                              <td className="py-1.5 pr-3 text-fg">
                                 {formatAssertionValue(a.actual)}
                               </td>
                               <td
                                 className={`py-1.5 text-right font-sans font-semibold ${
-                                  a.passed
-                                    ? 'text-[#16A34A] dark:text-[#22C55E]'
-                                    : 'text-[#DC2626] dark:text-[#F87171]'
+                                  a.passed ? 'text-ok' : 'text-danger'
                                 }`}
                               >
                                 {a.passed ? 'Match' : 'Mismatch'}
@@ -243,11 +209,9 @@ export function TestRunnerView() {
       </section>
 
       {/* CLI Reference */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-          Terminal Commands
-        </h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 mb-3">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <h2 className="text-[14px] font-semibold text-fg">Terminal Commands</h2>
+        <p className="text-[12px] text-fg-muted mt-0.5 mb-3">
           Run the standalone CLI entrypoint or Node.js native test runner directly in your workspace
           terminal.
         </p>
@@ -255,24 +219,22 @@ export function TestRunnerView() {
           {CLI_COMMANDS.map((item) => (
             <div
               key={item.cmd}
-              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#242938] rounded-md"
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2.5 bg-inset border border-line rounded-md"
             >
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  {item.label}
-                </div>
-                <code className="block font-mono text-xs text-slate-900 dark:text-slate-100 mt-0.5 break-all">
+                <div className="text-[11px] font-medium text-fg-muted">{item.label}</div>
+                <code className="block font-mono text-[12px] text-fg mt-0.5 break-all">
                   {item.cmd}
                 </code>
               </div>
               <button
                 type="button"
                 onClick={() => copyCommand(item.cmd)}
-                className="h-7 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#181C27] border border-slate-200 dark:border-[#242938] hover:bg-slate-100 dark:hover:bg-[#222736] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+                className="h-7 inline-flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-fg bg-raised border border-line hover:bg-hover rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
               >
                 {copiedCmd === item.cmd ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-[#16A34A] dark:text-[#22C55E]" />
+                    <Check className="w-3.5 h-3.5 text-ok" />
                     <span>Copied</span>
                   </>
                 ) : (
@@ -292,17 +254,9 @@ export function TestRunnerView() {
 
 function MetricCell({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
-    <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-3.5">
-      <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-        {label}
-      </div>
-      <div
-        className={`mt-1 text-xl font-semibold tabular-nums ${
-          tone ?? 'text-slate-950 dark:text-slate-100'
-        }`}
-      >
-        {value}
-      </div>
+    <div className="bg-panel border border-line rounded-md p-3.5">
+      <div className="text-[12px] font-medium text-fg-muted">{label}</div>
+      <div className={`mt-1 text-xl font-semibold tabular-nums ${tone ?? 'text-fg'}`}>{value}</div>
     </div>
   );
 }

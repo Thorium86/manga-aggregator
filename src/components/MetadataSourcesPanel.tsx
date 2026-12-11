@@ -206,11 +206,11 @@ export function MetadataSourcesPanel({
     <div className="space-y-4">
       {/* Hydration Header Banner */}
       {metadata.sourcerResponses.length === 0 && (
-        <div className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="bg-panel border border-line rounded-md px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
             {isHydrating ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
                 <span>Querying all 5 metadata providers (DLsite, E-Hentai, MangaUpdates, nhentai, MangaDex)...</span>
               </>
             ) : (
@@ -224,7 +224,7 @@ export function MetadataSourcesPanel({
             <button
               type="button"
               onClick={onRefreshMetadata}
-              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50 dark:bg-[#192338] hover:bg-blue-100 dark:hover:bg-[#1F2C47] rounded transition-colors cursor-pointer whitespace-nowrap"
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-accent bg-accent-soft hover:bg-selected rounded transition-colors cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className="w-3 h-3" />
               <span>Hydrate Sources</span>
@@ -236,7 +236,7 @@ export function MetadataSourcesPanel({
       {resolveError && (
         <div
           role="alert"
-          className="flex items-start gap-2 text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2"
+          className="flex items-start gap-2 text-xs text-danger bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2"
         >
           <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <span>{resolveError}</span>
@@ -245,7 +245,7 @@ export function MetadataSourcesPanel({
 
       {metadata.conflicts && metadata.conflicts.length > 0 && (
         <div className="bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 rounded-md px-3.5 py-2.5 space-y-1.5 text-xs">
-          <div className="flex items-center gap-1.5 font-semibold text-[#B45309] dark:text-[#FBBF24]">
+          <div className="flex items-center gap-1.5 font-semibold text-warn">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>Needs Review — Source Field Conflicts ({metadata.conflicts.length})</span>
           </div>
@@ -269,8 +269,8 @@ export function MetadataSourcesPanel({
       )}
 
       {/* 1. Field Winners Matrix */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#242938] flex items-center justify-between gap-2">
+      <section className="bg-panel border border-line rounded-md overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-line flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
             Field Winners Matrix
           </h3>
@@ -282,19 +282,19 @@ export function MetadataSourcesPanel({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="border-b border-slate-100 dark:border-[#1D2230] text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <tr className="border-b border-line text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <th className="py-2 px-4 w-36">Field</th>
                 <th className="py-2 px-3 w-40">Winning Source</th>
                 <th className="py-2 px-4">Resolved Value / Notes</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-[#1D2230]">
+            <tbody className="divide-y divide-line">
               {fieldRows.map((row) => (
                 <tr key={row.field} className="align-top">
                   <td className="py-2 px-4 font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
                     {row.field}
                   </td>
-                  <td className="py-2 px-3 font-medium text-[#2563EB] dark:text-[#60A5FA] whitespace-nowrap">
+                  <td className="py-2 px-3 font-medium text-accent whitespace-nowrap">
                     {row.winner}
                   </td>
                   <td className="py-2 px-4 text-slate-600 dark:text-slate-300 break-words">
@@ -308,8 +308,8 @@ export function MetadataSourcesPanel({
       </section>
 
       {/* 2. Per-Source Breakdown across all 5 providers */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#242938] flex flex-wrap items-center justify-between gap-2">
+      <section className="bg-panel border border-line rounded-md overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-line flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
             Per-Source Breakdown (5 Providers)
           </h3>
@@ -321,7 +321,7 @@ export function MetadataSourcesPanel({
               <button
                 type="button"
                 onClick={onOpenSelectiveRegen}
-                className="h-6.5 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50 dark:bg-[#192338] hover:bg-blue-100 dark:hover:bg-[#1F2C47] rounded transition-colors cursor-pointer whitespace-nowrap"
+                className="h-6.5 px-2 inline-flex items-center gap-1 text-[11px] font-medium text-accent bg-accent-soft hover:bg-selected rounded transition-colors cursor-pointer whitespace-nowrap"
               >
                 <SlidersHorizontal className="w-3 h-3" />
                 <span>Select Sources &amp; Regenerate</span>
@@ -330,7 +330,7 @@ export function MetadataSourcesPanel({
           </div>
         </div>
 
-        <div className="divide-y divide-slate-100 dark:divide-[#1D2230]">
+        <div className="divide-y divide-line">
           {ALL_SOURCES.map((sourceName) => {
             const rec = responsesBySource.get(sourceName);
             const fallbackUrl =
@@ -353,23 +353,23 @@ export function MetadataSourcesPanel({
                     {rec ? (
                       rec.status === 'matched' ? (
                         <span className="inline-flex items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16A34A] dark:text-[#22C55E]">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-ok">
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>Matched</span>
                           </span>
                           {rec.recoveredInPass2 && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/50 text-[#2563EB] dark:text-[#60A5FA] border border-blue-200/80 dark:border-blue-800/60">
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/50 text-accent border border-blue-200/80 dark:border-blue-800/60">
                               Recovered Pass 2
                             </span>
                           )}
                         </span>
                       ) : rec.status === 'rejected' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B]">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warn">
                           <ShieldAlert className="w-3.5 h-3.5" />
                           <span>Rejected</span>
                         </span>
                       ) : rec.status === 'error' ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#DC2626] dark:text-[#F87171]">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-danger">
                           <AlertCircle className="w-3.5 h-3.5" />
                           <span>Error</span>
                         </span>
@@ -385,7 +385,7 @@ export function MetadataSourcesPanel({
                         </span>
                       )
                     ) : fallbackUrl ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2563EB] dark:text-[#60A5FA]">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-accent">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Found in Catalog</span>
                       </span>
@@ -397,7 +397,7 @@ export function MetadataSourcesPanel({
                     )}
 
                     {isMangaDex && (
-                      <span className="text-[11px] text-[#D97706] dark:text-[#F59E0B] font-medium">
+                      <span className="text-[11px] text-warn font-medium">
                         · Excluded from description
                       </span>
                     )}
@@ -416,7 +416,7 @@ export function MetadataSourcesPanel({
                         href={sourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                        className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
                       >
                         <span>Open Source</span>
                         <ExternalLink className="w-3 h-3" />
@@ -426,11 +426,11 @@ export function MetadataSourcesPanel({
                 </div>
 
                 {rec?.error && (
-                  <p className="text-[11px] text-[#DC2626] dark:text-[#F87171]">{rec.error}</p>
+                  <p className="text-[11px] text-danger">{rec.error}</p>
                 )}
 
                 {rec?.status === 'rejected' && rec.rejectionReason && (
-                  <p className="text-[11px] text-[#B45309] dark:text-[#FBBF24] bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 rounded px-2.5 py-1">
+                  <p className="text-[11px] text-warn bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 rounded px-2.5 py-1">
                     Excluded from synthesis: {rec.rejectionReason}
                   </p>
                 )}
@@ -480,8 +480,8 @@ export function MetadataSourcesPanel({
         </div>
 
         {metadata.errors.length > 0 && (
-          <div className="px-4 py-2.5 bg-red-50/50 dark:bg-red-950/20 border-t border-slate-200 dark:border-[#242938] space-y-1">
-            <p className="text-[11px] font-semibold text-[#DC2626] dark:text-[#F87171]">
+          <div className="px-4 py-2.5 bg-red-50/50 dark:bg-red-950/20 border-t border-line space-y-1">
+            <p className="text-[11px] font-semibold text-danger">
               Hydration &amp; Translation Diagnostics ({metadata.errors.length})
             </p>
             {metadata.errors.map((err, idx) => (
@@ -500,8 +500,8 @@ export function MetadataSourcesPanel({
       </section>
 
       {/* 3. Chapter Provenance & Scanlator Table */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#242938] flex items-center justify-between gap-2">
+      <section className="bg-panel border border-line rounded-md overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-line flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
             Chapter Sources &amp; Inferred Scanlators ({catalogEntriesForChapters.length})
           </h3>
@@ -510,13 +510,13 @@ export function MetadataSourcesPanel({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="border-b border-slate-100 dark:border-[#1D2230] text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <tr className="border-b border-line text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <th className="py-2 px-4">Chapter</th>
                 <th className="py-2 px-3">Inferred Scanlator</th>
                 <th className="py-2 px-4">Source Editions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-[#1D2230]">
+            <tbody className="divide-y divide-line">
               {catalogEntriesForChapters.map((item, idx) => {
                 const draftCh =
                   chapters.find((c) => c.id === `ch-${item.entryId}`) ?? chapters[idx];
@@ -538,7 +538,7 @@ export function MetadataSourcesPanel({
                   <tr key={item.entryId} className="align-top">
                     <td className="py-2.5 px-4">
                       <div className="flex items-start gap-2.5">
-                        <div className="w-9 h-12 rounded overflow-hidden border border-slate-200 dark:border-[#242938] bg-slate-100 dark:bg-[#0D1017] shrink-0 flex items-center justify-center">
+                        <div className="w-9 h-12 rounded overflow-hidden border border-line bg-inset shrink-0 flex items-center justify-center">
                           {chCover && isSafeHttpUrl(chCover) ? (
                             <img
                               src={chCover}
@@ -579,7 +579,7 @@ export function MetadataSourcesPanel({
                           Raw / Original
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B]">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warn">
                           <AlertTriangle className="w-3 h-3" />
                           <span>Needs scanlator</span>
                         </span>
@@ -601,7 +601,7 @@ export function MetadataSourcesPanel({
                                   href={ed.url}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                                  className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
                                 >
                                   <span>{formatSourceLabel(ed.source)}</span>
                                   <span className="text-slate-400 dark:text-slate-500 font-normal">

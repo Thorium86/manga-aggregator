@@ -45,7 +45,7 @@ const PIPELINE_STAGES = [
     module: 'TagNormalizer · Description Translator · MasterClient',
     file: 'src/core/MasterClient.ts',
     summary:
-      'Merges all sourcer outputs in strict priority order (DLsite > E-Hentai > MangaUpdates > nhentai > MangaDex), always prioritizes DLsite descriptions, normalizes JP→EN tags, translates descriptions, and pre-fills MangaDot drafts.',
+      'Merges all sourcer outputs in strict priority order (DLsite > E-Hentai > MangaUpdates > nhentai > MangaDex), always prioritizes DLsite descriptions, normalizes JP→EN tags, translates descriptions locally via ONNX, and pre-fills MangaDot drafts.',
   },
 ];
 
@@ -68,30 +68,24 @@ export function ArchitectureView({ info }: ArchitectureViewProps) {
   return (
     <div className="space-y-4">
       {/* Live Registry */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="pb-3 border-b border-slate-200 dark:border-[#242938]">
-          <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-            Active MasterClient Registry
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="pb-3 border-b border-line">
+          <h2 className="text-[14px] font-semibold text-fg">Active MasterClient Registry</h2>
+          <p className="text-[12px] text-fg-muted mt-0.5">
             Live module configuration loaded from the running server instance.
           </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-3.5">
           <div>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Registered Parser
-            </div>
-            <div className="mt-1 font-mono text-xs font-medium text-slate-900 dark:text-slate-100">
+            <div className="text-[12px] font-medium text-fg-muted">Registered Parser</div>
+            <div className="mt-1 font-mono text-[12px] font-medium text-fg">
               {info?.parser ?? 'default-title-parser'}
             </div>
           </div>
 
           <div>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Registered Sourcers
-            </div>
+            <div className="text-[12px] font-medium text-fg-muted">Registered Sourcers</div>
             <div className="mt-1 space-y-0.5">
               {(
                 info?.sourcers ?? [
@@ -102,34 +96,25 @@ export function ArchitectureView({ info }: ArchitectureViewProps) {
                   { name: 'mangadex', priority: 5 },
                 ]
               ).map((s) => (
-                <div
-                  key={s.name}
-                  className="font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums"
-                >
+                <div key={s.name} className="font-mono text-[12px] text-fg tabular-nums">
                   {s.name}{' '}
-                  <span className="text-slate-300 dark:text-slate-600">·</span>{' '}
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    priority {s.priority}
-                  </span>
+                  <span className="text-fg-faint">·</span>{' '}
+                  <span className="text-[11px] text-fg-muted">priority {s.priority}</span>
                 </div>
               ))}
             </div>
           </div>
 
           <div>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Tag Dictionary
-            </div>
-            <div className="mt-1 font-mono text-xs font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+            <div className="text-[12px] font-medium text-fg-muted">Tag Dictionary</div>
+            <div className="mt-1 font-mono text-[12px] font-medium text-fg tabular-nums">
               {info?.tagDictionarySize ?? 80} JP → EN entries
             </div>
           </div>
 
           <div>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Server Safety Limits
-            </div>
-            <div className="mt-1 text-xs text-slate-700 dark:text-slate-300 space-y-0.5 tabular-nums">
+            <div className="text-[12px] font-medium text-fg-muted">Server Safety Limits</div>
+            <div className="mt-1 text-[12px] text-fg space-y-0.5 tabular-nums">
               <div>Archive upload cap: {info?.limits.maxArchiveMb ?? 25} MB</div>
               <div>
                 Batch caps: {info?.limits.maxParseBatch ?? 25} offline ·{' '}
@@ -141,35 +126,29 @@ export function ArchitectureView({ info }: ArchitectureViewProps) {
       </section>
 
       {/* Pipeline Architecture */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="pb-3 border-b border-slate-200 dark:border-[#242938]">
-          <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-            Orchestration Pipeline
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="pb-3 border-b border-line">
+          <h2 className="text-[14px] font-semibold text-fg">Orchestration Pipeline</h2>
+          <p className="text-[12px] text-fg-muted mt-0.5">
             Six modular stages uniting internal archive segmentation, 5-source metadata resolution,
             artist catalog chapter grouping, and MangaDot publishing.
           </p>
         </div>
 
-        <div className="divide-y divide-slate-100 dark:divide-[#1D2230] mt-1">
+        <div className="divide-y divide-line mt-1">
           {PIPELINE_STAGES.map((stage) => (
             <div
               key={stage.step}
               className="py-3 grid grid-cols-1 lg:grid-cols-12 gap-2 lg:gap-5 items-start"
             >
               <div className="lg:col-span-4">
-                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {stage.step}
-                </div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                  {stage.module}
-                </div>
-                <code className="block font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                <div className="text-[13px] font-semibold text-fg">{stage.step}</div>
+                <div className="text-[12px] text-fg-muted mt-0.5">{stage.module}</div>
+                <code className="block font-mono text-[11px] text-fg-faint mt-0.5">
                   {stage.file}
                 </code>
               </div>
-              <p className="lg:col-span-8 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              <p className="lg:col-span-8 text-[12px] text-fg-muted leading-relaxed">
                 {stage.summary}
               </p>
             </div>
@@ -178,14 +157,12 @@ export function ArchitectureView({ info }: ArchitectureViewProps) {
       </section>
 
       {/* Extension Roadmap */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="pb-3 border-b border-slate-200 dark:border-[#242938]">
-          <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-            Next Pluggable Modules
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="pb-3 border-b border-line">
+          <h2 className="text-[14px] font-semibold text-fg">Next Pluggable Modules</h2>
+          <p className="text-[12px] text-fg-muted mt-0.5">
             Designed to snap directly into the existing contracts without modifying{' '}
-            <code className="font-mono text-slate-700 dark:text-slate-300">MasterClient</code>.
+            <code className="font-mono text-fg">MasterClient</code>.
           </p>
         </div>
 
@@ -193,17 +170,11 @@ export function ArchitectureView({ info }: ArchitectureViewProps) {
           {EXTENSION_MODULES.map((mod) => (
             <div key={mod.name} className="space-y-1">
               <div className="flex flex-wrap items-baseline gap-1.5">
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono">
-                  {mod.name}
-                </span>
-                <span className="text-xs text-slate-300 dark:text-slate-600">·</span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {mod.contract}
-                </span>
+                <span className="text-[13px] font-semibold text-fg font-mono">{mod.name}</span>
+                <span className="text-[12px] text-fg-faint">·</span>
+                <span className="text-[12px] text-fg-muted">{mod.contract}</span>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {mod.detail}
-              </p>
+              <p className="text-[12px] text-fg-muted leading-relaxed">{mod.detail}</p>
             </div>
           ))}
         </div>

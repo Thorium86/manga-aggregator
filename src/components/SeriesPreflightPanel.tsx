@@ -110,19 +110,19 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
   return (
     <section
       aria-label="Series verification and preflight checklist"
-      className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-lg overflow-hidden"
+      className="bg-panel border border-line rounded-lg overflow-hidden"
     >
       {/* Top Strip: Stepper + State Badge + Action Buttons */}
-      <div className="px-3.5 py-2.5 bg-slate-50/80 dark:bg-[#151926] border-b border-slate-200 dark:border-[#242938] flex flex-wrap items-center justify-between gap-2">
+      <div className="px-3.5 py-2.5 bg-raised border-b border-line flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {/* Stepper ("7 of 18") */}
-          <div className="inline-flex items-center rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#0D1017] text-xs font-mono tabular-nums">
+          <div className="inline-flex items-center rounded border border-line bg-inset text-xs font-mono tabular-nums">
             <button
               type="button"
               onClick={onStepPrev}
               disabled={seriesIndex <= 0}
               aria-label="Previous series"
-              className="h-7 w-6 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] disabled:opacity-35 cursor-pointer"
+              className="h-7 w-6 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-hover disabled:opacity-35 cursor-pointer"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
@@ -134,7 +134,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
               onClick={onStepNext}
               disabled={seriesIndex < 0 || seriesIndex >= totalSeriesCount - 1}
               aria-label="Next series"
-              className="h-7 w-6 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B202E] disabled:opacity-35 cursor-pointer"
+              className="h-7 w-6 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-hover disabled:opacity-35 cursor-pointer"
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
@@ -142,17 +142,17 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
 
           {/* Current Verification Status Indicator */}
           {statusInfo.state === 'done' && !statusInfo.isStale ? (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#16A34A] dark:text-[#22C55E]">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-ok">
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Done (Verified)</span>
             </span>
           ) : statusInfo.state === 'done' && statusInfo.isStale ? (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#D97706] dark:text-[#FBBF24]">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-warn">
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>Changed since verified</span>
             </span>
           ) : statusInfo.state === 'needs_attention' ? (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#D97706] dark:text-[#FBBF24]">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-warn">
               <Flag className="w-3.5 h-3.5" />
               <span>Needs attention</span>
             </span>
@@ -162,7 +162,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
               <span>Excluded</span>
             </span>
           ) : statusInfo.state === 'in_progress' ? (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-accent">
               <Clock className="w-3.5 h-3.5" />
               <span>In progress</span>
             </span>
@@ -202,7 +202,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
                 onSetState(next);
               }
             }}
-            className="h-7 px-2 text-xs rounded border border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#0D1017] text-slate-700 dark:text-slate-200 focus:outline-none focus:border-[#2563EB] cursor-pointer"
+            className="h-7 px-2 text-xs rounded border border-line bg-inset text-slate-700 dark:text-slate-200 focus:outline-none focus:border-accent cursor-pointer"
           >
             {(['todo', 'in_progress', 'needs_attention', 'done', 'excluded'] as SeriesCurationState[]).map(
               (st) => (
@@ -225,7 +225,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
             className={`h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
               statusInfo.state === 'needs_attention'
                 ? 'border-amber-500 bg-amber-500 text-white'
-                : 'border-slate-200 dark:border-[#262C3D] bg-white dark:bg-[#151924] text-slate-600 dark:text-slate-300 hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300'
+                : 'border-line bg-panel text-slate-600 dark:text-slate-300 hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300'
             }`}
           >
             <Flag className="w-3 h-3" />
@@ -237,7 +237,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
             onClick={() => handleTriggerMarkDone(false)}
             className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
               preflight.passed
-                ? 'bg-[#16A34A] hover:bg-[#15803D] text-white'
+                ? 'bg-ok hover:bg-ok/90 text-white'
                 : 'border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-950/55'
             }`}
           >
@@ -254,7 +254,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
           <button
             type="button"
             onClick={() => handleTriggerMarkDone(true)}
-            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-semibold rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors cursor-pointer whitespace-nowrap"
+            className="h-7 px-2.5 inline-flex items-center gap-1 text-xs font-semibold rounded bg-accent hover:bg-accent-hover text-white transition-colors cursor-pointer whitespace-nowrap"
           >
             <span>{hasNextUndone ? 'Done & next' : 'Done & finish'}</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -265,18 +265,18 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
       {/* Needs Attention Note Bar */}
       {showNoteEditor && (
         <div className="px-3.5 py-2 bg-amber-50/70 dark:bg-amber-950/20 border-b border-amber-200/80 dark:border-amber-900/50 flex flex-wrap items-center gap-2 text-xs">
-          <Flag className="w-3.5 h-3.5 text-[#D97706] dark:text-[#FBBF24] shrink-0" />
+          <Flag className="w-3.5 h-3.5 text-warn shrink-0" />
           <input
             type="text"
             value={flagNoteInput}
             onChange={(e) => setFlagNoteInput(e.target.value)}
             placeholder="Add a note explaining what needs attention (e.g. missing Ch. 3 EN translation)…"
-            className="flex-1 min-w-[200px] h-7 px-2.5 rounded border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#0B0D12] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#D97706]"
+            className="flex-1 min-w-[200px] h-7 px-2.5 rounded border border-amber-300 dark:border-amber-800/70 bg-inset text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-warn"
           />
           <button
             type="button"
             onClick={() => onSetState('needs_attention', { note: flagNoteInput })}
-            className="h-7 px-2.5 rounded bg-[#D97706] hover:bg-[#B45309] text-white font-medium cursor-pointer whitespace-nowrap"
+            className="h-7 px-2.5 rounded bg-warn hover:bg-warn/90 text-white font-medium cursor-pointer whitespace-nowrap"
           >
             Save Note
           </button>
@@ -292,17 +292,17 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
                 key={chk.id}
                 className={`flex items-start gap-2 px-2.5 py-1.5 rounded border ${
                   chk.passed
-                    ? 'border-slate-200/80 dark:border-[#1E2330] bg-slate-50/50 dark:bg-[#0D1017]'
+                    ? 'border-line bg-inset'
                     : 'border-amber-300/80 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20'
                 }`}
               >
                 {chk.passed ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] dark:text-[#22C55E] shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0 mt-0.5" />
                 ) : (
-                  <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] dark:text-[#FBBF24] shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-3.5 h-3.5 text-warn shrink-0 mt-0.5" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <p className="font-medium text-slate-900 dark:text-[#F1F5F9] leading-snug">
+                  <p className="font-medium text-fg leading-snug">
                     {chk.label}
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
@@ -321,7 +321,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
               <button
                 type="button"
                 onClick={onMarkAllCompleteEditionsIntentional}
-                className="h-6 px-2.5 rounded border border-purple-300 dark:border-purple-700 bg-white dark:bg-[#151924] text-purple-800 dark:text-purple-200 font-medium hover:bg-purple-100 dark:hover:bg-purple-950/40 cursor-pointer whitespace-nowrap"
+                className="h-6 px-2.5 rounded border border-purple-300 dark:border-purple-700 bg-panel text-purple-800 dark:text-purple-200 font-medium hover:bg-purple-100 dark:hover:bg-purple-950/40 cursor-pointer whitespace-nowrap"
               >
                 Mark Complete Edition Intentional
               </button>
@@ -335,7 +335,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
               className="rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/35 p-3 space-y-2.5"
             >
               <div className="flex items-start gap-2">
-                <ShieldAlert className="w-4 h-4 text-[#D97706] dark:text-[#FBBF24] shrink-0 mt-0.5" />
+                <ShieldAlert className="w-4 h-4 text-warn shrink-0 mt-0.5" />
                 <div>
                   <p className="font-semibold text-amber-950 dark:text-amber-100">
                     Acknowledge {preflight.failingChecks.length} failing check
@@ -366,7 +366,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
                             return next;
                           });
                         }}
-                        className="mt-0.5 rounded border-amber-400 accent-[#D97706]"
+                        className="mt-0.5 rounded border-amber-400 accent-warn"
                       />
                       <span>
                         <strong>{chk.label}</strong> — {chk.detail}
@@ -388,7 +388,7 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
                   type="button"
                   disabled={!allFailingAcknowledged}
                   onClick={handleConfirmDoneAnyway}
-                  className="h-7 px-3 rounded bg-[#D97706] hover:bg-[#B45309] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold cursor-pointer"
+                  className="h-7 px-3 rounded bg-warn hover:bg-warn/90 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold cursor-pointer"
                 >
                   {pendingDoneAndNext ? 'Confirm Done anyway & next' : 'Confirm Done anyway'}
                 </button>

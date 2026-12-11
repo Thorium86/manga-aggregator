@@ -12,6 +12,15 @@ Full-stack TypeScript metadata resolver, artist catalog aggregator, local JP→E
 | [`docs/mangadot-upload-protocol.md`](./docs/mangadot-upload-protocol.md) | MangaDot authentication, cover fetching, deterministic PKZIP `.cbz` builder, TUS 1.0.0 upload sequence, and 8-way concurrent batch queue. |
 | [`docs/sourcers-parsers-testing.md`](./docs/sourcers-parsers-testing.md) | Title parser grammar, per-chapter scanlator inference heuristics, sourcer extension guide, and unit testing handbook. |
 
+## Workbench Interface
+
+The frontend is organized as a multi-tab desktop workbench with an activity rail, collapsible context sidebar, docked right-hand details inspector, bottom Jobs/Activity/Problems dock, and status bar:
+
+- **Catalog**: Open multiple artist/circle tabs concurrently with a dense sortable/resizable table (or Grid/Compact views), bulk selection bar, merge/split/unmerge curation with Undo/Redo history, preflight verification, and 8-way concurrent batch uploads.
+- **Compose**: Unified entry creation and chapter upload composer with a sticky live readiness/publish summary rail, MangaDot duplicate lookup, and optional metadata-only mode.
+- **Resolve**: Split-pane single and bulk metadata resolver with per-sourcer timings, parse tokens, Mihon description preview, and JSON/CSV export.
+- **Jobs, Archives & System**: Unified live job tracker across all tabs, CBZ/ZIP archive segmentation and JP→EN tag normalizer, verification test runner, and Settings (Light/Dark/Auto theme, Compact/Default/Comfortable density, and session-only MangaDot upload token under **Settings → Connections**).
+
 ## Prerequisites
 
 - **Node.js `>= 22.14.0`** (LTS 22 recommended; see `.nvmrc`)

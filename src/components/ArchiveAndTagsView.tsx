@@ -47,7 +47,7 @@ const SAMPLE_TREES: Record<string, { label: string; filename: string; entries: s
 const SAMPLE_JP_TAGS = 'エルフ, 巨乳, 褐色, 催眠, フルカラー, 幼馴染, ツンデレ, NTR, Original, 未知タグ';
 
 interface ArchiveAndTagsViewProps {
-  onOpenMetadataInInspector: (
+  onOpenMetadataInInspector?: (
     filename: string,
     metadata: CanonicalMetadata,
     durationMs: number
@@ -56,8 +56,8 @@ interface ArchiveAndTagsViewProps {
 
 export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTagsViewProps) {
   const [archiveMode, setArchiveMode] = useState<'simulate' | 'upload'>('simulate');
-  const [simFilename, setSimFilename] = useState(SAMPLE_TREES.subfolders.filename);
-  const [simEntries, setSimEntries] = useState(SAMPLE_TREES.subfolders.entries);
+  const [simFilename, setSimFilename] = useState('');
+  const [simEntries, setSimEntries] = useState('');
   const [resolveUpload, setResolveUpload] = useState(false);
 
   const [archiveBusy, setArchiveBusy] = useState(false);
@@ -73,7 +73,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tag normalizer state
-  const [tagInput, setTagInput] = useState(SAMPLE_JP_TAGS);
+  const [tagInput, setTagInput] = useState('');
   const [tagBusy, setTagBusy] = useState(false);
   const [tagError, setTagError] = useState<string | null>(null);
   const [tagResult, setTagResult] = useState<TagNormalizeResponse | null>(null);
@@ -91,7 +91,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
       const res = await fetch('/api/archive/segment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: simFilename, entries: entryLines }),
+        body: JSON.stringify({ filename: simFilename || 'archive.cbz', entries: entryLines }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -182,33 +182,31 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
   return (
     <div className="space-y-4">
       {/* Section 1: Archive Chapter Inspector */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#242938]">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-line">
           <div>
-            <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-              Archive Chapter Inspector
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            <h2 className="text-[14px] font-semibold text-fg">Archive Chapter Inspector</h2>
+            <p className="text-[12px] text-fg-muted mt-0.5">
               Reads ZIP central directories via{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">yauzl</code> without
-              unpacking to disk, segmenting clumped pages by subfolders or chapter filename prefixes.
+              <code className="font-mono text-fg">yauzl</code> without unpacking to disk, segmenting
+              clumped pages by subfolders or chapter filename prefixes.
             </p>
           </div>
 
           <div
             role="tablist"
             aria-label="Archive inspection mode"
-            className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0B0D12] border border-slate-200 dark:border-[#242938] rounded-md self-start sm:self-auto"
+            className="inline-flex items-center p-0.5 bg-inset border border-line rounded-md self-start sm:self-auto"
           >
             <button
               type="button"
               role="tab"
               aria-selected={archiveMode === 'simulate'}
               onClick={() => setArchiveMode('simulate')}
-              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 py-1 text-[12px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 archiveMode === 'simulate'
-                  ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  ? 'bg-raised text-fg shadow-2xs'
+                  : 'text-fg-muted hover:text-fg'
               }`}
             >
               Simulate Tree
@@ -218,10 +216,10 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
               role="tab"
               aria-selected={archiveMode === 'upload'}
               onClick={() => setArchiveMode('upload')}
-              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 py-1 text-[12px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 archiveMode === 'upload'
-                  ? 'bg-white dark:bg-[#222736] text-slate-950 dark:text-white shadow-2xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  ? 'bg-raised text-fg shadow-2xs'
+                  : 'text-fg-muted hover:text-fg'
               }`}
             >
               Upload CBZ / ZIP
@@ -233,6 +231,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
           <div className="pt-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[12px] text-fg-muted mr-1">Samples:</span>
                 {Object.entries(SAMPLE_TREES).map(([key, sample]) => (
                   <button
                     key={key}
@@ -241,7 +240,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                       setSimFilename(sample.filename);
                       setSimEntries(sample.entries);
                     }}
-                    className="h-7 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200 dark:border-[#242938] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                    className="h-7 px-2.5 text-[12px] font-medium text-fg bg-raised hover:bg-hover border border-line rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
                     {sample.label}
                   </button>
@@ -251,7 +250,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                 type="button"
                 onClick={runSimulatedSegment}
                 disabled={archiveBusy || !simEntries.trim()}
-                className="h-8 inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                className="h-8 inline-flex items-center gap-1.5 px-3.5 text-[12px] font-medium text-accent-fg bg-accent hover:bg-accent-hover disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
               >
                 {archiveBusy ? (
                   <>
@@ -271,7 +270,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
               <div>
                 <label
                   htmlFor="sim-filename"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                  className="block text-[12px] font-medium text-fg-muted mb-1"
                 >
                   Archive Filename
                 </label>
@@ -280,13 +279,14 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                   type="text"
                   value={simFilename}
                   onChange={(e) => setSimFilename(e.target.value)}
-                  className="w-full h-9 px-3 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-[#0E1118] focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+                  placeholder="e.g. [Artist] Work Title [Digital].cbz"
+                  className="w-full h-9 px-3 bg-inset border border-line rounded-md font-mono text-[12px] text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent"
                 />
               </div>
               <div>
                 <label
                   htmlFor="sim-entries"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1"
+                  className="block text-[12px] font-medium text-fg-muted mb-1"
                 >
                   Internal File Paths (one per line)
                 </label>
@@ -295,19 +295,20 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                   rows={6}
                   value={simEntries}
                   onChange={(e) => setSimEntries(e.target.value)}
-                  className="w-full p-2.5 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md font-mono text-xs leading-relaxed text-slate-900 dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-[#0E1118] focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+                  placeholder="Chapter 01/001.jpg&#10;Chapter 01/002.jpg&#10;Chapter 02/001.jpg"
+                  className="w-full p-2.5 bg-inset border border-line rounded-md font-mono text-[12px] leading-relaxed text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent"
                 />
               </div>
             </div>
           </div>
         ) : (
           <div className="pt-3.5 space-y-3">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+            <label className="inline-flex items-center gap-2 text-[12px] text-fg cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={resolveUpload}
                 onChange={(e) => setResolveUpload(e.target.checked)}
-                className="rounded border-slate-300 dark:border-[#2A3042] text-[#2563EB] focus:ring-[#2563EB]"
+                className="rounded border-line accent-accent"
               />
               <span>Also resolve DLsite metadata and series graph using the uploaded filename</span>
             </label>
@@ -319,13 +320,13 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                 const dropped = e.dataTransfer.files?.[0];
                 if (dropped) handleFileUpload(dropped);
               }}
-              className="border border-dashed border-slate-300 dark:border-[#2A3042] rounded-md bg-slate-50 dark:bg-[#0B0D12] p-6 text-center"
+              className="border border-dashed border-line-strong rounded-md bg-inset p-6 text-center"
             >
-              <Upload className="w-5 h-5 text-slate-400 dark:text-slate-500 mx-auto" />
-              <p className="text-xs font-medium text-slate-800 dark:text-slate-200 mt-2">
+              <Upload className="w-5 h-5 text-fg-faint mx-auto" />
+              <p className="text-[13px] font-medium text-fg mt-2">
                 Drop a .cbz or .zip archive here
               </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              <p className="text-[12px] text-fg-muted mt-1">
                 Central directory is scanned in memory up to 25 MB without extracting pages to disk.
               </p>
               <input
@@ -343,7 +344,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                 type="button"
                 disabled={archiveBusy}
                 onClick={() => fileInputRef.current?.click()}
-                className="mt-3.5 h-8 inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-40 rounded-md transition-colors cursor-pointer"
+                className="mt-3.5 h-8 inline-flex items-center gap-1.5 px-3.5 text-[12px] font-medium text-accent-fg bg-accent hover:bg-accent-hover disabled:opacity-40 rounded-md transition-colors cursor-pointer"
               >
                 {archiveBusy ? (
                   <>
@@ -361,7 +362,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
         {archiveError && (
           <div
             role="alert"
-            className="mt-3 flex items-start gap-2 text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2"
+            className="mt-3 flex items-start gap-2 text-[12px] text-danger bg-danger-bg border border-danger/30 rounded-md px-3 py-2"
           >
             <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span>{archiveError}</span>
@@ -369,26 +370,24 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
         )}
 
         {chapters && archiveSummary && (
-          <div className="mt-4 pt-3.5 border-t border-slate-200 dark:border-[#242938] space-y-3">
+          <div className="mt-4 pt-3.5 border-t border-line space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                  Detected Chapter Manifest
-                </h3>
-                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                <h3 className="text-[13px] font-semibold text-fg">Detected Chapter Manifest</h3>
+                <div className="text-[12px] text-fg-muted mt-0.5 tabular-nums">
                   <span>{chapters.length} chapters</span>
-                  <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-600">
+                  <span aria-hidden="true" className="mx-2 text-fg-faint">
                     ·
                   </span>
                   <span>{archiveSummary.totalPages} pages total</span>
-                  <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-600">
+                  <span aria-hidden="true" className="mx-2 text-fg-faint">
                     ·
                   </span>
                   <span>{archiveSummary.durationMs} ms</span>
                 </div>
               </div>
 
-              {archiveSummary.metadata && (
+              {archiveSummary.metadata && onOpenMetadataInInspector && (
                 <button
                   type="button"
                   onClick={() =>
@@ -398,16 +397,16 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                       archiveSummary.durationMs
                     )
                   }
-                  className="h-8 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA] bg-blue-50 dark:bg-[#192338] hover:bg-blue-100 dark:hover:bg-[#1F2C47] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                  className="h-8 inline-flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-accent bg-accent-soft hover:bg-selected rounded-md transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  <span>View Full Canonical Metadata</span>
+                  <span>Open in Compose</span>
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
             {chapters.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400 py-3">
+              <p className="text-[12px] text-fg-muted py-3">
                 No supported image entries (.jpg, .png, .webp, .avif, .bmp) were found in this
                 archive.
               </p>
@@ -415,7 +414,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-slate-200 dark:border-[#242938] text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <tr className="border-b border-line text-[11px] font-medium text-fg-muted">
                       <th className="py-2 pr-3 w-12 text-right">Index</th>
                       <th className="py-2 pr-3 w-16 text-right">Ch. #</th>
                       <th className="py-2 pr-3">Chapter Name</th>
@@ -423,25 +422,20 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
                       <th className="py-2 text-right">Pages</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-[#1D2230] text-xs">
+                  <tbody className="divide-y divide-line text-[12px]">
                     {chapters.map((ch) => (
-                      <tr
-                        key={ch.chapterIndex}
-                        className="hover:bg-slate-50 dark:hover:bg-[#181C27]"
-                      >
-                        <td className="py-2 pr-3 text-right font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                      <tr key={ch.chapterIndex} className="hover:bg-hover">
+                        <td className="py-2 pr-3 text-right font-mono text-fg-faint tabular-nums">
                           {ch.chapterIndex}
                         </td>
-                        <td className="py-2 pr-3 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        <td className="py-2 pr-3 text-right font-mono text-fg-muted tabular-nums">
                           {ch.chapterNumber ?? '—'}
                         </td>
-                        <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">
-                          {ch.name}
-                        </td>
-                        <td className="py-2 pr-3 text-right font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        <td className="py-2 pr-3 font-medium text-fg">{ch.name}</td>
+                        <td className="py-2 pr-3 text-right font-mono text-fg-muted tabular-nums">
                           {ch.startPage} – {ch.endPage}
                         </td>
-                        <td className="py-2 text-right font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                        <td className="py-2 text-right font-mono font-medium text-fg tabular-nums">
                           {ch.pageCount}
                         </td>
                       </tr>
@@ -455,13 +449,11 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
       </section>
 
       {/* Section 2: Tag Normalization Engine */}
-      <section className="bg-white dark:bg-[#12151E] border border-slate-200 dark:border-[#242938] rounded-md p-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-slate-200 dark:border-[#242938]">
+      <section className="bg-panel border border-line rounded-md p-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-line">
           <div>
-            <h2 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
-              Tag Normalization Engine
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            <h2 className="text-[14px] font-semibold text-fg">Tag Normalization Engine</h2>
+            <p className="text-[12px] text-fg-muted mt-0.5">
               Maps raw Japanese DLsite marketing tags to canonical English taxonomy while retaining
               native tags for indexing.
             </p>
@@ -469,7 +461,7 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
           <button
             type="button"
             onClick={() => setTagInput(SAMPLE_JP_TAGS)}
-            className="h-7 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-[#181C27] hover:bg-slate-200 dark:hover:bg-[#222736] border border-slate-200 dark:border-[#242938] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
+            className="h-7 px-2.5 text-[12px] font-medium text-fg bg-raised hover:bg-hover border border-line rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
           >
             Load Sample Tags
           </button>
@@ -483,13 +475,13 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
               onChange={(e) => setTagInput(e.target.value)}
               aria-label="Comma-separated Japanese or English tags"
               placeholder="Enter comma-separated JP tags (e.g. エルフ, 巨乳, 褐色, 催眠)..."
-              className="flex-1 h-9 px-3 bg-slate-50 dark:bg-[#0B0D12] border border-slate-300 dark:border-[#2A3042] rounded-md font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:bg-white dark:focus:bg-[#0E1118] focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+              className="flex-1 h-9 px-3 bg-inset border border-line rounded-md font-mono text-[12px] text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent"
             />
             <button
               type="button"
               onClick={runTagNormalize}
               disabled={tagBusy || !tagInput.trim()}
-              className="h-9 px-4 inline-flex items-center justify-center gap-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-40 text-white text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+              className="h-9 px-4 inline-flex items-center justify-center gap-1.5 bg-accent hover:bg-accent-hover disabled:opacity-40 text-accent-fg text-[12px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
             >
               {tagBusy ? (
                 <>
@@ -508,21 +500,21 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
           {tagError && (
             <div
               role="alert"
-              className="text-xs text-[#DC2626] dark:text-[#F87171] bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2"
+              className="text-[12px] text-danger bg-danger-bg border border-danger/30 rounded-md px-3 py-2"
             >
               {tagError}
             </div>
           )}
 
           {tagResult && (
-            <div className="pt-3 border-t border-slate-200 dark:border-[#242938] space-y-3">
-              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="pt-3 border-t border-line space-y-3">
+              <div className="text-[12px] text-fg-muted tabular-nums">
                 <span>{tagResult.englishTags.length} normalized English tags</span>
-                <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-600">
+                <span aria-hidden="true" className="mx-2 text-fg-faint">
                   ·
                 </span>
                 <span>{tagResult.nativeTags.length} native tags retained</span>
-                <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-600">
+                <span aria-hidden="true" className="mx-2 text-fg-faint">
                   ·
                 </span>
                 <span>{tagResult.dictionarySize} dictionary entries</span>
@@ -531,29 +523,27 @@ export function ArchiveAndTagsView({ onOpenMetadataInInspector }: ArchiveAndTags
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-slate-200 dark:border-[#242938] text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <tr className="border-b border-line text-[11px] font-medium text-fg-muted">
                       <th className="py-2 pr-3">Native Input Tag</th>
                       <th className="py-2 pr-3">Normalized English Tag</th>
                       <th className="py-2 text-right">Resolution</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-[#1D2230] text-xs">
+                  <tbody className="divide-y divide-line text-[12px]">
                     {tagResult.mappings.map((row) => (
-                      <tr key={row.native} className="hover:bg-slate-50 dark:hover:bg-[#181C27]">
-                        <td className="py-2 pr-3 font-mono text-slate-800 dark:text-slate-200">
-                          {row.native}
-                        </td>
-                        <td className="py-2 pr-3 font-mono font-medium text-slate-950 dark:text-slate-100">
+                      <tr key={row.native} className="hover:bg-hover">
+                        <td className="py-2 pr-3 font-mono text-fg">{row.native}</td>
+                        <td className="py-2 pr-3 font-mono font-medium text-fg">
                           {row.english ?? '—'}
                         </td>
                         <td className="py-2 text-right font-medium">
                           <span
                             className={
                               row.source === 'dictionary'
-                                ? 'text-[#16A34A] dark:text-[#22C55E]'
+                                ? 'text-ok'
                                 : row.source === 'ascii-passthrough'
-                                  ? 'text-[#2563EB] dark:text-[#60A5FA]'
-                                  : 'text-slate-400 dark:text-slate-500'
+                                  ? 'text-accent'
+                                  : 'text-fg-faint'
                             }
                           >
                             {row.source === 'dictionary'
