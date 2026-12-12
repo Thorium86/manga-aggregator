@@ -5,6 +5,8 @@ import type { SemanticTone } from './Status';
 
 function useDialogFocusTrap(open: boolean, containerRef: React.RefObject<HTMLElement | null>, onClose: () => void) {
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -23,7 +25,7 @@ function useDialogFocusTrap(open: boolean, containerRef: React.RefObject<HTMLEle
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === 'Tab' && containerRef.current) {
@@ -51,7 +53,7 @@ function useDialogFocusTrap(open: boolean, containerRef: React.RefObject<HTMLEle
       document.body.style.overflow = prevOverflow;
       prevFocusRef.current?.focus();
     };
-  }, [open, containerRef, onClose]);
+  }, [open, containerRef]);
 }
 
 export type ModalSize = 'sm' | 'md' | 'lg' | 'xl' | 'workspace';

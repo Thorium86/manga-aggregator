@@ -53,9 +53,9 @@ export const SeriesMergeWindowModal: React.FC<SeriesMergeWindowModalProps> = ({
 
   useEffect(() => {
     if (selectedSeries.length === 0) {
-      setLanes([]);
-      setCoverOptions([]);
-      setOpenCoverPickerLaneId(null);
+      setLanes((prev) => (prev.length === 0 ? prev : []));
+      setCoverOptions((prev) => (prev.length === 0 ? prev : []));
+      setOpenCoverPickerLaneId((prev) => (prev === null ? prev : null));
       return;
     }
     const { lanes: initialLanes, allCoverOptions } = buildInitialMergeLanes(

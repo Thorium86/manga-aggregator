@@ -1,17 +1,17 @@
 import React from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
-import { useWorkbench } from '../state/WorkbenchContext';
+import { useDetailsPortal, useDetailsSlot, useWorkbench } from '../state/WorkbenchContext';
 import { IconButton, ResizeHandle } from '../ui';
 
 export const DetailsPanel: React.FC = () => {
-  const { detailsSlot, activeTabId, layout, updateLayout, setDetailsSlot } = useWorkbench();
+  const { activeTabId, layout, updateLayout, setDetailsSlot } = useWorkbench();
+  const detailsSlot = useDetailsSlot();
+  const { setBodyEl, setHeaderActionsEl } = useDetailsPortal();
 
   const isVisible =
     Boolean(detailsSlot) &&
     detailsSlot!.ownerTabId === activeTabId &&
     layout.detailsPanelOpen;
-
-  if (!isVisible || !detailsSlot) return null;
 
   const handleClose = () => {
     updateLayout({ detailsPanelOpen: false, detailsPanelExpanded: false });
@@ -20,7 +20,7 @@ export const DetailsPanel: React.FC = () => {
 
   return (
     <>
-      {!layout.detailsPanelExpanded && (
+      {isVisible && !layout.detailsPanelExpanded && (
         <ResizeHandle
           orientation="vertical"
           ariaLabel="Resize details panel"
@@ -37,29 +37,35 @@ export const DetailsPanel: React.FC = () => {
       )}
       <aside
         aria-label="Details panel"
+        aria-hidden={!isVisible}
         style={
-          layout.detailsPanelExpanded
+          !isVisible || layout.detailsPanelExpanded
             ? undefined
             : { width: `${layout.detailsPanelWidth}px` }
         }
-        className={`${
-          layout.detailsPanelExpanded
-            ? 'flex-1 w-full'
-            : 'w-full lg:w-auto max-w-full lg:max-w-[55%] shrink-0'
-        } h-full bg-panel border-l border-line flex flex-col overflow-hidden z-10`}
+        className={
+          isVisible
+            ? `${
+                layout.detailsPanelExpanded
+                  ? 'flex-1 w-full'
+                  : 'w-full lg:w-auto max-w-full lg:max-w-[55%] shrink-0'
+              } h-full bg-panel border-l border-line flex flex-col overflow-hidden z-10`
+            : 'hidden'
+        }
       >
         <div className="px-3 py-2 border-b border-line bg-raised flex items-start justify-between gap-2 shrink-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 min-w-0">
-              <h2 className="text-[13px] font-semibold text-fg truncate">{detailsSlot.title}</h2>
-              {detailsSlot.headerBadges}
+              <h2 className="text-[13px] font-semibold text-fg truncate">
+                {detailsSlot?.title ?? ''}
+              </h2>
             </div>
-            {detailsSlot.subtitle && (
+            {detailsSlot?.subtitle && (
               <p className="text-[12px] text-fg-muted truncate mt-0.5">{detailsSlot.subtitle}</p>
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {detailsSlot.headerActions}
+            <div ref={setHeaderActionsEl} className="inline-flex items-center gap-1" />
             <IconButton
               label={layout.detailsPanelExpanded ? 'Restore panel width' : 'Expand details panel'}
               size="sm"
@@ -78,7 +84,7 @@ export const DetailsPanel: React.FC = () => {
             </IconButton>
           </div>
         </div>
-        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">{detailsSlot.content}</div>
+        <div ref={setBodyEl} className="flex-1 min-h-0 overflow-hidden flex flex-col" />
       </aside>
     </>
   );

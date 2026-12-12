@@ -347,13 +347,26 @@ export function MangaDotUploadWorkbench({
       .catch(() => {});
   }, []);
 
-  // Track hydration epochs so programmatic re-hydration never fires false dirty edits
-  const hydrationEpochRef = useRef<number>(1);
-  const syncedEpochRef = useRef<number>(0);
+  const buildMetadataSignature = (ctxKey: string, meta: CanonicalMetadata | null): string => {
+    if (!meta) return '';
+    const descText = meta.description?.english || meta.description?.native || '';
+    return `${ctxKey}:${meta.title.display}:${meta.title.english || ''}:${meta.title.translatedFromNative ? '1' : '0'}:${descText.slice(0, 40)}:${meta.taxonomies.tags.length}`;
+  };
+
+  // Track programmatic hydration so mounting or re-hydrating never fires false dirty edits
+  const mountedSnapshotEffectRef = useRef<boolean>(false);
+  const skipNextSnapshotEmitRef = useRef<boolean>(false);
   const dirtyRef = useRef<boolean>(Boolean(initialSnapshot?.isDirty));
   const activeContextRef = useRef<string>(contextKey);
+  const draftRef = useRef<MangaDotCreateDraft>(draft);
+  draftRef.current = draft;
   const onSnapshotChangeRef = useRef(onSnapshotChange);
   onSnapshotChangeRef.current = onSnapshotChange;
+  const onJobUpdateRef = useRef(onJobUpdate);
+  onJobUpdateRef.current = onJobUpdate;
+
+  // Initialize signature from initial props so mount does not redundantly re-hydrate draft
+  const lastHydratedKeyRef = useRef<string>(buildMetadataSignature(contextKey, initialMetadata));
 
   // Re-hydrate whenever contextKey or snapshotRevision changes (switching entries, regeneration, or reset)
   const prevContextRef = useRef<string>(contextKey);
@@ -366,7 +379,8 @@ export function MangaDotUploadWorkbench({
     prevContextRef.current = contextKey;
     prevRevisionRef.current = snapshotRevision;
     activeContextRef.current = contextKey;
-    hydrationEpochRef.current += 1;
+    skipNextSnapshotEmitRef.current = true;
+    lastHydratedKeyRef.current = buildMetadataSignature(contextKey, initialMetadata);
 
     if (contextChanged) {
       setShowMissingChaptersOnly(false);
@@ -396,11 +410,6 @@ export function MangaDotUploadWorkbench({
       setTargetMode(initialSnapshot.targetMode);
       setExistingMangaId(initialSnapshot.existingMangaId);
       setLocalCover(initialSnapshot.localCover ? { ...initialSnapshot.localCover } : null);
-      if (initialMetadata) {
-        const descText =
-          initialMetadata.description?.english || initialMetadata.description?.native || '';
-        lastHydratedKeyRef.current = `${contextKey}:${initialMetadata.title.display}:${initialMetadata.title.english || ''}:${initialMetadata.title.translatedFromNative ? '1' : '0'}:${descText.slice(0, 40)}:${initialMetadata.taxonomies.tags.length}`;
-      }
       return;
     }
 
@@ -430,23 +439,18 @@ export function MangaDotUploadWorkbench({
   // Sync hydrated DLsite-prioritized metadata asynchronously if drawer finishes deep-hydrating.
   // When the user has already edited this entry (dirtyRef.current === true), only fill blank fields
   // without clobbering their manual edits.
-  const lastHydratedKeyRef = useRef<string>('');
   useEffect(() => {
     if (!initialMetadata) return;
-    const descText =
-      initialMetadata.description?.english || initialMetadata.description?.native || '';
-    const sig = `${contextKey}:${initialMetadata.title.display}:${initialMetadata.title.english || ''}:${initialMetadata.title.translatedFromNative ? '1' : '0'}:${descText.slice(0, 40)}:${initialMetadata.taxonomies.tags.length}`;
+    const sig = buildMetadataSignature(contextKey, initialMetadata);
     if (sig === lastHydratedKeyRef.current) return;
     lastHydratedKeyRef.current = sig;
 
     const built = buildMangaDotDraftFromMetadata(initialMetadata).draft;
-    hydrationEpochRef.current += 1;
+    skipNextSnapshotEmitRef.current = true;
     if (dirtyRef.current) {
-      setDraft((prev) => {
-        const merged = mergeDraftWithRegenerated(prev, built, 'fill-missing').draft;
-        setAltTitlesText(merged.alt_titles.join('\n'));
-        return merged;
-      });
+      const merged = mergeDraftWithRegenerated(draftRef.current, built, 'fill-missing').draft;
+      setDraft(merged);
+      setAltTitlesText(merged.alt_titles.join('\n'));
     } else {
       setDraft((prev) => ({
         ...built,
@@ -457,10 +461,14 @@ export function MangaDotUploadWorkbench({
     }
   }, [contextKey, initialMetadata]);
 
-  // Emit live session edit snapshots to parent (e.g. ArtistCatalogView in-memory store)
+  // Emit live session edit snapshots to parent (e.g. CatalogTab persisted workspace)
   useEffect(() => {
-    if (syncedEpochRef.current !== hydrationEpochRef.current) {
-      syncedEpochRef.current = hydrationEpochRef.current;
+    if (!mountedSnapshotEffectRef.current) {
+      mountedSnapshotEffectRef.current = true;
+      return;
+    }
+    if (skipNextSnapshotEmitRef.current) {
+      skipNextSnapshotEmitRef.current = false;
       return;
     }
     dirtyRef.current = true;
@@ -541,7 +549,7 @@ export function MangaDotUploadWorkbench({
         const data = (await res.json()) as { ok?: boolean; job?: PipelineJobState };
         if (!cancelled && data.ok && data.job) {
           setActiveJob(data.job);
-          onJobUpdate?.(data.job);
+          onJobUpdateRef.current?.(data.job);
         }
       } catch {
         // Retry next tick
@@ -552,7 +560,7 @@ export function MangaDotUploadWorkbench({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeJob, onJobUpdate]);
+  }, [activeJob]);
 
   const handleCoverFileSelect = (file: File | null) => {
     if (!file) return;

@@ -199,15 +199,15 @@ export const CompilationSplitModal: React.FC<CompilationSplitModalProps> = ({
 
   useEffect(() => {
     if (!target) {
-      setInspection(null);
-      setEditableRows([]);
-      setProbeNotice(null);
-      setManualTotalPagesInput('');
-      setSplitDeniedReasons(null);
-      setThumbsByPage({});
-      setThumbError(null);
-      setShowDedupStep(false);
-      setDedupChoices({});
+      setInspection((prev) => (prev === null ? prev : null));
+      setEditableRows((prev) => (prev.length === 0 ? prev : []));
+      setProbeNotice((prev) => (prev === null ? prev : null));
+      setManualTotalPagesInput((prev) => (prev === '' ? prev : ''));
+      setSplitDeniedReasons((prev) => (prev === null ? prev : null));
+      setThumbsByPage((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setThumbError((prev) => (prev === null ? prev : null));
+      setShowDedupStep((prev) => (prev === false ? prev : false));
+      setDedupChoices((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { useWorkbench } from '../state/WorkbenchContext';
+import { useDetailsSlot, useWorkbench } from '../state/WorkbenchContext';
 import { ResizeHandle, ToastViewport } from '../ui';
 import { ActivityRail } from './ActivityRail';
 import { BottomDock } from './BottomDock';
@@ -14,7 +14,8 @@ export interface AppShellProps {
 }
 
 export const AppShell: React.FC<AppShellProps> = ({ children }) => {
-  const { layout, updateLayout, toasts, dismissToast, detailsSlot, activeTabId } = useWorkbench();
+  const { layout, updateLayout, toasts, dismissToast, activeTabId } = useWorkbench();
+  const detailsSlot = useDetailsSlot();
 
   const isDetailsExpanded =
     Boolean(detailsSlot) &&

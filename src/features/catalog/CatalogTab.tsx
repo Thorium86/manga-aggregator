@@ -1,4 +1,5 @@
 import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Ban,
   CheckCircle2,
@@ -93,7 +94,7 @@ import {
 import type { SelectiveRegenResultPayload } from '../../components/SelectiveSourceRegenPanel';
 import { SeriesMergeWindowModal } from '../../components/SeriesMergeWindowModal';
 import { SeriesUnmergeDialog } from '../../components/SeriesUnmergeDialog';
-import { useWorkbench } from '../../state/WorkbenchContext';
+import { useDetailsPortal, useWorkbench } from '../../state/WorkbenchContext';
 import {
   loadSavedArtistWorkspace,
   saveArtistWorkspace,
@@ -212,17 +213,22 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     excludedKeys: excludedKeysList,
     updateExcludedKeys,
     setDetailsSlot,
+    layout,
     updateLayout,
     openComposeTab,
     upsertJob,
     pushToast,
   } = useWorkbench();
+  const detailsPortal = useDetailsPortal();
 
   // Search & catalog state
   const [query, setQuery] = useState(initialQuery);
   const [scope, setScope] = useState<ArtistSearchScope>(initialScope);
   const [catalog, setCatalog] = useState<ArtistCatalogResponse | null>(null);
   const [catalogSavedAt, setCatalogSavedAt] = useState<string | null>(null);
+  const catalogSavedAtRef = useRef<string | null>(null);
+  catalogSavedAtRef.current = catalogSavedAt;
+  const loadAllStartedAtRef = useRef<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -335,7 +341,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     setSessionEdits,
     getSeriesChapters,
     selectedSeriesId: viewMode === 'grouped' ? activeWorkId : null,
-    setSelectedSeriesId: (id) => setActiveWorkId(id),
+    setSelectedSeriesId: setActiveWorkId,
   });
 
   const seriesGroups = useMemo<ArtistSeriesGroup[]>(() => {
@@ -435,7 +441,13 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 
   // Report Load-All progress to WorkbenchContext Jobs Dock
   useEffect(() => {
-    if (loadAllState.phase === 'idle') return;
+    if (loadAllState.phase === 'idle') {
+      loadAllStartedAtRef.current = null;
+      return;
+    }
+    if (!loadAllStartedAtRef.current) {
+      loadAllStartedAtRef.current = new Date().toISOString();
+    }
     const statusMap: Record<
       CatalogLoadAllState['phase'],
       'running' | 'completed' | 'cancelled'
@@ -457,7 +469,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       currentStep:
         loadAllState.activeTitles[0] ||
         `${loadAllState.completedTargets}/${loadAllState.totalTargets} resolved`,
-      startedAt: new Date().toISOString(),
+      startedAt: loadAllStartedAtRef.current,
       onCancel:
         loadAllState.phase === 'paging' || loadAllState.phase === 'hydrating'
           ? () => loadAllAbortRef.current?.abort()
@@ -592,7 +604,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         catalog,
         resolvedCache,
         sessionEdits,
-        savedAt: catalogSavedAt ?? undefined,
+        savedAt: catalogSavedAtRef.current ?? undefined,
       }).then((res) => {
         setCatalogSavedAt((prev) => prev ?? res.savedAt);
       });
@@ -603,7 +615,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         window.clearTimeout(workspacePersistTimerRef.current);
       }
     };
-  }, [catalog, resolvedCache, sessionEdits, searching, catalogSavedAt]);
+  }, [catalog, resolvedCache, sessionEdits, searching]);
 
   // Main search with instant saved-workspace restore (no auto re-scrape unless forceRefresh = true)
   const runArtistSearch = useCallback(
@@ -1345,7 +1357,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     [allRows, filteredRows, getEntryChapters, getSeriesChapters, jobs]
   );
 
-  // Sync right-hand DetailsPanel slot whenever this tab is active & a work is selected
+  // Sync lightweight scalar header metadata to DetailsPanel (actual JSX renders via portal below)
   const activeRowIndex = useMemo(
     () => (activeWorkId ? filteredRows.findIndex((r) => r.id === activeWorkId) : -1),
     [activeWorkId, filteredRows]
@@ -1357,13 +1369,46 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         ? allRows.find((r) => r.id === activeWorkId) ?? null
         : null;
 
+  const activeDetailsVisible = isActiveTab && layout.detailsPanelOpen && Boolean(activeRow);
+  const activeRowTitle = activeRow?.title ?? '';
+  const activeRowSubtitle = activeRow
+    ? `${activeRow.sourcedCount}/${activeRow.chapterCount} sourced chapters`
+    : '';
+
   useEffect(() => {
     if (!isActiveTab) return;
-    if (!activeRow) {
-      setDetailsSlot(null);
+    if (!activeDetailsVisible) {
+      setDetailsSlot((prev) => (prev?.ownerTabId === tabId ? null : prev));
       return;
     }
+    setDetailsSlot({
+      ownerTabId: tabId,
+      title: activeRowTitle,
+      subtitle: activeRowSubtitle,
+    });
+  }, [activeDetailsVisible, activeRowSubtitle, activeRowTitle, isActiveTab, setDetailsSlot, tabId]);
 
+  const handleStepActiveRow = useCallback(
+    (delta: number) => {
+      if (filteredRows.length === 0) return;
+      const nextIdx =
+        activeRowIndex < 0
+          ? 0
+          : (activeRowIndex + delta + filteredRows.length) % filteredRows.length;
+      openWorkDetails(filteredRows[nextIdx], detailsTab);
+    },
+    [activeRowIndex, detailsTab, filteredRows, openWorkDetails]
+  );
+
+  const handleWorkbenchSnapshotChange = useCallback(
+    (key: string, nextSnap: WorkbenchEditSnapshot) => {
+      setSessionEdits((prev) => ({ ...prev, [key]: nextSnap }));
+    },
+    []
+  );
+
+  const activeDetailsData = useMemo(() => {
+    if (!activeDetailsVisible || !activeRow) return null;
     const activeSeries = activeRow.series ?? null;
     const activeEntry = activeRow.entry ?? getPrimarySeriesEntry(activeSeries);
     const contextKey = activeSeries
@@ -1374,7 +1419,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       : activeEntry
         ? getEntryMetadata(activeEntry)
         : null;
-    if (!meta) return;
+    if (!meta) return null;
 
     const initialDraft = buildMangaDotDraftFromMetadata(meta).draft;
     const initialChapters = activeSeries
@@ -1416,315 +1461,32 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         !(r.curationStatus?.state === 'done' && !r.curationStatus.isStale)
     );
 
-    const handleStep = (delta: number) => {
-      if (filteredRows.length === 0) return;
-      const nextIdx =
-        activeRowIndex < 0
-          ? 0
-          : (activeRowIndex + delta + filteredRows.length) % filteredRows.length;
-      openWorkDetails(filteredRows[nextIdx], detailsTab);
+    return {
+      activeRow,
+      activeSeries,
+      activeEntry,
+      contextKey,
+      meta,
+      initialDraft,
+      initialChapters,
+      snap,
+      effectiveChapters,
+      intentionalIds,
+      completeEditions,
+      preflight,
+      nextUndoneRow,
     };
-
-    const handlePipelineJobUpdate = (job: PipelineJobState) => {
-      const doneCount = job.chapters.filter((c) => c.stage === 'uploaded').length;
-      const failCount = job.chapters.filter((c) => c.stage === 'failed').length;
-      if (job.mangaId !== undefined && job.mangaId !== null) {
-        const key = normalizeTitleRecordKey(job.entryTitle || activeRow.title);
-        if (key) {
-          updateUploadRecords((prev) => ({
-            ...prev,
-            [key]: {
-              seriesId: prev[key]?.seriesId || activeRow.id,
-              presenceChecked: true,
-              mangaDotMatch: prev[key]?.mangaDotMatch,
-              uploadedMangaId: job.mangaId,
-              uploadedMangaUrl: job.mangaUrl,
-              uploadedChaptersCount: doneCount,
-              lastJobStatus: job.status,
-              updatedAt: new Date().toISOString(),
-            },
-          }));
-        }
-      }
-      upsertJob({
-        id: `pipeline:${job.jobId}`,
-        kind: 'pipeline',
-        title: job.entryTitle || activeRow.title,
-        ownerTabId: tabId,
-        status:
-          job.status === 'running'
-            ? 'running'
-            : job.status === 'completed'
-              ? 'completed'
-              : job.status === 'partial'
-                ? 'completed_with_errors'
-                : job.status === 'cancelled'
-                  ? 'cancelled'
-                  : 'failed',
-        completedUnits: doneCount + failCount,
-        totalUnits: Math.max(1, job.chapters.length),
-        currentStep: `${doneCount}/${job.chapters.length} chapters uploaded`,
-        startedAt: job.startedAt,
-        finishedAt: job.finishedAt,
-      });
-    };
-
-    setDetailsSlot({
-      ownerTabId: tabId,
-      title: activeRow.title,
-      subtitle: `${activeRow.sourcedCount}/${activeRow.chapterCount} sourced chapters`,
-      headerActions: (
-        <div className="inline-flex items-center border border-line rounded overflow-hidden">
-          <button
-            type="button"
-            onClick={() => handleStep(-1)}
-            disabled={filteredRows.length < 2}
-            aria-label="Previous work"
-            title="Previous work"
-            className="h-7 w-7 inline-flex items-center justify-center text-fg-muted hover:text-fg hover:bg-hover disabled:opacity-35 cursor-pointer"
-          >
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => handleStep(1)}
-            disabled={filteredRows.length < 2}
-            aria-label="Next work"
-            title="Next work"
-            className="h-7 w-7 inline-flex items-center justify-center border-l border-line text-fg-muted hover:text-fg hover:bg-hover disabled:opacity-35 cursor-pointer"
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      ),
-      content: (
-        <CatalogDetailsContent
-          activeTab={detailsTab}
-          onTabChange={setDetailsTab}
-          contextKey={contextKey}
-          series={activeSeries}
-          entry={activeEntry}
-          allSeries={seriesGroups}
-          artistKey={artistKey}
-          artistLabel={catalog?.query || query}
-          metadata={meta}
-          initialDraft={initialDraft}
-          initialChapters={initialChapters}
-          initialExistingMatch={
-            activeRow.uploadBadge.mangaId !== undefined
-              ? {
-                  id: activeRow.uploadBadge.mangaId,
-                  title: activeRow.uploadBadge.mangaTitle || activeRow.title,
-                  url: activeRow.uploadBadge.mangaUrl || '',
-                }
-              : null
-          }
-          snapshot={snap}
-          snapshotRevision={snapshotRevision}
-          isHydrating={Boolean(activeEntry && resolvingIds.has(activeEntry.id))}
-          resolveError={activeEntry ? resolveErrors[activeEntry.id] : undefined}
-          uploadToken={uploadToken}
-          preferLocalStorage={storeLocallyForUpload}
-          seriesIndex={activeRowIndex >= 0 ? activeRowIndex : 0}
-          totalSeriesCount={filteredRows.length}
-          statusInfo={activeRow.curationStatus}
-          preflight={preflight}
-          hasNextUndone={Boolean(nextUndoneRow)}
-          classificationRules={curation.classificationRules}
-          history={curation.activeHistory}
-          backups={curation.curationBackups}
-          restoringBackup={curation.restoringBackup}
-          onStepPrev={() => handleStep(-1)}
-          onStepNext={() => handleStep(1)}
-          onSetState={(nextState, opts) => {
-            if (activeSeries) curation.setSeriesCurationState(activeSeries, nextState, opts);
-          }}
-          onDoneAndNext={(acks) => {
-            if (activeSeries) {
-              curation.setSeriesCurationState(activeSeries, 'done', { acknowledgedChecks: acks });
-            }
-            if (nextUndoneRow) openWorkDetails(nextUndoneRow, detailsTab);
-          }}
-          onMarkAllCompleteEditionsIntentional={() => {
-            if (!activeSeries) return;
-            const ids = completeEditions
-              .map((c) => c.chapterId)
-              .filter((id): id is string => Boolean(id));
-            const nextIntentional = Array.from(new Set([...intentionalIds, ...ids]));
-            curation.setSeriesCurationState(
-              activeSeries,
-              activeRow.curationStatus?.state ?? 'in_progress',
-              { intentionalCompleteEditionIds: nextIntentional }
-            );
-            pushToast(`Marked complete editions intentional in "${activeSeries.baseTitle}"`, {
-              tone: 'info',
-            });
-          }}
-          onPullSeriesIntoCurrent={(candidate) => {
-            if (!activeSeries) return;
-            setMergeWindowSeries([activeSeries, candidate]);
-          }}
-          onSnapshotChange={(key, nextSnap) => {
-            setSessionEdits((prev) => ({ ...prev, [key]: nextSnap }));
-          }}
-          onJobUpdate={handlePipelineJobUpdate}
-          onChangeChapters={(nextChapters, actionLabel) => {
-            setSessionEdits((prev) => {
-              const existing = prev[contextKey];
-              return {
-                ...prev,
-                [contextKey]: {
-                  draft: existing?.draft ?? initialDraft,
-                  targetMode: existing?.targetMode ?? 'create-new',
-                  existingMangaId: existing?.existingMangaId ?? '',
-                  chapters: nextChapters,
-                  splitBackups: existing?.splitBackups ?? [],
-                  localCover: existing?.localCover ?? null,
-                  isDirty: true,
-                },
-              };
-            });
-            setSnapshotRevision((r) => r + 1);
-            pushToast(actionLabel, { tone: 'info' });
-          }}
-          onSelectTitle={(nextTitle) => {
-            setSessionEdits((prev) => {
-              const existing = prev[contextKey];
-              return {
-                ...prev,
-                [contextKey]: {
-                  draft: { ...(existing?.draft ?? initialDraft), title: nextTitle },
-                  targetMode: existing?.targetMode ?? 'create-new',
-                  existingMangaId: existing?.existingMangaId ?? '',
-                  chapters: existing?.chapters ?? initialChapters,
-                  splitBackups: existing?.splitBackups ?? [],
-                  localCover: existing?.localCover ?? null,
-                  isDirty: true,
-                },
-              };
-            });
-            setSnapshotRevision((r) => r + 1);
-          }}
-          onSelectCover={(nextCoverUrl) => {
-            setSessionEdits((prev) => {
-              const existing = prev[contextKey];
-              return {
-                ...prev,
-                [contextKey]: {
-                  draft: { ...(existing?.draft ?? initialDraft), coverUrl: nextCoverUrl },
-                  targetMode: existing?.targetMode ?? 'create-new',
-                  existingMangaId: existing?.existingMangaId ?? '',
-                  chapters: existing?.chapters ?? initialChapters,
-                  splitBackups: existing?.splitBackups ?? [],
-                  localCover: null,
-                  isDirty: true,
-                },
-              };
-            });
-            setSnapshotRevision((r) => r + 1);
-          }}
-          onSaveRules={curation.handleSaveRules}
-          onRefreshMetadata={() => {
-            if (activeEntry) void resolveEntryDeep(activeEntry);
-          }}
-          onApplySelectiveRegen={(payload: SelectiveRegenResultPayload) => {
-            if (activeEntry) {
-              setResolvedCache((prev) => ({ ...prev, [activeEntry.id]: payload.metadata }));
-            }
-            setSessionEdits((prev) => {
-              const existing = prev[contextKey];
-              const baseDraft = existing?.draft ?? initialDraft;
-              const regenDraft = buildMangaDotDraftFromMetadata(payload.metadata).draft;
-              const mergedDraft = mergeDraftWithRegenerated(
-                baseDraft,
-                regenDraft,
-                payload.mergeMode
-              ).draft;
-              const mergedChapters =
-                payload.discoveredChapters.length > 0
-                  ? mergeDiscoveredChapters(
-                      existing?.chapters ?? initialChapters,
-                      payload.discoveredChapters
-                    ).chapters
-                  : existing?.chapters ?? initialChapters;
-              return {
-                ...prev,
-                [contextKey]: {
-                  draft: mergedDraft,
-                  targetMode: existing?.targetMode ?? 'create-new',
-                  existingMangaId: existing?.existingMangaId ?? '',
-                  chapters: mergedChapters,
-                  splitBackups: existing?.splitBackups ?? [],
-                  localCover: existing?.localCover ?? null,
-                  isDirty: true,
-                },
-              };
-            });
-            setSnapshotRevision((r) => r + 1);
-            pushToast('Applied selective metadata regeneration', { tone: 'ok' });
-          }}
-          onOpenBundleSplit={(bundle) => {
-            if (!activeSeries) return;
-            const entryMatch = entriesById.get(bundle.entryId);
-            const sourceUrl = entryMatch?.editions.find(
-              (ed) => (ed.source === 'nhentai' || ed.source === 'e-hentai') && ed.url
-            )?.url;
-            setBundleSplitContext({
-              seriesId: activeSeries.id,
-              bundle,
-              target: {
-                label: bundle.label,
-                baseChapterNumber: '00',
-                sourceUrl,
-                totalPagesHint: bundle.entry.pageCount,
-                existingStandaloneChapters: effectiveChapters.filter(
-                  (c) => c.chapterNumber !== '00'
-                ),
-              },
-            });
-          }}
-          onRestoreHistoryBefore={curation.handleRestoreHistoryBefore}
-          onRestoreDiskBackup={(fn) => void curation.handleRestoreDiskBackup(fn)}
-          onOpenInCompose={() =>
-            openComposeTab({
-              title: activeRow.title,
-              initialMetadata: meta,
-            })
-          }
-        />
-      ),
-    });
   }, [
+    activeDetailsVisible,
     activeRow,
     activeRowIndex,
-    artistKey,
     borderlineLinks,
-    catalog?.query,
-    curation,
-    detailsTab,
-    entriesById,
     filteredRows,
     getEntryChapters,
     getEntryMetadata,
     getSeriesChapters,
     getSeriesMetadata,
-    isActiveTab,
-    openComposeTab,
-    openWorkDetails,
-    pushToast,
-    query,
-    resolveEntryDeep,
-    resolveErrors,
-    resolvingIds,
-    seriesGroups,
     sessionEdits,
-    setDetailsSlot,
-    snapshotRevision,
-    storeLocallyForUpload,
-    tabId,
-    updateUploadRecords,
-    uploadToken,
-    upsertJob,
   ]);
 
   const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
@@ -2221,6 +1983,300 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
           setBundleSplitContext(null);
         }}
       />
+
+      {/* Right-hand DetailsPanel header actions & content rendered via direct React Portals (zero useEffect JSX sync) */}
+      {activeDetailsData &&
+        detailsPortal.headerActionsEl &&
+        createPortal(
+          <div className="inline-flex items-center border border-line rounded overflow-hidden">
+            <button
+              type="button"
+              onClick={() => handleStepActiveRow(-1)}
+              disabled={filteredRows.length < 2}
+              aria-label="Previous work"
+              title="Previous work"
+              className="h-7 w-7 inline-flex items-center justify-center text-fg-muted hover:text-fg hover:bg-hover disabled:opacity-35 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleStepActiveRow(1)}
+              disabled={filteredRows.length < 2}
+              aria-label="Next work"
+              title="Next work"
+              className="h-7 w-7 inline-flex items-center justify-center border-l border-line text-fg-muted hover:text-fg hover:bg-hover disabled:opacity-35 cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>,
+          detailsPortal.headerActionsEl
+        )}
+
+      {activeDetailsData &&
+        detailsPortal.bodyEl &&
+        createPortal(
+          <CatalogDetailsContent
+            activeTab={detailsTab}
+            onTabChange={setDetailsTab}
+            contextKey={activeDetailsData.contextKey}
+            series={activeDetailsData.activeSeries}
+            entry={activeDetailsData.activeEntry}
+            allSeries={seriesGroups}
+            artistKey={artistKey}
+            artistLabel={catalog?.query || query}
+            metadata={activeDetailsData.meta}
+            initialDraft={activeDetailsData.initialDraft}
+            initialChapters={activeDetailsData.initialChapters}
+            initialExistingMatch={
+              activeDetailsData.activeRow.uploadBadge.mangaId !== undefined
+                ? {
+                    id: activeDetailsData.activeRow.uploadBadge.mangaId,
+                    title:
+                      activeDetailsData.activeRow.uploadBadge.mangaTitle ||
+                      activeDetailsData.activeRow.title,
+                    url: activeDetailsData.activeRow.uploadBadge.mangaUrl || '',
+                  }
+                : null
+            }
+            snapshot={activeDetailsData.snap}
+            snapshotRevision={snapshotRevision}
+            isHydrating={Boolean(
+              activeDetailsData.activeEntry && resolvingIds.has(activeDetailsData.activeEntry.id)
+            )}
+            resolveError={
+              activeDetailsData.activeEntry
+                ? resolveErrors[activeDetailsData.activeEntry.id]
+                : undefined
+            }
+            uploadToken={uploadToken}
+            preferLocalStorage={storeLocallyForUpload}
+            seriesIndex={activeRowIndex >= 0 ? activeRowIndex : 0}
+            totalSeriesCount={filteredRows.length}
+            statusInfo={activeDetailsData.activeRow.curationStatus}
+            preflight={activeDetailsData.preflight}
+            hasNextUndone={Boolean(activeDetailsData.nextUndoneRow)}
+            classificationRules={curation.classificationRules}
+            history={curation.activeHistory}
+            backups={curation.curationBackups}
+            restoringBackup={curation.restoringBackup}
+            onStepPrev={() => handleStepActiveRow(-1)}
+            onStepNext={() => handleStepActiveRow(1)}
+            onSetState={(nextState, opts) => {
+              if (activeDetailsData.activeSeries) {
+                curation.setSeriesCurationState(activeDetailsData.activeSeries, nextState, opts);
+              }
+            }}
+            onDoneAndNext={(acks) => {
+              if (activeDetailsData.activeSeries) {
+                curation.setSeriesCurationState(activeDetailsData.activeSeries, 'done', {
+                  acknowledgedChecks: acks,
+                });
+              }
+              if (activeDetailsData.nextUndoneRow) {
+                openWorkDetails(activeDetailsData.nextUndoneRow, detailsTab);
+              }
+            }}
+            onMarkAllCompleteEditionsIntentional={() => {
+              if (!activeDetailsData.activeSeries) return;
+              const ids = activeDetailsData.completeEditions
+                .map((c) => c.chapterId)
+                .filter((id): id is string => Boolean(id));
+              const nextIntentional = Array.from(
+                new Set([...activeDetailsData.intentionalIds, ...ids])
+              );
+              curation.setSeriesCurationState(
+                activeDetailsData.activeSeries,
+                activeDetailsData.activeRow.curationStatus?.state ?? 'in_progress',
+                { intentionalCompleteEditionIds: nextIntentional }
+              );
+              pushToast(
+                `Marked complete editions intentional in "${activeDetailsData.activeSeries.baseTitle}"`,
+                { tone: 'info' }
+              );
+            }}
+            onPullSeriesIntoCurrent={(candidate) => {
+              if (!activeDetailsData.activeSeries) return;
+              setMergeWindowSeries([activeDetailsData.activeSeries, candidate]);
+            }}
+            onSnapshotChange={handleWorkbenchSnapshotChange}
+            onJobUpdate={(job: PipelineJobState) => {
+              const doneCount = job.chapters.filter((c) => c.stage === 'uploaded').length;
+              const failCount = job.chapters.filter((c) => c.stage === 'failed').length;
+              if (job.mangaId !== undefined && job.mangaId !== null) {
+                const key = normalizeTitleRecordKey(
+                  job.entryTitle || activeDetailsData.activeRow.title
+                );
+                if (key) {
+                  updateUploadRecords((prev) => ({
+                    ...prev,
+                    [key]: {
+                      seriesId: prev[key]?.seriesId || activeDetailsData.activeRow.id,
+                      presenceChecked: true,
+                      mangaDotMatch: prev[key]?.mangaDotMatch,
+                      uploadedMangaId: job.mangaId,
+                      uploadedMangaUrl: job.mangaUrl,
+                      uploadedChaptersCount: doneCount,
+                      lastJobStatus: job.status,
+                      updatedAt: new Date().toISOString(),
+                    },
+                  }));
+                }
+              }
+              upsertJob({
+                id: `pipeline:${job.jobId}`,
+                kind: 'pipeline',
+                title: job.entryTitle || activeDetailsData.activeRow.title,
+                ownerTabId: tabId,
+                status:
+                  job.status === 'running'
+                    ? 'running'
+                    : job.status === 'completed'
+                      ? 'completed'
+                      : job.status === 'partial'
+                        ? 'completed_with_errors'
+                        : job.status === 'cancelled'
+                          ? 'cancelled'
+                          : 'failed',
+                completedUnits: doneCount + failCount,
+                totalUnits: Math.max(1, job.chapters.length),
+                currentStep: `${doneCount}/${job.chapters.length} chapters uploaded`,
+                startedAt: job.startedAt,
+                finishedAt: job.finishedAt,
+              });
+            }}
+            onChangeChapters={(nextChapters, actionLabel) => {
+              const { contextKey, initialDraft } = activeDetailsData;
+              setSessionEdits((prev) => {
+                const existing = prev[contextKey];
+                return {
+                  ...prev,
+                  [contextKey]: {
+                    draft: existing?.draft ?? initialDraft,
+                    targetMode: existing?.targetMode ?? 'create-new',
+                    existingMangaId: existing?.existingMangaId ?? '',
+                    chapters: nextChapters,
+                    splitBackups: existing?.splitBackups ?? [],
+                    localCover: existing?.localCover ?? null,
+                    isDirty: true,
+                  },
+                };
+              });
+              setSnapshotRevision((r) => r + 1);
+              pushToast(actionLabel, { tone: 'info' });
+            }}
+            onSelectTitle={(nextTitle) => {
+              const { contextKey, initialDraft, initialChapters } = activeDetailsData;
+              setSessionEdits((prev) => {
+                const existing = prev[contextKey];
+                return {
+                  ...prev,
+                  [contextKey]: {
+                    draft: { ...(existing?.draft ?? initialDraft), title: nextTitle },
+                    targetMode: existing?.targetMode ?? 'create-new',
+                    existingMangaId: existing?.existingMangaId ?? '',
+                    chapters: existing?.chapters ?? initialChapters,
+                    splitBackups: existing?.splitBackups ?? [],
+                    localCover: existing?.localCover ?? null,
+                    isDirty: true,
+                  },
+                };
+              });
+              setSnapshotRevision((r) => r + 1);
+            }}
+            onSelectCover={(nextCoverUrl) => {
+              const { contextKey, initialDraft, initialChapters } = activeDetailsData;
+              setSessionEdits((prev) => {
+                const existing = prev[contextKey];
+                return {
+                  ...prev,
+                  [contextKey]: {
+                    draft: { ...(existing?.draft ?? initialDraft), coverUrl: nextCoverUrl },
+                    targetMode: existing?.targetMode ?? 'create-new',
+                    existingMangaId: existing?.existingMangaId ?? '',
+                    chapters: existing?.chapters ?? initialChapters,
+                    splitBackups: existing?.splitBackups ?? [],
+                    localCover: null,
+                    isDirty: true,
+                  },
+                };
+              });
+              setSnapshotRevision((r) => r + 1);
+            }}
+            onSaveRules={curation.handleSaveRules}
+            onRefreshMetadata={() => {
+              if (activeDetailsData.activeEntry) {
+                void resolveEntryDeep(activeDetailsData.activeEntry);
+              }
+            }}
+            onApplySelectiveRegen={(payload: SelectiveRegenResultPayload) => {
+              const { activeEntry, contextKey, initialDraft, initialChapters } = activeDetailsData;
+              if (activeEntry) {
+                setResolvedCache((prev) => ({ ...prev, [activeEntry.id]: payload.metadata }));
+              }
+              setSessionEdits((prev) => {
+                const existing = prev[contextKey];
+                const baseDraft = existing?.draft ?? initialDraft;
+                const regenDraft = buildMangaDotDraftFromMetadata(payload.metadata).draft;
+                const mergedDraft = mergeDraftWithRegenerated(
+                  baseDraft,
+                  regenDraft,
+                  payload.mergeMode
+                ).draft;
+                const mergedChapters =
+                  payload.discoveredChapters.length > 0
+                    ? mergeDiscoveredChapters(
+                        existing?.chapters ?? initialChapters,
+                        payload.discoveredChapters
+                      ).chapters
+                    : existing?.chapters ?? initialChapters;
+                return {
+                  ...prev,
+                  [contextKey]: {
+                    draft: mergedDraft,
+                    targetMode: existing?.targetMode ?? 'create-new',
+                    existingMangaId: existing?.existingMangaId ?? '',
+                    chapters: mergedChapters,
+                    splitBackups: existing?.splitBackups ?? [],
+                    localCover: existing?.localCover ?? null,
+                    isDirty: true,
+                  },
+                };
+              });
+              setSnapshotRevision((r) => r + 1);
+              pushToast('Applied selective metadata regeneration', { tone: 'ok' });
+            }}
+            onOpenBundleSplit={(bundle) => {
+              if (!activeDetailsData.activeSeries) return;
+              const entryMatch = entriesById.get(bundle.entryId);
+              const sourceUrl = entryMatch?.editions.find(
+                (ed) => (ed.source === 'nhentai' || ed.source === 'e-hentai') && ed.url
+              )?.url;
+              setBundleSplitContext({
+                seriesId: activeDetailsData.activeSeries.id,
+                bundle,
+                target: {
+                  label: bundle.label,
+                  baseChapterNumber: '00',
+                  sourceUrl,
+                  totalPagesHint: bundle.entry.pageCount,
+                  existingStandaloneChapters: activeDetailsData.effectiveChapters.filter(
+                    (c) => c.chapterNumber !== '00'
+                  ),
+                },
+              });
+            }}
+            onRestoreHistoryBefore={curation.handleRestoreHistoryBefore}
+            onRestoreDiskBackup={(fn) => void curation.handleRestoreDiskBackup(fn)}
+            onOpenInCompose={() =>
+              openComposeTab({
+                title: activeDetailsData.activeRow.title,
+                initialMetadata: activeDetailsData.meta,
+              })
+            }
+          />,
+          detailsPortal.bodyEl
+        )}
     </div>
   );
 };

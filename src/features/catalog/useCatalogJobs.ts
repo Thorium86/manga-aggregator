@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   CatalogBatchState,
   CatalogUploadRecord,
@@ -431,26 +431,47 @@ export function useCatalogJobs({ uploadToken, onUpdateUploadRecords }: UseCatalo
     [onUpdateUploadRecords, pushToast]
   );
 
-  return {
-    activeBatch,
-    setActiveBatch,
-    startingBatch,
-    batchError,
-    setBatchError,
-    startBatchUpload,
-    cancelBatch,
-    retryBatch,
-    activeLocalDownload,
-    setActiveLocalDownload,
-    startingLocalDownload,
-    localDownloadError,
-    localStorageStatus,
-    refreshLocalStorageStatus,
-    startLocalDownload,
-    cancelLocalDownload,
-    retryLocalDownload,
-    clearLocalStorage,
-    scanningPresence,
-    scanMangaDotPresence,
-  };
+  return useMemo(
+    () => ({
+      activeBatch,
+      setActiveBatch,
+      startingBatch,
+      batchError,
+      setBatchError,
+      startBatchUpload,
+      cancelBatch,
+      retryBatch,
+      activeLocalDownload,
+      setActiveLocalDownload,
+      startingLocalDownload,
+      localDownloadError,
+      localStorageStatus,
+      refreshLocalStorageStatus,
+      startLocalDownload,
+      cancelLocalDownload,
+      retryLocalDownload,
+      clearLocalStorage,
+      scanningPresence,
+      scanMangaDotPresence,
+    }),
+    [
+      activeBatch,
+      startingBatch,
+      batchError,
+      startBatchUpload,
+      cancelBatch,
+      retryBatch,
+      activeLocalDownload,
+      startingLocalDownload,
+      localDownloadError,
+      localStorageStatus,
+      refreshLocalStorageStatus,
+      startLocalDownload,
+      cancelLocalDownload,
+      retryLocalDownload,
+      clearLocalStorage,
+      scanningPresence,
+      scanMangaDotPresence,
+    ]
+  );
 }

@@ -68,9 +68,9 @@ export const SeriesPreflightPanel: React.FC<SeriesPreflightPanelProps> = ({
   );
 
   useEffect(() => {
-    setShowDoneAnyway(false);
-    setPendingDoneAndNext(false);
-    setAckedIds(new Set());
+    setShowDoneAnyway((prev) => (prev ? false : prev));
+    setPendingDoneAndNext((prev) => (prev ? false : prev));
+    setAckedIds((prev) => (prev.size === 0 ? prev : new Set()));
     setFlagNoteInput(statusInfo.record?.note ?? '');
     setShowNoteEditor(statusInfo.state === 'needs_attention');
   }, [statusInfo.memberKey, statusInfo.record?.note, statusInfo.state]);

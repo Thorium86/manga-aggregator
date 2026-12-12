@@ -47,7 +47,7 @@ export function CatalogVirtualizedGrid<T>({
 
     const updateWidth = () => {
       const next = el.clientWidth;
-      if (next > 0) setContainerWidth(next);
+      if (next > 0) setContainerWidth((prev) => (prev === next ? prev : next));
     };
     updateWidth();
 

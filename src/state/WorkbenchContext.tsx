@@ -92,9 +92,13 @@ export interface DetailsPanelSlot {
   ownerTabId: string;
   title: string;
   subtitle?: string;
-  headerBadges?: React.ReactNode;
-  headerActions?: React.ReactNode;
-  content: React.ReactNode;
+}
+
+export interface DetailsPortalHosts {
+  bodyEl: HTMLDivElement | null;
+  headerActionsEl: HTMLDivElement | null;
+  setBodyEl: (el: HTMLDivElement | null) => void;
+  setHeaderActionsEl: (el: HTMLDivElement | null) => void;
 }
 
 interface WorkbenchContextValue {
@@ -183,12 +187,20 @@ interface WorkbenchContextValue {
   ) => void;
   dismissToast: (id: string) => void;
 
-  // Right-hand contextual DetailsPanel slot
-  detailsSlot: DetailsPanelSlot | null;
-  setDetailsSlot: (slot: DetailsPanelSlot | null) => void;
+  // Right-hand contextual DetailsPanel slot setter (scalar metadata only; content renders via DetailsPortalContext)
+  setDetailsSlot: (
+    next: DetailsPanelSlot | null | ((prev: DetailsPanelSlot | null) => DetailsPanelSlot | null)
+  ) => void;
 }
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
+const DetailsSlotContext = createContext<DetailsPanelSlot | null>(null);
+const DetailsPortalContext = createContext<DetailsPortalHosts>({
+  bodyEl: null,
+  headerActionsEl: null,
+  setBodyEl: () => {},
+  setHeaderActionsEl: () => {},
+});
 
 export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [settings, setSettings] = useState<WorkbenchSettings>(loadWorkbenchSettings);
@@ -221,7 +233,58 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>([]);
   const [problemsBySource, setProblemsBySource] = useState<Record<string, ProblemItem[]>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [detailsSlot, setDetailsSlot] = useState<DetailsPanelSlot | null>(null);
+  const [detailsSlot, setDetailsSlotRaw] = useState<DetailsPanelSlot | null>(null);
+  const [detailsBodyEl, setDetailsBodyElRaw] = useState<HTMLDivElement | null>(null);
+  const [detailsHeaderActionsEl, setDetailsHeaderActionsElRaw] = useState<HTMLDivElement | null>(
+    null
+  );
+
+  const setDetailsSlot = useCallback(
+    (
+      nextOrUpdater:
+        | DetailsPanelSlot
+        | null
+        | ((prev: DetailsPanelSlot | null) => DetailsPanelSlot | null)
+    ) => {
+      setDetailsSlotRaw((prev) => {
+        const next =
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+        if (prev === next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.ownerTabId === next.ownerTabId &&
+          prev.title === next.title &&
+          prev.subtitle === next.subtitle
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const setDetailsBodyEl = useCallback((el: HTMLDivElement | null) => {
+    setDetailsBodyElRaw((prev) => (prev === el ? prev : el));
+  }, []);
+
+  const setDetailsHeaderActionsEl = useCallback((el: HTMLDivElement | null) => {
+    setDetailsHeaderActionsElRaw((prev) => (prev === el ? prev : el));
+  }, []);
+
+  const detailsPortalValue = useMemo<DetailsPortalHosts>(
+    () => ({
+      bodyEl: detailsBodyEl,
+      headerActionsEl: detailsHeaderActionsEl,
+      setBodyEl: setDetailsBodyEl,
+      setHeaderActionsEl: setDetailsHeaderActionsEl,
+    }),
+    [detailsBodyEl, detailsHeaderActionsEl, setDetailsBodyEl, setDetailsHeaderActionsEl]
+  );
+
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
 
   const serverHydratedRef = useRef(false);
   const serverSyncTimerRef = useRef<number | null>(null);
@@ -304,26 +367,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               typeof t.title === 'string'
           );
           if (cleanTabs.length > 0) {
-            setTabs((prev) => {
-              // If browser only had the default empty home tab while server has real tabs, restore server tabs
-              const prevIsDefaultOnly =
-                prev.length === 1 &&
-                prev[0].id === 'tab-catalog-home' &&
-                !prev[0].params?.artistQuery;
-              if (prevIsDefaultOnly) {
-                const nextActive =
-                  typeof serverState.activeTabId === 'string' &&
-                  cleanTabs.some((t) => t.id === serverState.activeTabId)
-                    ? serverState.activeTabId
-                    : cleanTabs[0].id;
-                setActiveTabId(nextActive);
-                const found = cleanTabs.find((t) => t.id === nextActive);
-                if (found) setActiveSectionState(found.kind);
-                savePersistedTabs(cleanTabs, nextActive);
-                return cleanTabs;
-              }
-              return prev;
-            });
+            const initialIsDefaultOnly =
+              initialTabs.tabs.length === 1 &&
+              initialTabs.tabs[0].id === 'tab-catalog-home' &&
+              !initialTabs.tabs[0].params?.artistQuery;
+            if (initialIsDefaultOnly) {
+              const nextActive =
+                typeof serverState.activeTabId === 'string' &&
+                cleanTabs.some((t) => t.id === serverState.activeTabId)
+                  ? serverState.activeTabId
+                  : cleanTabs[0].id;
+              const found = cleanTabs.find((t) => t.id === nextActive);
+              setTabs(cleanTabs);
+              setActiveTabId(nextActive);
+              if (found) setActiveSectionState(found.kind);
+              savePersistedTabs(cleanTabs, nextActive);
+            }
           }
         }
         if (Array.isArray(serverState.artistHistory) && serverState.artistHistory.length > 0) {
@@ -548,26 +607,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       params?: WorkspaceTabParams,
       matchFn?: (t: WorkspaceTab) => boolean
     ): string => {
-      let targetId = '';
-      setTabs((prev) => {
-        const existing = matchFn ? prev.find(matchFn) : undefined;
-        if (existing) {
-          targetId = existing.id;
-          return prev.map((t) =>
-            t.id === existing.id
-              ? { ...t, title: title || t.title, params: params ? { ...t.params, ...params } : t.params }
+      const prev = tabsRef.current;
+      const existing = matchFn ? prev.find(matchFn) : undefined;
+      if (existing) {
+        const targetId = existing.id;
+        setTabs((current) =>
+          current.map((t) =>
+            t.id === targetId
+              ? {
+                  ...t,
+                  title: title || t.title,
+                  params: params ? { ...t.params, ...params } : t.params,
+                }
               : t
-          );
-        }
-        const id = `tab-${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        targetId = id;
-        return [...prev, { id, kind, title, params }];
-      });
+          )
+        );
+        setActiveSectionState(kind);
+        setActiveTabId(targetId);
+        return targetId;
+      }
+      const id = `tab-${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setTabs((current) => [...current, { id, kind, title, params }]);
       setActiveSectionState(kind);
-      setTimeout(() => {
-        if (targetId) setActiveTabId(targetId);
-      }, 0);
-      return targetId;
+      setActiveTabId(id);
+      return id;
     },
     []
   );
@@ -580,7 +643,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return;
       }
       setActiveSectionState(section);
-      setLayout((prev) => ({ ...prev, sidePanelOpen: true }));
+      setLayout((prev) => (prev.sidePanelOpen ? prev : { ...prev, sidePanelOpen: true }));
       const matchingTab = tabs.find((t) => t.kind === section);
       if (matchingTab) {
         setActiveTabId(matchingTab.id);
@@ -615,46 +678,65 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const closeTab = useCallback(
     (tabId: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId);
-        if (idx < 0) return prev;
-        const next = prev.filter((t) => t.id !== tabId);
-        if (next.length === 0) {
-          const fallback: WorkspaceTab = {
-            id: `tab-catalog-${Date.now()}`,
-            kind: 'catalog',
-            title: 'Catalog Search',
-            params: { artistQuery: '', artistScope: 'artist' },
-          };
-          setActiveTabId(fallback.id);
-          setActiveSectionState('catalog');
-          return [fallback];
-        }
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx < 0) return;
+      const remaining = prev.filter((t) => t.id !== tabId);
+      if (remaining.length === 0) {
+        const fallback: WorkspaceTab = {
+          id: `tab-catalog-${Date.now()}`,
+          kind: 'catalog',
+          title: 'Catalog Search',
+          params: { artistQuery: '', artistScope: 'artist' },
+        };
+        setTabs([fallback]);
+        setActiveTabId(fallback.id);
+        setActiveSectionState('catalog');
+      } else {
+        setTabs(remaining);
         if (activeTabId === tabId) {
-          const neighbor = next[Math.min(idx, next.length - 1)];
+          const neighbor = remaining[Math.min(idx, remaining.length - 1)];
           setActiveTabId(neighbor.id);
           setActiveSectionState(neighbor.kind);
         }
-        return next;
-      });
-      setDetailsSlot((prev) => (prev?.ownerTabId === tabId ? null : prev));
+      }
+      setDetailsSlot((slot) => (slot?.ownerTabId === tabId ? null : slot));
     },
-    [activeTabId]
+    [activeTabId, setDetailsSlot]
   );
 
   const updateTab = useCallback(
     (tabId: string, patch: Partial<Pick<WorkspaceTab, 'title' | 'dirty' | 'params'>>) => {
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                ...patch,
-                params: patch.params ? { ...t.params, ...patch.params } : t.params,
+      setTabs((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          if (t.id !== tabId) return t;
+          const nextTitle = patch.title !== undefined ? patch.title : t.title;
+          const nextDirty = patch.dirty !== undefined ? patch.dirty : t.dirty;
+          let paramsChanged = false;
+          let nextParams = t.params;
+          if (patch.params) {
+            nextParams = { ...t.params, ...patch.params };
+            for (const [k, v] of Object.entries(patch.params)) {
+              if ((t.params as Record<string, unknown> | undefined)?.[k] !== v) {
+                paramsChanged = true;
+                break;
               }
-            : t
-        )
-      );
+            }
+          }
+          if (nextTitle === t.title && nextDirty === t.dirty && !paramsChanged) {
+            return t;
+          }
+          changed = true;
+          return {
+            ...t,
+            title: nextTitle,
+            dirty: nextDirty,
+            params: paramsChanged ? nextParams : t.params,
+          };
+        });
+        return changed ? next : prev;
+      });
     },
     []
   );
@@ -753,7 +835,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const updateLayout = useCallback((patch: Partial<WorkbenchLayoutState>) => {
-    setLayout((prev) => ({ ...prev, ...patch }));
+    setLayout((prev) => {
+      let changed = false;
+      for (const [k, v] of Object.entries(patch)) {
+        if (prev[k as keyof WorkbenchLayoutState] !== v) {
+          changed = true;
+          break;
+        }
+      }
+      return changed ? { ...prev, ...patch } : prev;
+    });
   }, []);
 
   const toggleSidePanel = useCallback(() => {
@@ -770,15 +861,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const updateSettings = useCallback((patch: Partial<WorkbenchSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
+    setSettings((prev) => {
+      let changed = false;
+      for (const [k, v] of Object.entries(patch)) {
+        if (prev[k as keyof WorkbenchSettings] !== v) {
+          changed = true;
+          break;
+        }
+      }
+      return changed ? { ...prev, ...patch } : prev;
+    });
   }, []);
 
   const setTheme = useCallback((theme: ThemeMode) => {
-    setSettings((prev) => ({ ...prev, theme }));
+    setSettings((prev) => (prev.theme === theme ? prev : { ...prev, theme }));
   }, []);
 
   const setDensity = useCallback((density: DensityMode) => {
-    setSettings((prev) => ({ ...prev, density }));
+    setSettings((prev) => (prev.density === density ? prev : { ...prev, density }));
   }, []);
 
   const logActivity = useCallback(
@@ -891,6 +991,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const upsertDraftDescriptor = useCallback((desc: PersistedDraftDescriptor) => {
     setDraftsIndex((prev) => {
+      const existing = prev.find((d) => d.draftKey === desc.draftKey);
+      if (
+        existing &&
+        prev[0]?.draftKey === desc.draftKey &&
+        existing.title === desc.title &&
+        existing.chapterCount === desc.chapterCount &&
+        Boolean(existing.metadataOnly) === Boolean(desc.metadataOnly)
+      ) {
+        return prev;
+      }
       const next = [desc, ...prev.filter((d) => d.draftKey !== desc.draftKey)].slice(0, 30);
       saveComposeDraftsIndex(next);
       return next;
@@ -925,7 +1035,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const upsertJob = useCallback((job: WorkbenchJob) => {
-    setJobsMap((prev) => ({ ...prev, [job.id]: job }));
+    setJobsMap((prev) => {
+      const existing = prev[job.id];
+      if (
+        existing &&
+        existing.status === job.status &&
+        existing.title === job.title &&
+        existing.completedUnits === job.completedUnits &&
+        existing.totalUnits === job.totalUnits &&
+        existing.currentStep === job.currentStep &&
+        existing.finishedAt === job.finishedAt &&
+        existing.batchItems === job.batchItems &&
+        existing.localDownload === job.localDownload &&
+        Boolean(existing.onCancel) === Boolean(job.onCancel) &&
+        Boolean(existing.onRetryFailed) === Boolean(job.onRetryFailed)
+      ) {
+        return prev;
+      }
+      return { ...prev, [job.id]: job };
+    });
   }, []);
 
   const removeJob = useCallback((id: string) => {
@@ -1043,7 +1171,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       toasts,
       pushToast,
       dismissToast,
-      detailsSlot,
       setDetailsSlot,
     }),
     [
@@ -1101,15 +1228,31 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       toasts,
       pushToast,
       dismissToast,
-      detailsSlot,
+      setDetailsSlot,
     ]
   );
 
-  return <WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider>;
+  return (
+    <WorkbenchContext.Provider value={value}>
+      <DetailsSlotContext.Provider value={detailsSlot}>
+        <DetailsPortalContext.Provider value={detailsPortalValue}>
+          {children}
+        </DetailsPortalContext.Provider>
+      </DetailsSlotContext.Provider>
+    </WorkbenchContext.Provider>
+  );
 };
 
 export function useWorkbench(): WorkbenchContextValue {
   const ctx = useContext(WorkbenchContext);
   if (!ctx) throw new Error('useWorkbench must be used inside WorkbenchProvider');
   return ctx;
+}
+
+export function useDetailsSlot(): DetailsPanelSlot | null {
+  return useContext(DetailsSlotContext);
+}
+
+export function useDetailsPortal(): DetailsPortalHosts {
+  return useContext(DetailsPortalContext);
 }

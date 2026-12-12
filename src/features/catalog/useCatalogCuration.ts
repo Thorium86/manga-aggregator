@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ArtistProgressRecord,
   ArtistQueueState,
@@ -38,6 +38,8 @@ import {
 } from './catalogUtils';
 
 const MAX_HISTORY_PER_ARTIST = 50;
+const EMPTY_HISTORY: CurationHistoryEntry[] = [];
+const EMPTY_REDO: RedoHistoryEntry[] = [];
 
 export interface UseCatalogCurationOptions {
   artistKey: string;
@@ -81,8 +83,8 @@ export function useCatalogCuration({
   const [curationBackups, setCurationBackups] = useState<CurationBackupSummary[]>([]);
   const [restoringBackup, setRestoringBackup] = useState(false);
 
-  const activeHistory = artistHistoryByKey[artistKey] ?? [];
-  const activeRedo = redoStackByKey[artistKey] ?? [];
+  const activeHistory = artistHistoryByKey[artistKey] ?? EMPTY_HISTORY;
+  const activeRedo = redoStackByKey[artistKey] ?? EMPTY_REDO;
 
   const refreshCurationBackups = useCallback(async () => {
     try {
@@ -441,14 +443,11 @@ export function useCatalogCuration({
         updatedAt: new Date().toISOString(),
       };
 
-      setSeriesStatuses((prev) => {
-        const next = { ...prev, [memberKey]: nextRecord };
-        persistCurationPatch({
-          artistKey,
-          seriesStatuses: { [memberKey]: nextRecord },
-          scopedStatusKeys: [memberKey],
-        });
-        return next;
+      setSeriesStatuses((prev) => ({ ...prev, [memberKey]: nextRecord }));
+      persistCurationPatch({
+        artistKey,
+        seriesStatuses: { [memberKey]: nextRecord },
+        scopedStatusKeys: [memberKey],
       });
     },
     [artistKey, getSeriesChapters, persistCurationPatch, seriesStatuses, sessionEdits]
@@ -557,30 +556,55 @@ export function useCatalogCuration({
     [persistCurationPatch]
   );
 
-  return {
-    overrides,
-    setOverrides,
-    overridesEditedLocally,
-    setOverridesEditedLocally,
-    seriesStatuses,
-    setSeriesCurationState,
-    activeHistory,
-    activeRedo,
-    classificationRules,
-    handleSaveRules,
-    artistQueue,
-    setArtistQueue,
-    artistProgressByKey,
-    curationBackups,
-    restoringBackup,
-    commitCuration,
-    handleUndo,
-    handleRedo,
-    handleRestoreHistoryBefore,
-    handleRestoreDiskBackup,
-    handleApplyMergeWindow,
-    handleUnmergeSeries,
-    handleDecideBorderline,
-    persistCurationPatch,
-  };
+  return useMemo(
+    () => ({
+      overrides,
+      setOverrides,
+      overridesEditedLocally,
+      setOverridesEditedLocally,
+      seriesStatuses,
+      setSeriesCurationState,
+      activeHistory,
+      activeRedo,
+      classificationRules,
+      handleSaveRules,
+      artistQueue,
+      setArtistQueue,
+      artistProgressByKey,
+      curationBackups,
+      restoringBackup,
+      commitCuration,
+      handleUndo,
+      handleRedo,
+      handleRestoreHistoryBefore,
+      handleRestoreDiskBackup,
+      handleApplyMergeWindow,
+      handleUnmergeSeries,
+      handleDecideBorderline,
+      persistCurationPatch,
+    }),
+    [
+      overrides,
+      overridesEditedLocally,
+      seriesStatuses,
+      setSeriesCurationState,
+      activeHistory,
+      activeRedo,
+      classificationRules,
+      handleSaveRules,
+      artistQueue,
+      artistProgressByKey,
+      curationBackups,
+      restoringBackup,
+      commitCuration,
+      handleUndo,
+      handleRedo,
+      handleRestoreHistoryBefore,
+      handleRestoreDiskBackup,
+      handleApplyMergeWindow,
+      handleUnmergeSeries,
+      handleDecideBorderline,
+      persistCurationPatch,
+    ]
+  );
 }
