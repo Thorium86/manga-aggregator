@@ -23,13 +23,11 @@
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
-    "@google/genai": "^3.8.0",
     "@huggingface/transformers": "^4.3.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/compression": "^1.8.1",
     "@types/yauzl": "^3.4.0",
     "@vitejs/plugin-react": "^6.1.1",
-    "axios": "^1.22.0",
     "cheerio": "^1.2.0",
     "compression": "^1.8.2",
     "dotenv": "^17.2.3",

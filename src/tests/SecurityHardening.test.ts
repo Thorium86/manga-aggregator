@@ -1,5 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
 import { isSafeRegexPattern } from '../modules/compiler/overrideStore.ts';
 import {
   assertUrlResolvesPublic,
@@ -10,6 +15,14 @@ import {
   safeFetchWithRedirects,
   SSRFBlockedError,
 } from '../modules/http/ssrfGuard.ts';
+import {
+  assertSafeBindConfig,
+  isLoopbackHost,
+  resolveBindHost,
+} from '../modules/http/requestSecurity.ts';
+import { HubDatabase } from '../modules/db/HubDatabase.ts';
+
+process.env.MMH_SKIP_SERVER_LISTEN = '1';
 
 describe('Phase 0 Security Hardening — ReDoS & SSRF Guards', () => {
   describe('isSafeRegexPattern', () => {
@@ -175,6 +188,150 @@ describe('Phase 0 Security Hardening — ReDoS & SSRF Guards', () => {
         'image/webp'
       );
       assert.equal(detectImageMagic(Buffer.from('<html>not an image</html>', 'utf8')), null);
+    });
+  });
+
+  describe('Network bind policy, Host/Origin middleware, and session auth', () => {
+    it('defaults HOST to 127.0.0.1 locally and requires MMH_SESSION_SECRET for non-loopback binds', () => {
+      assert.equal(resolveBindHost({}), '127.0.0.1');
+      assert.equal(resolveBindHost({ K_SERVICE: 'mmh-preview' }), '0.0.0.0');
+      assert.equal(resolveBindHost({ HOST: '192.168.1.50' }), '192.168.1.50');
+
+      assert.equal(isLoopbackHost('127.0.0.1'), true);
+      assert.equal(isLoopbackHost('localhost'), true);
+      assert.equal(isLoopbackHost('::1'), true);
+      assert.equal(isLoopbackHost('0.0.0.0'), false);
+      assert.equal(isLoopbackHost('192.168.1.10'), false);
+
+      const localCfg = assertSafeBindConfig('127.0.0.1', {});
+      assert.equal(localCfg.isLoopback, true);
+      assert.equal(localCfg.sessionSecret, null);
+
+      assert.throws(
+        () => assertSafeBindConfig('0.0.0.0', {}),
+        /Refusing to bind to non-loopback address/
+      );
+      assert.throws(
+        () => assertSafeBindConfig('192.168.1.50', {}),
+        /Refusing to bind to non-loopback address/
+      );
+      assert.throws(
+        () => assertSafeBindConfig('0.0.0.0', { MMH_SESSION_SECRET: 'too-short' }),
+        /at least 16 characters/
+      );
+
+      const lanCfg = assertSafeBindConfig('0.0.0.0', {
+        MMH_SESSION_SECRET: 'super-secret-token-value-1234',
+      });
+      assert.equal(lanCfg.isLoopback, false);
+      assert.equal(lanCfg.sessionSecret, 'super-secret-token-value-1234');
+    });
+
+    it('refuses foreign Host headers, foreign Origins, and unauthenticated API calls when session secret is set', async () => {
+      const { createApiApp } = await import('../../server.ts');
+      const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmh-sec-test-'));
+      const hubDb = new HubDatabase(':memory:');
+      const secret = 'test-session-secret-0123456789';
+
+      const app = createApiApp({
+        dataDir: tmpDataDir,
+        hubDb,
+        security: {
+          sessionSecret: secret,
+          env: {},
+        },
+      });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = server.address() as AddressInfo;
+
+      const rawHttpGet = (headers: Record<string, string>) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: '/api/info',
+              method: 'GET',
+              headers,
+            },
+            (res) => {
+              let data = '';
+              res.on('data', (chunk) => {
+                data += String(chunk);
+              });
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body: data }));
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+
+      try {
+        // 1. Foreign Host header (DNS rebinding / remote device) is refused with 403
+        const foreignHost = await rawHttpGet({ Host: 'evil.example:3000' });
+        assert.equal(foreignHost.status, 403);
+
+        // 2. Foreign Origin header is refused with 403
+        const foreignOrigin = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          Origin: 'https://evil.example',
+          Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(foreignOrigin.status, 403);
+
+        // 3. Sandboxed "null" Origin is refused with 403
+        const nullOrigin = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          Origin: 'null',
+          Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(nullOrigin.status, 403);
+
+        // 4. Cross-site Sec-Fetch-Site without Origin is refused with 403
+        const crossSite = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          'Sec-Fetch-Site': 'cross-site',
+          Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(crossSite.status, 403);
+
+        // 5. Missing session secret returns 401
+        const missingAuth = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          Origin: `http://127.0.0.1:${port}`,
+        });
+        assert.equal(missingAuth.status, 401);
+
+        // 6. Wrong session secret returns 401
+        const wrongAuth = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          Origin: `http://127.0.0.1:${port}`,
+          Authorization: 'Bearer wrong-secret-value-000000000',
+        });
+        assert.equal(wrongAuth.status, 401);
+
+        // 7. Valid loopback Host + same-origin + Bearer secret succeeds
+        const okBearer = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          Origin: `http://127.0.0.1:${port}`,
+          Authorization: `Bearer ${secret}`,
+        });
+        assert.equal(okBearer.status, 200);
+
+        // 8. Valid X-MMH-Session-Secret header also succeeds
+        const okHeader = await rawHttpGet({
+          Host: `127.0.0.1:${port}`,
+          'X-MMH-Session-Secret': secret,
+        });
+        assert.equal(okHeader.status, 200);
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        );
+        hubDb.close();
+        fs.rmSync(tmpDataDir, { recursive: true, force: true });
+      }
     });
   });
 });

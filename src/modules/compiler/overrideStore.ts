@@ -88,6 +88,10 @@ function resolveRegistryFilePath(baseDir?: string): string {
   if (envFile) {
     return path.resolve(envFile);
   }
+  const envDataDir = process.env.MMH_DATA_DIR?.trim();
+  if (envDataDir) {
+    return path.resolve(envDataDir, DEFAULT_CURATION_FILENAME);
+  }
   return path.resolve(DEFAULT_CURATION_DIR, DEFAULT_CURATION_FILENAME);
 }
 

@@ -1,4 +1,3 @@
-import axios, { type AxiosInstance } from 'axios';
 import * as cheerio from 'cheerio';
 import type {
   ArtistCatalogListing,
@@ -11,10 +10,9 @@ import type {
   SourcerSeriesData,
 } from '../../core/types.ts';
 import {
-  sharedHostThrottleQueue,
-  sharedHttpAgent,
-  sharedHttpsAgent,
-} from '../http/HostThrottleQueue.ts';
+  sharedUnifiedHttpClient,
+  type UnifiedHttpClient,
+} from '../http/UnifiedHttpClient.ts';
 import {
   DISCOVERY_PAGE_TTL_MS,
   DLSITE_PRODUCT_TTL_MS,
@@ -258,29 +256,52 @@ export class DLsiteSourcer implements ISourcerModule {
   public name = 'dlsite';
   public priority = 1;
 
-  private http: AxiosInstance;
+  private httpClient: UnifiedHttpClient;
   private minDelayMs: number;
+  private timeoutMs: number;
+  private headers: Record<string, string>;
   private cache: PersistentResponseCache | null;
 
   constructor(options?: {
     minDelayMs?: number;
     timeoutMs?: number;
     cache?: PersistentResponseCache | null;
+    httpClient?: UnifiedHttpClient;
   }) {
     this.minDelayMs = options?.minDelayMs ?? 800;
+    this.timeoutMs = options?.timeoutMs ?? 12000;
     this.cache = options?.cache === null ? null : (options?.cache ?? sharedResponseCache);
-    this.http = axios.create({
-      timeout: options?.timeoutMs ?? 12000,
-      httpAgent: sharedHttpAgent,
-      httpsAgent: sharedHttpsAgent,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
-        Cookie: 'adultchecked=1; adult=1; locale=ja_JP',
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-      },
+    this.httpClient = options?.httpClient ?? sharedUnifiedHttpClient;
+    this.headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+      Cookie: 'adultchecked=1; adult=1; locale=ja_JP',
+      Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+    };
+  }
+
+  private async getText(url: string, operation: string): Promise<string> {
+    const res = await this.httpClient.requestText(url, {
+      source: this.name,
+      operation,
+      method: 'GET',
+      headers: this.headers,
+      timeoutMs: this.timeoutMs,
+      limiterPolicy: { minDelayMs: this.minDelayMs },
+      coalesceKey: `dlsite:${url}`,
     });
+    if (!res.ok) {
+      const err = new Error(`DLsite HTTP ${res.status}`) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.text;
+  }
+
+  private async getJson<T = unknown>(url: string, operation: string): Promise<T> {
+    const text = await this.getText(url, operation);
+    return JSON.parse(text) as T;
   }
 
   public canHandle(query: ParsedQuery): boolean {
@@ -432,15 +453,14 @@ export class DLsiteSourcer implements ISourcerModule {
     }
 
     try {
-      await this.throttle();
       const isTitleSeries = /^TITLE\d+$/i.test(seriesId);
       const seriesUrl = isTitleSeries
         ? `https://www.dlsite.com/${siteSection}/fsr/=/title_id/${encodeURIComponent(seriesId)}`
         : `https://www.dlsite.com/${siteSection}/series/=/series_id/${encodeURIComponent(
             seriesId
           )}`;
-      const seriesRes = await this.http.get<string>(seriesUrl);
-      const $series = cheerio.load(seriesRes.data);
+      const seriesHtml = await this.getText(seriesUrl, 'series');
+      const $series = cheerio.load(seriesHtml);
 
       const entries: Array<{ workCode?: string; title: string; order: number; sourceUrl?: string }> =
         [];
@@ -496,10 +516,6 @@ export class DLsiteSourcer implements ISourcerModule {
     }
   }
 
-  private async throttle(): Promise<void> {
-    await sharedHostThrottleQueue.schedule('www.dlsite.com', this.minDelayMs, async () => {});
-  }
-
   private getSiteSection(workCode: string): 'maniax' | 'books' | 'pro' {
     const prefix = workCode.slice(0, 2).toUpperCase();
     if (prefix === 'BJ') return 'books';
@@ -518,27 +534,25 @@ export class DLsiteSourcer implements ISourcerModule {
       return cached.value;
     }
 
-    await this.throttle();
     const url = `https://www.dlsite.com/${siteSection}/api/=/product.json?workno=${encodeURIComponent(
       workCode
     )}&locale=${locale}`;
 
-    const res = await this.http.get(url);
-    if (Array.isArray(res.data) && res.data.length > 0) {
-      const product = res.data[0] as DLsiteProductJson;
+    const data = await this.getJson<unknown>(url, 'product-json');
+    if (Array.isArray(data) && data.length > 0) {
+      const product = data[0] as DLsiteProductJson;
       this.cache?.set('dlsite-product', cacheKey, product, DLSITE_PRODUCT_TTL_MS);
       return product;
     }
 
     // Fallback to maniax endpoint if BJ/VJ returned empty on its sub-route
     if (siteSection !== 'maniax') {
-      await this.throttle();
       const fallbackUrl = `https://www.dlsite.com/maniax/api/=/product.json?workno=${encodeURIComponent(
         workCode
       )}&locale=${locale}`;
-      const fallbackRes = await this.http.get(fallbackUrl);
-      if (Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0) {
-        const product = fallbackRes.data[0] as DLsiteProductJson;
+      const fallbackData = await this.getJson<unknown>(fallbackUrl, 'product-json');
+      if (Array.isArray(fallbackData) && fallbackData.length > 0) {
+        const product = fallbackData[0] as DLsiteProductJson;
         this.cache?.set('dlsite-product', cacheKey, product, DLSITE_PRODUCT_TTL_MS);
         return product;
       }
@@ -558,15 +572,14 @@ export class DLsiteSourcer implements ISourcerModule {
     }
 
     try {
-      await this.throttle();
       const url = `https://www.dlsite.com/${siteSection}/work/=/product_id/${encodeURIComponent(
         workCode
       )}.html`;
-      const res = await this.http.get<string>(url);
-      if (typeof res.data === 'string' && res.data.length > 200) {
-        this.cache?.set('dlsite-html', cacheKey, res.data, DLSITE_PRODUCT_TTL_MS);
+      const html = await this.getText(url, 'work-html');
+      if (html.length > 200) {
+        this.cache?.set('dlsite-html', cacheKey, html, DLSITE_PRODUCT_TTL_MS);
       }
-      return cheerio.load(res.data);
+      return cheerio.load(html);
     } catch {
       return null;
     }
@@ -631,9 +644,8 @@ export class DLsiteSourcer implements ISourcerModule {
     searchUrl: string,
     query: ParsedQuery
   ): Promise<SearchCandidate[]> {
-    await this.throttle();
-    const res = await this.http.get<string>(searchUrl);
-    const $ = cheerio.load(res.data);
+    const html = await this.getText(searchUrl, 'search');
+    const $ = cheerio.load(html);
 
     const candidates: SearchCandidate[] = [];
     const seen = new Set<string>();
@@ -972,9 +984,8 @@ export class DLsiteSourcer implements ISourcerModule {
     targetTerms: string[],
     scope: ArtistSearchScope
   ): Promise<{ items: ArtistCatalogListing[]; hasMore: boolean; detectedCreatorId?: string }> {
-    await this.throttle();
-    const res = await this.http.get<string>(searchUrl);
-    const $ = cheerio.load(res.data);
+    const html = await this.getText(searchUrl, 'creator-search');
+    const $ = cheerio.load(html);
 
     const items: ArtistCatalogListing[] = [];
     const seen = new Set<string>();
@@ -1012,7 +1023,6 @@ export class DLsiteSourcer implements ISourcerModule {
     page: number,
     fallbackAuthorName: string
   ): Promise<{ items: ArtistCatalogListing[]; hasMore: boolean }> {
-    await this.throttle();
     const upperId = creatorId.toUpperCase();
     let url: string;
     let siteSection: 'books' | 'maniax';
@@ -1037,8 +1047,8 @@ export class DLsiteSourcer implements ISourcerModule {
           : `https://www.dlsite.com/maniax/circle/profile/=/maker_id/${encodeURIComponent(upperId)}.html`;
     }
 
-    const res = await this.http.get<string>(url);
-    const $ = cheerio.load(res.data);
+    const html = await this.getText(url, 'creator-profile');
+    const $ = cheerio.load(html);
 
     const items: ArtistCatalogListing[] = [];
     const seen = new Set<string>();

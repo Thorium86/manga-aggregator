@@ -1,4 +1,3 @@
-import axios, { type AxiosInstance } from 'axios';
 import * as cheerio from 'cheerio';
 import type {
   ArtistCatalogListing,
@@ -10,10 +9,9 @@ import type {
   SourcerResult,
 } from '../../core/types.ts';
 import {
-  sharedHostThrottleQueue,
-  sharedHttpAgent,
-  sharedHttpsAgent,
-} from '../http/HostThrottleQueue.ts';
+  sharedUnifiedHttpClient,
+  type UnifiedHttpClient,
+} from '../http/UnifiedHttpClient.ts';
 import {
   DISCOVERY_PAGE_TTL_MS,
   PersistentResponseCache,
@@ -91,8 +89,10 @@ export class EHentaiSourcer implements ISourcerModule {
   public name = 'e-hentai';
   public priority = 2;
 
-  private http: AxiosInstance;
+  private httpClient: UnifiedHttpClient;
   private minDelayMs: number;
+  private timeoutMs: number;
+  private headers: Record<string, string>;
   private burstCount = 0;
   private cache: PersistentResponseCache | null;
   private gdataBatcher: MicroBatcher<{ gid: string; token: string }, EHentaiGMetadataEntry>;
@@ -102,20 +102,18 @@ export class EHentaiSourcer implements ISourcerModule {
     timeoutMs?: number;
     cache?: PersistentResponseCache | null;
     batchWindowMs?: number;
+    httpClient?: UnifiedHttpClient;
   }) {
     this.minDelayMs = options?.minDelayMs ?? 1500;
+    this.timeoutMs = options?.timeoutMs ?? 12000;
     this.cache = options?.cache === null ? null : (options?.cache ?? sharedResponseCache);
-    this.http = axios.create({
-      timeout: options?.timeoutMs ?? 12000,
-      httpAgent: sharedHttpAgent,
-      httpsAgent: sharedHttpsAgent,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-      },
-    });
+    this.httpClient = options?.httpClient ?? sharedUnifiedHttpClient;
+    this.headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
+      Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+    };
     this.gdataBatcher = new MicroBatcher({
       maxBatchSize: 25,
       windowMs: options?.batchWindowMs ?? 25,
@@ -279,10 +277,56 @@ export class EHentaiSourcer implements ISourcerModule {
     };
   }
 
-  private async throttle(): Promise<void> {
+  private nextMinDelayMs(): number {
     const requiredDelay = this.burstCount >= 4 ? Math.max(this.minDelayMs, 4500) : this.minDelayMs;
     this.burstCount = this.burstCount >= 4 ? 1 : this.burstCount + 1;
-    await sharedHostThrottleQueue.schedule('e-hentai.org', requiredDelay, async () => {});
+    return requiredDelay;
+  }
+
+  private async getHtml(url: string, operation: string): Promise<string> {
+    const res = await this.httpClient.requestText(url, {
+      source: this.name,
+      operation,
+      method: 'GET',
+      headers: this.headers,
+      timeoutMs: this.timeoutMs,
+      limiterPolicy: { minDelayMs: this.nextMinDelayMs() },
+      coalesceKey: `ehentai:${url}`,
+    });
+    if (!res.ok) {
+      const err = new Error(`E-Hentai HTTP ${res.status}`) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return res.text;
+  }
+
+  private async postGdata(
+    gidlist: Array<[number, string]>,
+    operation: string
+  ): Promise<EHentaiGDataResponse> {
+    const res = await this.httpClient.requestText(EH_API_URL, {
+      source: this.name,
+      operation,
+      method: 'POST',
+      headers: {
+        ...this.headers,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        method: 'gdata',
+        gidlist,
+        namespace: 1,
+      }),
+      timeoutMs: this.timeoutMs,
+      limiterPolicy: { minDelayMs: this.nextMinDelayMs() },
+    });
+    if (!res.ok) {
+      const err = new Error(`E-Hentai API HTTP ${res.status}`) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return JSON.parse(res.text) as EHentaiGDataResponse;
   }
 
   private async dispatchGdataBatch(
@@ -291,28 +335,18 @@ export class EHentaiSourcer implements ISourcerModule {
     const out = new Map<string, EHentaiGMetadataEntry>();
     if (items.length === 0) return out;
 
-    await this.throttle();
-    const res = await this.http.post<EHentaiGDataResponse>(
-      EH_API_URL,
-      {
-        method: 'gdata',
-        gidlist: items.map((i) => [Number(i.gid), i.token]),
-        namespace: 1,
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
+    const rawData = await this.postGdata(
+      items.map((i) => [Number(i.gid), i.token]),
+      'gdata-batch'
     );
 
     const validated = validateUpstreamPayload(
       this.name,
       'EHentaiGDataResponse',
       EHentaiGDataResponseSchema,
-      res.data
+      rawData
     );
-    const payload = validated.ok ? validated.data : res.data;
+    const payload = validated.ok ? validated.data : rawData;
 
     if (payload?.error) {
       throw new Error(`E-Hentai API error: ${payload.error}`);
@@ -445,15 +479,14 @@ export class EHentaiSourcer implements ISourcerModule {
     searchTerm: string,
     query: ParsedQuery
   ): Promise<SearchCandidate[]> {
-    await this.throttle();
     const searchUrl = `${EH_SEARCH_BASE}?f_search=${encodeURIComponent(searchTerm.trim())}`;
-    const res = await this.http.get<string>(searchUrl);
+    const html = await this.getHtml(searchUrl, 'search');
 
-    if (typeof res.data === 'string' && /Your IP address has been temporarily banned/i.test(res.data)) {
+    if (/Your IP address has been temporarily banned/i.test(html)) {
       throw new Error('E-Hentai temporarily rate-limited this IP. Please retry later.');
     }
 
-    const $ = cheerio.load(res.data);
+    const $ = cheerio.load(html);
     const candidates: SearchCandidate[] = [];
     const seen = new Set<string>();
 
@@ -810,19 +843,18 @@ export class EHentaiSourcer implements ISourcerModule {
     fSearch: string,
     nextCursor?: string
   ): Promise<{ pairs: Array<{ gid: string; token: string }>; nextCursor?: string }> {
-    await this.throttle();
     const url = new URL(EH_SEARCH_BASE);
     url.searchParams.set('f_search', fSearch);
     if (nextCursor) {
       url.searchParams.set('next', nextCursor);
     }
 
-    const res = await this.http.get<string>(url.toString());
-    if (typeof res.data === 'string' && /Your IP address has been temporarily banned/i.test(res.data)) {
+    const html = await this.getHtml(url.toString(), 'creator-search');
+    if (/Your IP address has been temporarily banned/i.test(html)) {
       throw new Error('E-Hentai temporarily rate-limited this IP. Please retry later.');
     }
 
-    const $ = cheerio.load(res.data);
+    const $ = cheerio.load(html);
     const pairs: Array<{ gid: string; token: string }> = [];
     const seen = new Set<string>();
 
@@ -848,27 +880,17 @@ export class EHentaiSourcer implements ISourcerModule {
     pairs: Array<{ gid: string; token: string }>
   ): Promise<EHentaiGMetadataEntry[]> {
     if (pairs.length === 0) return [];
-    await this.throttle();
 
-    const res = await this.http.post<EHentaiGDataResponse>(
-      EH_API_URL,
-      {
-        method: 'gdata',
-        gidlist: pairs.slice(0, 25).map((p) => [Number(p.gid), p.token]),
-        namespace: 1,
-      },
-      {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
+    const data = await this.postGdata(
+      pairs.slice(0, 25).map((p) => [Number(p.gid), p.token]),
+      'gdata-creator-batch'
     );
 
-    if (res.data?.error) {
-      throw new Error(`E-Hentai API error: ${res.data.error}`);
+    if (data?.error) {
+      throw new Error(`E-Hentai API error: ${data.error}`);
     }
 
-    return Array.isArray(res.data?.gmetadata) ? res.data.gmetadata : [];
+    return Array.isArray(data?.gmetadata) ? data.gmetadata : [];
   }
 
   public static detectLanguageFromTags(rawTags: string[], title = ''): string {

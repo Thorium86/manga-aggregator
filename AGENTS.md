@@ -16,7 +16,7 @@ For deeper domain specifications, see:
 - **Backend**: Express 4 (`server.ts`) running directly on Node 22 (`node server.ts`) or via `tsx` in development (`npm run dev`), mounting Vite 8 in `middlewareMode` during development and serving `dist/` statically in production.
 - **Frontend**: React 19 + TypeScript + Tailwind CSS v4 (`@tailwindcss/vite`) + Lucide icons (`lucide-react`) + Motion (`motion`).
 - **Local ML Translation**: `@huggingface/transformers` running quantized `Xenova/opus-mt-ja-en` locally in-process via ONNX Runtime, cached under `.cache/models/`.
-- **Archive & Scraping Tooling**: `yauzl` (random-access ZIP/CBZ inspection), custom PKZIP 2.0 STORE builder (`ChapterStitcher.ts`), `cheerio` (HTML parsing), `axios` / native Node `fetch`, `dotenv`.
+- **Archive & Scraping Tooling**: `yauzl` (random-access ZIP/CBZ inspection), custom PKZIP 2.0 STORE builder (`ChapterStitcher.ts`), `cheerio` (HTML parsing), `UnifiedHttpClient` (native Node `fetch`), `dotenv`.
 - **Testing**: Node built-in test runner (`node --import tsx --test "src/tests/*.test.ts"`, currently 99 passing tests across 10 test suites) plus an in-app diagnostics endpoint (`GET /api/tests`).
 
 ---
@@ -84,10 +84,12 @@ Violating any rule below introduces a high-severity regression:
      `process.env.NODE_ENV === 'production' || (Boolean(process.env.K_SERVICE) && process.env.NODE_ENV !== 'development')`
    - Static serving must check `fs.existsSync(distIndexPath)` (not just `distPath`) and guard `res.sendFile()` against transient `ENOENT` during rebuilds.
    - Never mount Express inside `vite.config.ts`; Express in `server.ts` always owns the HTTP server and mounts `vite.middlewares` in dev.
-   - Keep default `PORT = 3000` and default `HOST = '0.0.0.0'` (configurable via `.env`).
+   - Keep default `PORT = 3000` and default `HOST = '127.0.0.1'` locally (`0.0.0.0` only under managed `K_SERVICE` or when `MMH_SESSION_SECRET` is configured). Enforce `Host`/`Origin` validation via `createRequestSecurityMiddleware`.
 9. **MangaDot Tag Allowlist & Hentai Defaults**:
    - Only tags present in `MANGADOT_ALLOWED_TAGS` may be submitted in `draft.genres`.
    - Non-all-ages/hentai entries prepend `['Adult', 'Hentai', 'Doujinshi']` (`MANGADOT_BASE_GENRES`) to merged flat tags.
+10. **No Half-Wired Migrations**:
+   - **A module is not done until production code calls it and the thing it replaces is deleted.** Do not leave parallel legacy and replacement layers alive side-by-side without wiring the new layer and removing the old one.
 
 ---
 

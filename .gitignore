@@ -7,5 +7,9 @@ coverage/
 .env*
 !.env.example
 .cache/
+data/*
+!data/eval/
+data/eval/*
+!data/eval/baseline.json
 server.js
 *.tsbuildinfo

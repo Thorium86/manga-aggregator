@@ -73,18 +73,33 @@ export class UnifiedHttpClient {
   private readonly cache: PersistentResponseCache | null;
   private readonly limiter: AdaptiveHostLimiter;
   private readonly singleFlight: SingleFlight;
-  private readonly db: HubDatabase | null;
+  private readonly explicitDb: HubDatabase | null | undefined;
+  private readonly defaultFetchImpl?: typeof fetch;
+  private readonly defaultDnsLookup?:
+    | ((host: string, opts: { all: true }) => Promise<Array<{ address: string; family: number }>>)
+    | null;
 
   constructor(options?: {
     cache?: PersistentResponseCache | null;
     limiter?: AdaptiveHostLimiter;
     singleFlight?: SingleFlight;
     db?: HubDatabase | null;
+    fetchImpl?: typeof fetch;
+    dnsLookup?:
+      | ((host: string, opts: { all: true }) => Promise<Array<{ address: string; family: number }>>)
+      | null;
   }) {
     this.cache = options?.cache !== undefined ? options.cache : sharedResponseCache;
     this.limiter = options?.limiter ?? sharedAdaptiveHostLimiter;
     this.singleFlight = options?.singleFlight ?? sharedSingleFlight;
-    this.db = options?.db !== undefined ? options.db : getSharedHubDatabase();
+    this.explicitDb = options?.db;
+    this.defaultFetchImpl = options?.fetchImpl;
+    this.defaultDnsLookup = options?.dnsLookup;
+  }
+
+  private getDb(): HubDatabase | null {
+    if (this.explicitDb !== undefined) return this.explicitDb;
+    return getSharedHubDatabase();
   }
 
   public async requestText(
@@ -101,7 +116,7 @@ export class UnifiedHttpClient {
       const lookup = this.cache.get<string>(options.cache.namespace, options.cache.key);
       if (lookup.hit) {
         const durationMs = Math.round(performance.now() - startedAt);
-        this.db?.recordSourceCall({
+        this.getDb()?.recordSourceCall({
           source: options.source,
           host,
           operation: options.operation,
@@ -138,8 +153,8 @@ export class UnifiedHttpClient {
           timeoutMs: options.timeoutMs ?? 15_000,
           signal: flightSignal,
           validateUrl: options.validateUrl ?? defaultPublicHttpsValidator,
-          fetchImpl: options.fetchImpl,
-          dnsLookup: options.dnsLookup,
+          fetchImpl: options.fetchImpl ?? this.defaultFetchImpl,
+          dnsLookup: options.dnsLookup !== undefined ? options.dnsLookup : this.defaultDnsLookup,
         });
 
         const responseHeaders: Record<string, string> = {};
@@ -224,7 +239,7 @@ export class UnifiedHttpClient {
           policy: options.limiterPolicy,
           signal: flightSignal,
         });
-        this.db?.recordSourceCall({
+        this.getDb()?.recordSourceCall({
           source: options.source,
           host,
           operation: options.operation,
@@ -241,7 +256,7 @@ export class UnifiedHttpClient {
             ? (err as { status: number }).status
             : 0;
         const code = err instanceof Error ? err.name : 'UnknownError';
-        this.db?.recordSourceCall({
+        this.getDb()?.recordSourceCall({
           source: options.source,
           host,
           operation: options.operation,

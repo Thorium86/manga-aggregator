@@ -1,4 +1,3 @@
-import axios, { type AxiosInstance } from 'axios';
 import type {
   ArtistCatalogListing,
   ArtistSearchScope,
@@ -9,20 +8,19 @@ import type {
   SourcerResult,
 } from '../../core/types.ts';
 import {
-  sharedHostThrottleQueue,
-  sharedHttpAgent,
-  sharedHttpsAgent,
-} from '../http/HostThrottleQueue.ts';
+  sharedUnifiedHttpClient,
+  type UnifiedHttpClient,
+} from '../http/UnifiedHttpClient.ts';
 
 import {
   sanitizeDescriptionText,
-  sanitizeTitleText,
 } from '../normalizers/TextSanitizer.ts';
 
 export interface MangaUpdatesSourcerOptions {
   minDelayMs?: number;
   timeoutMs?: number;
   userAgent?: string;
+  httpClient?: UnifiedHttpClient;
 }
 
 interface MuSearchHit {
@@ -156,26 +154,45 @@ export class MangaUpdatesSourcer implements ISourcerModule {
   public static decodeMangaUpdatesId = decodeMangaUpdatesId;
   public static cleanMangaUpdatesDescription = cleanMangaUpdatesDescription;
 
-  private client: AxiosInstance;
+  private httpClient: UnifiedHttpClient;
   private minDelayMs: number;
+  private timeoutMs: number;
+  private headers: Record<string, string>;
 
   constructor(options?: MangaUpdatesSourcerOptions) {
     this.minDelayMs = options?.minDelayMs ?? 600;
-    this.client = axios.create({
-      baseURL: MU_API_BASE,
-      timeout: options?.timeoutMs ?? 12000,
-      httpAgent: sharedHttpAgent,
-      httpsAgent: sharedHttpsAgent,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0',
-      },
-    });
+    this.timeoutMs = options?.timeoutMs ?? 12000;
+    this.httpClient = options?.httpClient ?? sharedUnifiedHttpClient;
+    this.headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0',
+    };
   }
 
-  private rateLimitWait(): Promise<void> {
-    return sharedHostThrottleQueue.schedule('api.mangaupdates.com', this.minDelayMs, async () => {});
+  private async requestJson<T = Record<string, unknown>>(
+    method: 'GET' | 'POST',
+    pathStr: string,
+    operation: string,
+    body?: unknown
+  ): Promise<T> {
+    const url = `${MU_API_BASE}${pathStr}`;
+    const res = await this.httpClient.requestText(url, {
+      source: this.name,
+      operation,
+      method,
+      headers: this.headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: this.timeoutMs,
+      limiterPolicy: { minDelayMs: this.minDelayMs },
+      ...(method === 'GET' ? { coalesceKey: `mangaupdates:${url}` } : {}),
+    });
+    if (!res.ok) {
+      const err = new Error(`MangaUpdates HTTP ${res.status}`) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return JSON.parse(res.text) as T;
   }
 
   public canHandle(query: ParsedQuery): boolean {
@@ -194,14 +211,18 @@ export class MangaUpdatesSourcer implements ISourcerModule {
     const searchTitle = query.cleanTitle.trim();
     if (searchTitle.length < 2) return null;
 
-    await this.rateLimitWait();
-    const res = await this.client.post('/series/search', {
-      search: searchTitle,
-      stype: 'title',
-      perpage: 10,
-    });
+    const searchData = await this.requestJson<{ results?: MuSearchHit[] }>(
+      'POST',
+      '/series/search',
+      'series-search',
+      {
+        search: searchTitle,
+        stype: 'title',
+        perpage: 10,
+      }
+    );
 
-    const hits: MuSearchHit[] = Array.isArray(res.data?.results) ? res.data.results : [];
+    const hits: MuSearchHit[] = Array.isArray(searchData?.results) ? searchData.results : [];
     if (hits.length === 0) return null;
 
     let bestHit: MuSearchHit | null = null;
@@ -248,9 +269,11 @@ export class MangaUpdatesSourcer implements ISourcerModule {
 
   private async fetchSeriesDetail(numericSeriesId: string): Promise<MuSeriesDetail | null> {
     if (!/^\d{1,16}$/.test(numericSeriesId)) return null;
-    await this.rateLimitWait();
-    const res = await this.client.get(`/series/${numericSeriesId}`);
-    const data = res.data as MuSeriesDetail | undefined;
+    const data = await this.requestJson<MuSeriesDetail | undefined>(
+      'GET',
+      `/series/${numericSeriesId}`,
+      'series-detail'
+    );
     if (!data || !data.series_id) return null;
     return data;
   }
@@ -371,12 +394,13 @@ export class MangaUpdatesSourcer implements ISourcerModule {
       let resolvedAuthorName = trimmed;
 
       if (!authorId) {
-        await this.rateLimitWait();
-        const searchRes = await this.client.post('/authors/search', {
+        const searchData = await this.requestJson<{
+          results?: Array<{ record?: { id?: number; name?: string }; hit_name?: string }>;
+        }>('POST', '/authors/search', 'author-search', {
           search: trimmed,
           perpage: 8,
         });
-        const candidates = Array.isArray(searchRes.data?.results) ? searchRes.data.results : [];
+        const candidates = Array.isArray(searchData?.results) ? searchData.results : [];
         const queryNorm = normalizeCompare(trimmed);
         const aliasNorms = (options?.aliases ?? []).map(normalizeCompare).filter(Boolean);
 
@@ -412,11 +436,18 @@ export class MangaUpdatesSourcer implements ISourcerModule {
         resolvedAuthorName = bestMatch.name;
       }
 
-      await this.rateLimitWait();
-      const seriesRes = await this.client.post(`/authors/${authorId}/series`, {
+      const seriesData = await this.requestJson<{
+        series_list?: Array<{
+          series_id?: number;
+          title?: string;
+          url?: string;
+          year?: string;
+          genres?: unknown[];
+        }>;
+      }>('POST', `/authors/${authorId}/series`, 'author-series', {
         orderby: 'year',
       });
-      const list = Array.isArray(seriesRes.data?.series_list) ? seriesRes.data.series_list : [];
+      const list = Array.isArray(seriesData?.series_list) ? seriesData.series_list : [];
 
       const items: ArtistCatalogListing[] = [];
       for (const s of list) {

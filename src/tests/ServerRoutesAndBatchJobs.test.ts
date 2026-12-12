@@ -1,8 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { CanonicalMetadata } from '../core/types.ts';
+import { HubDatabase } from '../modules/db/HubDatabase.ts';
 import {
   BatchResolveManager,
   type BatchResolveJobState,
@@ -53,7 +57,9 @@ async function withTestServer(
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
   const { createApiApp } = await import('../../server.ts');
-  const app = createApiApp(options);
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mmh-routes-test-'));
+  const hubDb = new HubDatabase(':memory:');
+  const app = createApiApp({ ...options, dataDir: tmpDataDir, hubDb });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -66,6 +72,8 @@ async function withTestServer(
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
+    hubDb.close();
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 }
 

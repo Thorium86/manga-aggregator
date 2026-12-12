@@ -1,4 +1,3 @@
-import axios, { type AxiosInstance } from 'axios';
 import type {
   ArtistCatalogListing,
   ArtistSearchScope,
@@ -10,17 +9,16 @@ import type {
 } from '../../core/types.ts';
 import { TagNormalizer } from '../normalizers/TagNormalizer.ts';
 import { inferLanguageNameFromTitle } from '../normalizers/LanguageCatalog.ts';
-import { sanitizeTitleText } from '../normalizers/TextSanitizer.ts';
 import {
-  sharedHostThrottleQueue,
-  sharedHttpAgent,
-  sharedHttpsAgent,
-} from '../http/HostThrottleQueue.ts';
+  sharedUnifiedHttpClient,
+  type UnifiedHttpClient,
+} from '../http/UnifiedHttpClient.ts';
 
 export interface NHentaiSourcerOptions {
   minDelayMs?: number;
   timeoutMs?: number;
   userAgent?: string;
+  httpClient?: UnifiedHttpClient;
 }
 
 export interface NHentaiV2Tag {
@@ -134,14 +132,18 @@ export class NHentaiSourcer implements ISourcerModule {
   public name = 'nhentai';
   public priority = 4;
 
-  private client: AxiosInstance;
+  private httpClient: UnifiedHttpClient;
   private minDelayMs: number;
+  private timeoutMs: number;
+  private headers: Record<string, string>;
   private galleryCache = new Map<string, { data: NHentaiV2Gallery; expiresAt: number }>();
   private readonly galleryCacheTtlMs = 10 * 60 * 1000;
   private readonly galleryCacheMaxEntries = 200;
 
   constructor(options?: NHentaiSourcerOptions) {
     this.minDelayMs = options?.minDelayMs ?? 1200;
+    this.timeoutMs = options?.timeoutMs ?? 12000;
+    this.httpClient = options?.httpClient ?? sharedUnifiedHttpClient;
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0 (+https://mangadot.net)',
@@ -150,37 +152,54 @@ export class NHentaiSourcer implements ISourcerModule {
     if (apiKey) {
       headers.Authorization = `Key ${apiKey}`;
     }
-
-    this.client = axios.create({
-      baseURL: NH_API_BASE,
-      timeout: options?.timeoutMs ?? 12000,
-      httpAgent: sharedHttpAgent,
-      httpsAgent: sharedHttpsAgent,
-      headers,
-    });
-  }
-
-  private rateLimitWait(): Promise<void> {
-    return sharedHostThrottleQueue.schedule('nhentai.net', this.minDelayMs, async () => {});
+    this.headers = headers;
   }
 
   private async getWithRetry<T = unknown>(
-    url: string,
+    pathStr: string,
     config?: { params?: Record<string, string | number> },
     maxRetries = 2
-  ) {
+  ): Promise<{ data: T }> {
+    const urlObj = new URL(`${NH_API_BASE}${pathStr}`);
+    if (config?.params) {
+      for (const [k, v] of Object.entries(config.params)) {
+        urlObj.searchParams.set(k, String(v));
+      }
+    }
+    const fullUrl = urlObj.toString();
+    const operation = pathStr.startsWith('/galleries/') ? 'gallery' : 'search';
+
     let attempt = 0;
     while (true) {
-      await this.rateLimitWait();
       try {
-        return await this.client.get<T>(url, config);
+        const res = await this.httpClient.requestText(fullUrl, {
+          source: this.name,
+          operation,
+          method: 'GET',
+          headers: this.headers,
+          timeoutMs: this.timeoutMs,
+          limiterPolicy: { minDelayMs: this.minDelayMs },
+          coalesceKey: `nhentai:${fullUrl}`,
+        });
+        if (!res.ok) {
+          const err = new Error(`nhentai HTTP ${res.status}`) as Error & {
+            status: number;
+            response: { status: number; headers: Record<string, string> };
+          };
+          err.status = res.status;
+          err.response = { status: res.status, headers: res.headers };
+          throw err;
+        }
+        return { data: JSON.parse(res.text) as T };
       } catch (err) {
-        const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+        const httpErr = err as {
+          status?: number;
+          response?: { status?: number; headers?: Record<string, string> };
+        };
+        const status = httpErr?.status ?? httpErr?.response?.status;
         if (status === 429 && attempt < maxRetries) {
           attempt++;
-          const retryHeader = axios.isAxiosError(err)
-            ? Number(err.response?.headers?.['retry-after'])
-            : NaN;
+          const retryHeader = Number(httpErr?.response?.headers?.['retry-after']);
           const backoffMs =
             Number.isFinite(retryHeader) && retryHeader > 0
               ? Math.min(6000, retryHeader * 1000)

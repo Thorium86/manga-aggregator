@@ -12,7 +12,7 @@ import {
 import type { AcquisitionEngine, AcquiredPageImage } from '../modules/pipeline/AcquisitionEngine.ts';
 import type { MangaDotClient } from '../modules/publishers/MangaDotClient.ts';
 import type { PipelineChapterDraft } from '../modules/pipeline/types.ts';
-import { HostThrottleQueue } from '../modules/http/HostThrottleQueue.ts';
+import { AdaptiveHostLimiter } from '../modules/http/AdaptiveHostLimiter.ts';
 import { PersistentResponseCache } from '../modules/cache/PersistentResponseCache.ts';
 import { AliasBridgeStore } from '../modules/cache/AliasBridgeStore.ts';
 import { SynopsisTranslator } from '../modules/normalizers/SynopsisTranslator.ts';
@@ -128,23 +128,29 @@ describe('Speed Optimization & Concurrent Chapter Downloads', () => {
     );
   });
 
-  it('HostThrottleQueue enforces strict FIFO per-host pacing without blocking other hosts', async () => {
-    const queue = new HostThrottleQueue();
+  it('AdaptiveHostLimiter enforces strict per-host pacing without blocking other hosts', async () => {
+    const limiter = new AdaptiveHostLimiter();
     const startsA: number[] = [];
     const orderA: number[] = [];
 
     const tasksA = [1, 2, 3, 4].map((n) =>
-      queue.schedule('host-a.example', 30, async () => {
-        startsA.push(Date.now());
-        orderA.push(n);
-        return n;
-      })
+      limiter.execute(
+        'host-a.example',
+        async () => {
+          startsA.push(Date.now());
+          orderA.push(n);
+          return n;
+        },
+        { policy: { minDelayMs: 30, maxConcurrency: 1 } }
+      )
     );
 
     const hostBStart = Date.now();
-    const taskB = queue.schedule('host-b.example', 30, async () => {
-      return Date.now() - hostBStart;
-    });
+    const taskB = limiter.execute(
+      'host-b.example',
+      async () => Date.now() - hostBStart,
+      { policy: { minDelayMs: 30, maxConcurrency: 1 } }
+    );
 
     const [resultsA, hostBDelay] = await Promise.all([Promise.all(tasksA), taskB]);
     assert.deepEqual(resultsA, [1, 2, 3, 4]);

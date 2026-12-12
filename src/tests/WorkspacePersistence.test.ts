@@ -107,7 +107,10 @@ async function withPersistenceServer(
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
   const { createApiApp } = await import('../../server.ts');
-  const app = createApiApp({ workspaceStore: store });
+  const { HubDatabase } = await import('../modules/db/HubDatabase.ts');
+  const tmpDataDir = makeTempDir('mmh-persist-data-');
+  const hubDb = new HubDatabase(':memory:');
+  const app = createApiApp({ workspaceStore: store, dataDir: tmpDataDir, hubDb });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -120,6 +123,8 @@ async function withPersistenceServer(
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
+    hubDb.close();
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 }
 

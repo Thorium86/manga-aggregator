@@ -1,4 +1,3 @@
-import axios, { type AxiosInstance } from 'axios';
 import type {
   ArtistCatalogListing,
   ArtistSearchScope,
@@ -10,15 +9,15 @@ import type {
 } from '../../core/types.ts';
 import { decodeMangaUpdatesId } from './MangaUpdatesSourcer.ts';
 import {
-  sharedHostThrottleQueue,
-  sharedHttpAgent,
-  sharedHttpsAgent,
-} from '../http/HostThrottleQueue.ts';
+  sharedUnifiedHttpClient,
+  type UnifiedHttpClient,
+} from '../http/UnifiedHttpClient.ts';
 
 export interface MangaDexSourcerOptions {
   minDelayMs?: number;
   timeoutMs?: number;
   userAgent?: string;
+  httpClient?: UnifiedHttpClient;
 }
 
 interface MdRelationship {
@@ -142,25 +141,41 @@ export class MangaDexSourcer implements ISourcerModule {
   public name = 'mangadex';
   public priority = 5;
 
-  private client: AxiosInstance;
+  private httpClient: UnifiedHttpClient;
   private minDelayMs: number;
+  private timeoutMs: number;
+  private headers: Record<string, string>;
 
   constructor(options?: MangaDexSourcerOptions) {
     this.minDelayMs = options?.minDelayMs ?? 450;
-    this.client = axios.create({
-      baseURL: MD_API_BASE,
-      timeout: options?.timeoutMs ?? 12000,
-      httpAgent: sharedHttpAgent,
-      httpsAgent: sharedHttpsAgent,
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0',
-      },
-    });
+    this.timeoutMs = options?.timeoutMs ?? 12000;
+    this.httpClient = options?.httpClient ?? sharedUnifiedHttpClient;
+    this.headers = {
+      Accept: 'application/json',
+      'User-Agent': options?.userAgent ?? 'MangaMetadataHub/1.0',
+    };
   }
 
-  private rateLimitWait(): Promise<void> {
-    return sharedHostThrottleQueue.schedule('api.mangadex.org', this.minDelayMs, async () => {});
+  private async getJson<T = Record<string, unknown>>(
+    pathAndQuery: string,
+    operation: string
+  ): Promise<T> {
+    const url = `${MD_API_BASE}${pathAndQuery}`;
+    const res = await this.httpClient.requestText(url, {
+      source: this.name,
+      operation,
+      method: 'GET',
+      headers: this.headers,
+      timeoutMs: this.timeoutMs,
+      limiterPolicy: { minDelayMs: this.minDelayMs },
+      coalesceKey: `mangadex:${url}`,
+    });
+    if (!res.ok) {
+      const err = new Error(`MangaDex HTTP ${res.status}`) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    return JSON.parse(res.text) as T;
   }
 
   public canHandle(query: ParsedQuery): boolean {
@@ -232,11 +247,15 @@ export class MangaDexSourcer implements ISourcerModule {
     let confidence = 0.85;
 
     if (query.mangaDexId && UUID_REGEX.test(query.mangaDexId)) {
-      await this.rateLimitWait();
-      const res = await this.client.get(`/manga/${query.mangaDexId}`, {
-        params: { 'includes[]': ['author', 'artist', 'cover_art'] },
-      });
-      matched = (res.data?.data as MdMangaEntity) || null;
+      const params = new URLSearchParams();
+      params.append('includes[]', 'author');
+      params.append('includes[]', 'artist');
+      params.append('includes[]', 'cover_art');
+      const data = await this.getJson<{ data?: MdMangaEntity }>(
+        `/manga/${query.mangaDexId}?${params.toString()}`,
+        'resolve-id'
+      );
+      matched = data?.data || null;
       confidence = 1.0;
     } else {
       const searchTitle = query.cleanTitle.trim();
@@ -249,9 +268,11 @@ export class MangaDexSourcer implements ISourcerModule {
       params.append('includes[]', 'artist');
       params.append('includes[]', 'cover_art');
 
-      await this.rateLimitWait();
-      const res = await this.client.get(`/manga?${params.toString()}`);
-      const list: MdMangaEntity[] = Array.isArray(res.data?.data) ? res.data.data : [];
+      const data = await this.getJson<{ data?: MdMangaEntity[] }>(
+        `/manga?${params.toString()}`,
+        'search'
+      );
+      const list: MdMangaEntity[] = Array.isArray(data?.data) ? data.data : [];
       if (list.length === 0) return null;
 
       let bestScore = 0;
@@ -299,11 +320,11 @@ export class MangaDexSourcer implements ISourcerModule {
       feedParams.set('order[chapter]', 'asc');
       feedParams.append('includes[]', 'scanlation_group');
 
-      await this.rateLimitWait();
-      const feedRes = await this.client.get(`/manga/${matched.id}/feed?${feedParams.toString()}`);
-      const rawFeed: MdFeedChapterEntity[] = Array.isArray(feedRes.data?.data)
-        ? feedRes.data.data
-        : [];
+      const feedData = await this.getJson<{ data?: MdFeedChapterEntity[] }>(
+        `/manga/${matched.id}/feed?${feedParams.toString()}`,
+        'feed'
+      );
+      const rawFeed: MdFeedChapterEntity[] = Array.isArray(feedData?.data) ? feedData.data : [];
       externalChapters = MangaDexSourcer.deduplicateChapters(rawFeed);
     } catch {
       externalChapters = [];
@@ -452,11 +473,11 @@ export class MangaDexSourcer implements ISourcerModule {
       let authorName = trimmed;
 
       if (!authorId) {
-        await this.rateLimitWait();
-        const authRes = await this.client.get('/author', {
-          params: { name: trimmed, limit: 8 },
-        });
-        const authors = Array.isArray(authRes.data?.data) ? authRes.data.data : [];
+        const authParams = new URLSearchParams({ name: trimmed, limit: '8' });
+        const authData = await this.getJson<{
+          data?: Array<{ id?: string; attributes?: { name?: string } }>;
+        }>(`/author?${authParams.toString()}`, 'creator-lookup');
+        const authors = Array.isArray(authData?.data) ? authData.data : [];
         const queryNorm = normalizeCompare(trimmed);
         const aliasNorms = (options?.aliases ?? []).map(normalizeCompare).filter(Boolean);
 
@@ -495,18 +516,20 @@ export class MangaDexSourcer implements ISourcerModule {
         params.append('includes[]', 'artist');
         params.append('includes[]', 'cover_art');
 
-        await this.rateLimitWait();
-        return this.client.get(`/manga?${params.toString()}`);
+        return this.getJson<{ data?: MdMangaEntity[]; total?: number }>(
+          `/manga?${params.toString()}`,
+          'creator-works'
+        );
       };
 
-      let listRes = await fetchList('artists[]');
-      let list: MdMangaEntity[] = Array.isArray(listRes.data?.data) ? listRes.data.data : [];
-      let total = Number(listRes.data?.total ?? list.length);
+      let listData = await fetchList('artists[]');
+      let list: MdMangaEntity[] = Array.isArray(listData?.data) ? listData.data : [];
+      let total = Number(listData?.total ?? list.length);
 
       if (list.length === 0 && offset === 0) {
-        listRes = await fetchList('authors[]');
-        list = Array.isArray(listRes.data?.data) ? listRes.data.data : [];
-        total = Number(listRes.data?.total ?? list.length);
+        listData = await fetchList('authors[]');
+        list = Array.isArray(listData?.data) ? listData.data : [];
+        total = Number(listData?.total ?? list.length);
       }
 
       const items: ArtistCatalogListing[] = [];

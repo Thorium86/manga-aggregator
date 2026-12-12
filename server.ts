@@ -82,11 +82,18 @@ import type {
 import {
   closeSharedHubDatabase,
   getSharedHubDatabase,
+  HubDatabase,
 } from './src/modules/db/HubDatabase.ts';
 import { LocalSearchIndex } from './src/modules/db/LocalSearchIndex.ts';
 import { migrateLegacyJsonToSqlite } from './src/modules/db/legacyMigrator.ts';
 import { sharedAdaptiveHostLimiter } from './src/modules/http/AdaptiveHostLimiter.ts';
 import { sharedSingleFlight } from './src/modules/http/SingleFlight.ts';
+import {
+  assertSafeBindConfig,
+  createRequestSecurityMiddleware,
+  resolveBindHost,
+  type RequestSecurityOptions,
+} from './src/modules/http/requestSecurity.ts';
 import { sharedSourceRegistry } from './src/sources/registry.ts';
 import { getRecentParseIssues } from './src/sources/schemas.ts';
 import { buildSeedLabeledPairs, loadLabeledCorpusFile } from './src/eval/labels.ts';
@@ -130,14 +137,6 @@ const artistCatalogAggregator = new ArtistCatalogAggregator(
     enableTimingLogs: true,
   }
 );
-const hubDb = getSharedHubDatabase();
-const localSearchIndex = new LocalSearchIndex(hubDb);
-try {
-  migrateLegacyJsonToSqlite(hubDb);
-} catch (err) {
-  console.warn('Legacy JSON->SQLite migration skipped:', err instanceof Error ? err.message : err);
-}
-
 sharedSourceRegistry.registerSourcerModule(dlsiteSourcer, { minDelayMs: 800 });
 sharedSourceRegistry.registerSourcerModule(ehentaiSourcer, { minDelayMs: 1500 });
 sharedSourceRegistry.registerSourcerModule(mangaUpdatesSourcer, { minDelayMs: 500 });
@@ -146,7 +145,6 @@ sharedSourceRegistry.registerSourcerModule(mangaDexSourcer, { minDelayMs: 350 })
 
 const master = new MasterClient(parser);
 master.setSourceRegistry(sharedSourceRegistry);
-master.setTelemetryDb(hubDb);
 master.registerSourcer(dlsiteSourcer);
 master.registerSourcer(ehentaiSourcer);
 master.registerSourcer(mangaUpdatesSourcer);
@@ -228,6 +226,12 @@ function extractUploadTokenHeader(req: Request): string | undefined | null {
 export interface CreateApiAppOptions {
   batchResolver?: BatchResolverFn;
   workspaceStore?: WorkspacePersistenceStore;
+  /** Optional data directory override (used by tests and MMH_DATA_DIR to avoid writing to ./data). */
+  dataDir?: string;
+  /** Optional SQLite database handle override (defaults to in-dataDir or shared DB lazily). */
+  hubDb?: HubDatabase;
+  /** Optional Host/Origin/session-secret request security configuration. */
+  security?: RequestSecurityOptions;
 }
 
 export function createApiApp(options?: CreateApiAppOptions) {
@@ -235,7 +239,37 @@ export function createApiApp(options?: CreateApiAppOptions) {
   const activeBatchResolveManager = options?.batchResolver
     ? new BatchResolveManager(options.batchResolver)
     : batchResolveManager;
-  const workspaceStore = options?.workspaceStore ?? sharedWorkspaceStore;
+  const activeDataDir = options?.dataDir
+    ? path.resolve(options.dataDir)
+    : process.env.MMH_DATA_DIR?.trim()
+      ? path.resolve(process.env.MMH_DATA_DIR.trim())
+      : undefined;
+  const workspaceStore =
+    options?.workspaceStore ??
+    (activeDataDir
+      ? new WorkspacePersistenceStore(path.join(activeDataDir, 'workspace'))
+      : sharedWorkspaceStore);
+
+  let scopedHubDb: HubDatabase | null = options?.hubDb ?? null;
+  let scopedSearchIndex: LocalSearchIndex | null = scopedHubDb
+    ? new LocalSearchIndex(scopedHubDb)
+    : null;
+  const getActiveHubDb = (): HubDatabase => {
+    if (!scopedHubDb) {
+      scopedHubDb = activeDataDir
+        ? new HubDatabase(path.join(activeDataDir, 'hub.db'))
+        : getSharedHubDatabase();
+    }
+    return scopedHubDb;
+  };
+  const getActiveSearchIndex = (): LocalSearchIndex => {
+    if (!scopedSearchIndex) {
+      scopedSearchIndex = new LocalSearchIndex(getActiveHubDb());
+    }
+    return scopedSearchIndex;
+  };
+
+  app.use(createRequestSecurityMiddleware(options?.security));
 
   // Per-route JSON parsers: never mount a global 256kb express.json() ahead of 15mb routes
   const jsonSmall = express.json({ limit: '256kb' });
@@ -686,7 +720,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
   // Shared curation registry persisted outside .cache/ (data/catalog-curation.json)
   // Shared across artist and circle queries and survives clearing .cache/
   app.get('/api/curation', (_req: Request, res: Response) => {
-    const overrides = loadArtistOverrides('global', 'artist');
+    const overrides = loadArtistOverrides('global', 'artist', activeDataDir);
     res.json({ ok: true, overrides });
   });
 
@@ -703,7 +737,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
       typeof req.body?.artist === 'string' && req.body.artist.trim() ? req.body.artist.trim() : 'global',
       req.body?.scope === 'circle' ? 'circle' : 'artist',
       raw as ChapterGroupingOverrides,
-      undefined,
+      activeDataDir,
       scopedEntryIds
     );
     res.json({ ok: true, overrides: saved });
@@ -713,8 +747,8 @@ export function createApiApp(options?: CreateApiAppOptions) {
   // saved classification rules + persisted artist queue + rolling backups)
   app.get('/api/curation/state', (_req: Request, res: Response) => {
     try {
-      const registry = loadFullCurationRegistry();
-      const backups = listCurationBackups();
+      const registry = loadFullCurationRegistry(activeDataDir);
+      const backups = listCurationBackups(activeDataDir);
       res.json({ ok: true, overrides: registry, registry, backups });
     } catch (err) {
       res.status(500).json({
@@ -773,8 +807,8 @@ export function createApiApp(options?: CreateApiAppOptions) {
             }
           : undefined;
 
-      const registry = saveFullCurationPatch(patch, { contributor });
-      const backups = listCurationBackups();
+      const registry = saveFullCurationPatch(patch, { baseDir: activeDataDir, contributor });
+      const backups = listCurationBackups(activeDataDir);
       res.json({ ok: true, registry, backups });
     } catch (err) {
       res.status(500).json({
@@ -785,7 +819,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
   });
 
   app.get('/api/curation/backups', (_req: Request, res: Response) => {
-    res.json({ ok: true, backups: listCurationBackups() });
+    res.json({ ok: true, backups: listCurationBackups(activeDataDir) });
   });
 
   app.post('/api/curation/backups/restore', jsonSmall, (req: Request, res: Response) => {
@@ -795,8 +829,8 @@ export function createApiApp(options?: CreateApiAppOptions) {
       return;
     }
     try {
-      const registry = restoreCurationBackup(filename);
-      const backups = listCurationBackups();
+      const registry = restoreCurationBackup(filename, activeDataDir);
+      const backups = listCurationBackups(activeDataDir);
       res.json({ ok: true, registry, backups });
     } catch (err) {
       res.status(400).json({
@@ -1113,7 +1147,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
       res.status(400).json({ ok: false, error: 'Provide an artist name (1-120 chars).' });
       return;
     }
-    const overrides = loadArtistOverrides(artist, scope);
+    const overrides = loadArtistOverrides(artist, scope, activeDataDir);
     res.json({ ok: true, artist, scope, overrides });
   });
 
@@ -1144,7 +1178,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
         ? { borderlineDecisions: raw.borderlineDecisions }
         : {}),
     };
-    const saved = saveArtistOverrides(artist, scope, overrides, undefined, scopedEntryIds);
+    const saved = saveArtistOverrides(artist, scope, overrides, activeDataDir, scopedEntryIds);
     res.json({ ok: true, artist, scope, overrides: saved });
   });
 
@@ -3016,6 +3050,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
         : buildSeedLabeledPairs();
     const evalReport = evaluateLinkerCorpus(evalPairs);
 
+    const activeDb = getActiveHubDb();
     res.json({
       ok: true,
       generatedAt: new Date().toISOString(),
@@ -3023,9 +3058,9 @@ export function createApiApp(options?: CreateApiAppOptions) {
       sources: sharedSourceRegistry.getHealthReports(),
       cache: sharedResponseCache.getStats(),
       singleFlight: sharedSingleFlight.getStats(),
-      database: hubDb.getStats(),
+      database: activeDb.getStats(),
       recentParseIssues: getRecentParseIssues(25),
-      unmappedTags: hubDb.listTopUnmappedTags(25),
+      unmappedTags: activeDb.listTopUnmappedTags(25),
       linkerEval: {
         totalPairs: evalReport.pairwise.total,
         precision: evalReport.pairwise.precision,
@@ -3075,8 +3110,9 @@ export function createApiApp(options?: CreateApiAppOptions) {
 
   app.post('/api/system/db/backup', jsonSmall, (_req: Request, res: Response) => {
     try {
-      const backupPath = hubDb.createRollingBackup();
-      const integrity = hubDb.checkIntegrity();
+      const activeDb = getActiveHubDb();
+      const backupPath = activeDb.createRollingBackup();
+      const integrity = activeDb.checkIntegrity();
       res.json({
         ok: true,
         backupCreated: Boolean(backupPath),
@@ -3092,18 +3128,19 @@ export function createApiApp(options?: CreateApiAppOptions) {
   });
 
   app.get('/api/search/local', (req: Request, res: Response) => {
+    const searchIndex = getActiveSearchIndex();
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const rawLimit = Number(req.query.limit ?? 30);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 30;
     if (!q) {
-      res.json({ ok: true, query: '', totalIndexed: localSearchIndex.countIndexed(), hits: [] });
+      res.json({ ok: true, query: '', totalIndexed: searchIndex.countIndexed(), hits: [] });
       return;
     }
-    const hits = localSearchIndex.search(q, limit);
+    const hits = searchIndex.search(q, limit);
     res.json({
       ok: true,
       query: q,
-      totalIndexed: localSearchIndex.countIndexed(),
+      totalIndexed: searchIndex.countIndexed(),
       hits,
     });
   });
@@ -3137,7 +3174,29 @@ export function createApiApp(options?: CreateApiAppOptions) {
 }
 
 async function startServer() {
-  const app = createApiApp();
+  const parsedPort = Number(process.env.PORT);
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
+  const host = resolveBindHost();
+  const bindSecurity = assertSafeBindConfig(host);
+
+  const resolvedDataDir = process.env.MMH_DATA_DIR?.trim()
+    ? path.resolve(process.env.MMH_DATA_DIR.trim())
+    : undefined;
+  const hubDb = getSharedHubDatabase();
+  master.setTelemetryDb(hubDb);
+  try {
+    migrateLegacyJsonToSqlite(hubDb, resolvedDataDir ? { dataDir: resolvedDataDir } : undefined);
+  } catch (err) {
+    console.warn('Legacy JSON->SQLite migration skipped:', err instanceof Error ? err.message : err);
+  }
+
+  const app = createApiApp({
+    dataDir: resolvedDataDir,
+    hubDb,
+    security: {
+      sessionSecret: bindSecurity.sessionSecret,
+    },
+  });
   const httpServer = http.createServer(app);
   const isProd =
     process.env.NODE_ENV === 'production' ||
@@ -3253,10 +3312,6 @@ async function startServer() {
     });
   }
 
-  const parsedPort = Number(process.env.PORT);
-  const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
-  const host = process.env.HOST?.trim() || '0.0.0.0';
-
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       console.error(
@@ -3313,9 +3368,15 @@ async function startServer() {
 
     console.log(`Manga Metadata Hub running in ${modeLabel}`);
     console.log(`  Local URL:  http://${displayHost}:${port}`);
-    if (host === '0.0.0.0') {
-      console.log(`  Bound to:   http://0.0.0.0:${port}`);
-    }
+    console.log(
+      `  Bind:       ${host}:${port} (${
+        bindSecurity.sessionSecret
+          ? 'session-secret protected'
+          : bindSecurity.isLoopback
+            ? 'loopback-only'
+            : 'managed Cloud Run ingress'
+      })`
+    );
     console.log(
       `  MangaDot:   ${
         mdStatus.configured
