@@ -49,6 +49,11 @@ import {
 import type { LocalCoverState } from '../../components/MangaDotUploadWorkbench';
 import { useWorkbench } from '../../state/WorkbenchContext';
 import {
+  deletePersistedDraft,
+  loadPersistedDraft,
+  savePersistedDraft,
+} from '../../state/persistenceClient';
+import {
   Badge,
   Button,
   ConfirmDialog,
@@ -78,6 +83,7 @@ interface PersistedComposeState {
   metadataOnly: boolean;
   chapters: PipelineChapterDraft[];
   resolveInput: string;
+  updatedAt?: string;
 }
 
 function loadDraftFromStorage(draftKey: string): PersistedComposeState | null {
@@ -93,6 +99,7 @@ function loadDraftFromStorage(draftKey: string): PersistedComposeState | null {
       metadataOnly: Boolean(parsed.metadataOnly),
       chapters: Array.isArray(parsed.chapters) ? parsed.chapters : [],
       resolveInput: parsed.resolveInput ?? '',
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
     };
   } catch {
     return null;
@@ -170,9 +177,42 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const descInputRef = useRef<HTMLTextAreaElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const [remoteHydrated, setRemoteHydrated] = useState(Boolean(saved) || Boolean(initialMetadata));
+  const remoteSaveTimerRef = useRef<number | null>(null);
 
-  // Persist draft per-key & keep SidePanel Drafts index updated
+  // Hydrate draft from IndexedDB / server workspace store on mount if missing locally or newer on server
   useEffect(() => {
+    let cancelled = false;
+    void loadPersistedDraft<Record<string, unknown>>(draftKey)
+      .then((remoteRaw) => {
+        if (cancelled) return;
+        const remote = remoteRaw as Partial<PersistedComposeState> | null;
+        if (remote && typeof remote === 'object' && remote.draft) {
+          const localTs = saved?.updatedAt ? Date.parse(saved.updatedAt) || 0 : 0;
+          const remoteTs = typeof remote.updatedAt === 'string' ? Date.parse(remote.updatedAt) || 0 : 0;
+          if (!saved || (!initialMetadata && remoteTs > localTs)) {
+            setDraft(remote.draft);
+            setTargetMode(remote.targetMode === 'existing-id' ? 'existing-id' : 'create-new');
+            setExistingMangaId(typeof remote.existingMangaId === 'string' ? remote.existingMangaId : '');
+            setMetadataOnly(Boolean(remote.metadataOnly));
+            setChapters(Array.isArray(remote.chapters) ? remote.chapters : []);
+            setResolveInput(typeof remote.resolveInput === 'string' ? remote.resolveInput : '');
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRemoteHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
+
+  // Persist draft per-key (localStorage + IndexedDB + server store) & keep SidePanel Drafts index updated
+  useEffect(() => {
+    if (!remoteHydrated) return;
+    const now = new Date().toISOString();
     const payload: PersistedComposeState = {
       draft,
       targetMode,
@@ -180,6 +220,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       metadataOnly,
       chapters,
       resolveInput,
+      updatedAt: now,
     };
     try {
       localStorage.setItem(draftKey, JSON.stringify(payload));
@@ -193,14 +234,30 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
       title: label,
       chapterCount: chapters.length,
       metadataOnly,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     });
+
+    if (remoteSaveTimerRef.current !== null) {
+      window.clearTimeout(remoteSaveTimerRef.current);
+    }
+    remoteSaveTimerRef.current = window.setTimeout(() => {
+      remoteSaveTimerRef.current = null;
+      void savePersistedDraft(draftKey, payload as unknown as Record<string, unknown>);
+    }, 450);
+
+    return () => {
+      if (remoteSaveTimerRef.current !== null) {
+        window.clearTimeout(remoteSaveTimerRef.current);
+        remoteSaveTimerRef.current = null;
+      }
+    };
   }, [
     chapters,
     draft,
     draftKey,
     existingMangaId,
     metadataOnly,
+    remoteHydrated,
     resolveInput,
     tabId,
     targetMode,
@@ -584,6 +641,7 @@ export const ComposeTab: React.FC<ComposeTabProps> = ({
     } catch {
       // ignore
     }
+    void deletePersistedDraft(draftKey);
     removeDraftDescriptor(draftKey);
     setDraft(createBlankMangaDotDraft());
     setChapters([]);

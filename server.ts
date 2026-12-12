@@ -50,6 +50,10 @@ import {
 } from './src/modules/pipeline/CatalogBatchManager.ts';
 import { sharedAliasBridgeStore } from './src/modules/cache/AliasBridgeStore.ts';
 import { sharedResponseCache } from './src/modules/cache/PersistentResponseCache.ts';
+import {
+  sharedWorkspaceStore,
+  WorkspacePersistenceStore,
+} from './src/modules/cache/WorkspacePersistenceStore.ts';
 import { ALL_METADATA_SOURCES } from './src/modules/pipeline/SelectiveRegenerator.ts';
 import {
   listCurationBackups,
@@ -195,6 +199,7 @@ function extractUploadTokenHeader(req: Request): string | undefined | null {
 
 export interface CreateApiAppOptions {
   batchResolver?: BatchResolverFn;
+  workspaceStore?: WorkspacePersistenceStore;
 }
 
 export function createApiApp(options?: CreateApiAppOptions) {
@@ -202,6 +207,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
   const activeBatchResolveManager = options?.batchResolver
     ? new BatchResolveManager(options.batchResolver)
     : batchResolveManager;
+  const workspaceStore = options?.workspaceStore ?? sharedWorkspaceStore;
 
   // Per-route JSON parsers: never mount a global 256kb express.json() ahead of 15mb routes
   const jsonSmall = express.json({ limit: '256kb' });
@@ -681,7 +687,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
     try {
       const registry = loadFullCurationRegistry();
       const backups = listCurationBackups();
-      res.json({ ok: true, registry, backups });
+      res.json({ ok: true, overrides: registry, registry, backups });
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -768,6 +774,305 @@ export function createApiApp(options?: CreateApiAppOptions) {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to restore backup.',
+      });
+    }
+  });
+
+  // ---- Durable Full-App Workspace Persistence (data/workspace/) ----
+  // Stores settings, layout, tabs, histories, saved artist scrapes, hydrated metadata,
+  // chapter edits/splits, compose drafts, and resolve outputs. Never persists upload tokens.
+  app.get('/api/workspace/state', (_req: Request, res: Response) => {
+    try {
+      const state = workspaceStore.loadWorkbenchState();
+      res.json({ ok: true, state });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load workspace state.',
+      });
+    }
+  });
+
+  app.put('/api/workspace/state', jsonLarge, (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const patch: Record<string, unknown> = {};
+      if (body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)) {
+        patch.settings = body.settings;
+      }
+      if (body.layout && typeof body.layout === 'object' && !Array.isArray(body.layout)) {
+        patch.layout = body.layout;
+      }
+      if (Array.isArray(body.tabs)) {
+        patch.tabs = body.tabs.slice(0, 30);
+      }
+      if (typeof body.activeTabId === 'string') {
+        patch.activeTabId = body.activeTabId.slice(0, 120);
+      }
+      if (Array.isArray(body.lookupHistory)) {
+        patch.lookupHistory = body.lookupHistory.slice(0, 30);
+      }
+      if (Array.isArray(body.artistHistory)) {
+        patch.artistHistory = body.artistHistory.slice(0, 50);
+      }
+      if (Array.isArray(body.draftsIndex)) {
+        patch.draftsIndex = body.draftsIndex.slice(0, 50);
+      }
+      if (
+        body.uploadRecords &&
+        typeof body.uploadRecords === 'object' &&
+        !Array.isArray(body.uploadRecords)
+      ) {
+        patch.uploadRecords = body.uploadRecords;
+      }
+      if (Array.isArray(body.excludedKeys)) {
+        patch.excludedKeys = body.excludedKeys
+          .filter((k): k is string => typeof k === 'string' && k.length <= 200)
+          .slice(0, 5000);
+      }
+
+      const state = workspaceStore.saveWorkbenchPatch(patch);
+      res.json({ ok: true, state });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save workspace state.',
+      });
+    }
+  });
+
+  app.get('/api/workspace/stats', (_req: Request, res: Response) => {
+    try {
+      const stats = workspaceStore.getStats();
+      const catalogs = workspaceStore.listSavedCatalogs();
+      res.json({ ok: true, stats, catalogs });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load workspace stats.',
+      });
+    }
+  });
+
+  app.get('/api/workspace/catalogs', (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, catalogs: workspaceStore.listSavedCatalogs() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to list saved catalogs.',
+      });
+    }
+  });
+
+  app.get('/api/workspace/catalog', (req: Request, res: Response) => {
+    const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+    const scope: ArtistSearchScope = req.query.scope === 'circle' ? 'circle' : 'artist';
+    if (!query || query.length > 200) {
+      res.status(400).json({ ok: false, error: 'Valid query parameter is required.' });
+      return;
+    }
+    try {
+      const workspace = workspaceStore.loadArtistWorkspace(query, scope);
+      if (!workspace) {
+        res.json({ ok: true, found: false, workspace: null });
+        return;
+      }
+      res.json({ ok: true, found: true, workspace });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load saved artist workspace.',
+      });
+    }
+  });
+
+  app.put('/api/workspace/catalog', jsonLarge, (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const scope: ArtistSearchScope = body.scope === 'circle' ? 'circle' : 'artist';
+    if (!query || query.length > 200) {
+      res.status(400).json({ ok: false, error: 'Valid artist or circle query is required.' });
+      return;
+    }
+    try {
+      const saved = workspaceStore.saveArtistWorkspace({
+        query,
+        scope,
+        catalog:
+          body.catalog && typeof body.catalog === 'object'
+            ? (body.catalog as Parameters<WorkspacePersistenceStore['saveArtistWorkspace']>[0]['catalog'])
+            : undefined,
+        resolvedCache:
+          body.resolvedCache && typeof body.resolvedCache === 'object' && !Array.isArray(body.resolvedCache)
+            ? (body.resolvedCache as Record<string, import('./src/core/types.ts').CanonicalMetadata>)
+            : undefined,
+        sessionEdits:
+          body.sessionEdits && typeof body.sessionEdits === 'object' && !Array.isArray(body.sessionEdits)
+            ? (body.sessionEdits as Record<string, unknown>)
+            : undefined,
+        replaceCatalog: Boolean(body.replaceCatalog),
+        savedAt: typeof body.savedAt === 'string' ? body.savedAt : undefined,
+      });
+      res.json({
+        ok: true,
+        key: saved.key,
+        savedAt: saved.savedAt,
+        updatedAt: saved.updatedAt,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save artist workspace.',
+      });
+    }
+  });
+
+  app.delete('/api/workspace/catalog', (req: Request, res: Response) => {
+    const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+    const scope: ArtistSearchScope = req.query.scope === 'circle' ? 'circle' : 'artist';
+    if (!query || query.length > 200) {
+      res.status(400).json({ ok: false, error: 'Valid query parameter is required.' });
+      return;
+    }
+    try {
+      const deleted = workspaceStore.deleteArtistWorkspace(query, scope);
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to delete saved catalog.',
+      });
+    }
+  });
+
+  app.delete('/api/workspace/catalogs', (_req: Request, res: Response) => {
+    try {
+      const removedCount = workspaceStore.clearAllArtistWorkspaces();
+      res.json({ ok: true, removedCount });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to clear saved catalogs.',
+      });
+    }
+  });
+
+  app.get('/api/workspace/draft', (req: Request, res: Response) => {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (!key || key.length > 200) {
+      res.status(400).json({ ok: false, error: 'Valid draft key is required.' });
+      return;
+    }
+    try {
+      const record = workspaceStore.loadDraft(key);
+      res.json({ ok: true, found: Boolean(record), record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load draft.',
+      });
+    }
+  });
+
+  app.put('/api/workspace/draft', jsonLarge, (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const key = typeof body.draftKey === 'string' ? body.draftKey.trim() : '';
+    const payload =
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? (body.payload as Record<string, unknown>)
+        : null;
+    if (!key || key.length > 200 || !payload) {
+      res.status(400).json({ ok: false, error: 'draftKey and payload object are required.' });
+      return;
+    }
+    try {
+      const record = workspaceStore.saveDraft(key, payload);
+      res.json({ ok: true, updatedAt: record.updatedAt });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save draft.',
+      });
+    }
+  });
+
+  app.delete('/api/workspace/draft', (req: Request, res: Response) => {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (!key || key.length > 200) {
+      res.status(400).json({ ok: false, error: 'Valid draft key is required.' });
+      return;
+    }
+    try {
+      const deleted = workspaceStore.deleteDraft(key);
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to delete draft.',
+      });
+    }
+  });
+
+  app.get('/api/workspace/resolve', (req: Request, res: Response) => {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (!key || key.length > 500) {
+      res.status(400).json({ ok: false, error: 'Valid resolve key is required.' });
+      return;
+    }
+    try {
+      const record = workspaceStore.loadResolveRecord(key);
+      res.json({ ok: true, found: Boolean(record), record });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load resolve record.',
+      });
+    }
+  });
+
+  app.put('/api/workspace/resolve', jsonLarge, (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const key = typeof body.key === 'string' ? body.key.trim() : '';
+    const payload =
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? (body.payload as Record<string, unknown>)
+        : null;
+    if (!key || key.length > 500 || !payload) {
+      res.status(400).json({ ok: false, error: 'key and payload object are required.' });
+      return;
+    }
+    try {
+      const record = workspaceStore.saveResolveRecord(key, payload);
+      res.json({ ok: true, updatedAt: record.updatedAt });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save resolve record.',
+      });
+    }
+  });
+
+  app.delete('/api/workspace/resolves', (_req: Request, res: Response) => {
+    try {
+      const removedCount = workspaceStore.clearAllResolveRecords();
+      res.json({ ok: true, removedCount });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to clear resolve records.',
       });
     }
   });
@@ -2711,10 +3016,21 @@ async function startServer() {
 
   if (!serveStaticDist) {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
+        watch: disableHmr
+          ? null
+          : {
+              ignored: [
+                '**/data/**',
+                '**/.cache/**',
+                '**/dist/**',
+                '**/*.tmp.*',
+              ],
+            },
       },
       appType: 'spa',
     });

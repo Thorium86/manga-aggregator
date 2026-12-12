@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Code2,
   Database,
@@ -8,6 +8,7 @@ import {
   Layers,
   Loader2,
   Play,
+  RefreshCw,
   Search,
   Send,
   Square,
@@ -22,6 +23,10 @@ import {
 } from '../../types/api';
 import { MetadataSourcesPanel } from '../../components/MetadataSourcesPanel';
 import { useWorkbench } from '../../state/WorkbenchContext';
+import {
+  loadPersistedResolve,
+  savePersistedResolve,
+} from '../../state/persistenceClient';
 import {
   Badge,
   Button,
@@ -49,12 +54,39 @@ const SAMPLE_INPUTS = [
 
 type SingleSubTab = 'overview' | 'tokens' | 'json' | 'mihon' | 'sources';
 
+interface PersistedResolveState {
+  mode: 'single' | 'bulk';
+  input: string;
+  subTab: SingleSubTab;
+  result: ResolveResponse | null;
+  bulkText: string;
+  bulkOp: 'parse' | 'resolve';
+  bulkParseItems: BatchParseItem[];
+  bulkJob: BatchResolveJobState | null;
+  savedAt?: string;
+}
+
+function formatResolveSavedAge(iso: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
 export const ResolveTab: React.FC<ResolveTabProps> = ({
   tabId,
   initialInput = '',
   initialMode = 'single',
 }) => {
   const {
+    lookupHistory,
     recordLookupEntry,
     updateTab,
     openComposeTab,
@@ -67,7 +99,9 @@ export const ResolveTab: React.FC<ResolveTabProps> = ({
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ResolveResponse | null>(null);
+  const [savedAt, setSavedAt] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<SingleSubTab>('overview');
+  const [hydrated, setHydrated] = useState(false);
 
   // Bulk state
   const [bulkText, setBulkText] = useState('');
@@ -77,9 +111,29 @@ export const ResolveTab: React.FC<ResolveTabProps> = ({
   const [bulkJob, setBulkJob] = useState<BatchResolveJobState | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
 
-  const runSingleResolve = async (targetInput: string) => {
+  const saveTimerRef = useRef<number | null>(null);
+
+  const runSingleResolve = async (targetInput: string, forceRefresh = false) => {
     const clean = targetInput.trim();
     if (!clean) return;
+
+    if (!forceRefresh) {
+      const savedByInput = await loadPersistedResolve<Record<string, unknown>>(
+        `input:${clean.toLowerCase()}`
+      );
+      const cached = savedByInput as Partial<PersistedResolveState> | null;
+      if (cached?.result?.metadata) {
+        setResult(cached.result);
+        setSavedAt(typeof cached.savedAt === 'string' ? cached.savedAt : null);
+        setError(null);
+        updateTab(tabId, {
+          title: clean.slice(0, 28),
+          params: { rawInput: clean, resolveMode: 'single' },
+        });
+        return;
+      }
+    }
+
     setResolving(true);
     setError(null);
     updateTab(tabId, {
@@ -96,8 +150,21 @@ export const ResolveTab: React.FC<ResolveTabProps> = ({
       if (!res.ok || !data.metadata) {
         throw new Error(data.error || `Resolve failed (HTTP ${res.status})`);
       }
+      const now = new Date().toISOString();
       setResult(data);
+      setSavedAt(now);
       recordLookupEntry(clean, data);
+      void savePersistedResolve(`input:${clean.toLowerCase()}`, {
+        mode: 'single',
+        input: clean,
+        subTab,
+        result: data,
+        bulkText: '',
+        bulkOp: 'parse',
+        bulkParseItems: [],
+        bulkJob: null,
+        savedAt: now,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to resolve input.');
     } finally {
@@ -105,12 +172,129 @@ export const ResolveTab: React.FC<ResolveTabProps> = ({
     }
   };
 
+  // Restore saved Resolve tab state or cached lookup on mount without triggering a live re-scrape
   useEffect(() => {
-    if (initialInput.trim() && initialMode === 'single') {
-      void runSingleResolve(initialInput);
-    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const byTab = (await loadPersistedResolve<Record<string, unknown>>(
+          `tab:${tabId}`
+        )) as Partial<PersistedResolveState> | null;
+        if (cancelled) return;
+
+        if (byTab && typeof byTab === 'object') {
+          if (byTab.mode === 'single' || byTab.mode === 'bulk') setMode(byTab.mode);
+          if (typeof byTab.input === 'string' && byTab.input.trim()) setInput(byTab.input);
+          if (
+            byTab.subTab === 'overview' ||
+            byTab.subTab === 'tokens' ||
+            byTab.subTab === 'json' ||
+            byTab.subTab === 'mihon' ||
+            byTab.subTab === 'sources'
+          ) {
+            setSubTab(byTab.subTab);
+          }
+          if (byTab.result && byTab.result.metadata) {
+            setResult(byTab.result);
+            setSavedAt(typeof byTab.savedAt === 'string' ? byTab.savedAt : null);
+          }
+          if (typeof byTab.bulkText === 'string') setBulkText(byTab.bulkText);
+          if (byTab.bulkOp === 'parse' || byTab.bulkOp === 'resolve') setBulkOp(byTab.bulkOp);
+          if (Array.isArray(byTab.bulkParseItems)) setBulkParseItems(byTab.bulkParseItems);
+          if (byTab.bulkJob && typeof byTab.bulkJob === 'object') setBulkJob(byTab.bulkJob);
+          setHydrated(true);
+          return;
+        }
+
+        const cleanInitial = initialInput.trim();
+        if (cleanInitial && initialMode === 'single') {
+          const byInput = (await loadPersistedResolve<Record<string, unknown>>(
+            `input:${cleanInitial.toLowerCase()}`
+          )) as Partial<PersistedResolveState> | null;
+          if (cancelled) return;
+          if (byInput?.result?.metadata) {
+            setResult(byInput.result);
+            setSavedAt(typeof byInput.savedAt === 'string' ? byInput.savedAt : null);
+            setHydrated(true);
+            return;
+          }
+
+          const historyMatch = lookupHistory.find(
+            (h) => h.rawInput.trim().toLowerCase() === cleanInitial.toLowerCase()
+          );
+          if (historyMatch?.metadata) {
+            setResult({
+              metadata: historyMatch.metadata,
+              durationMs: historyMatch.durationMs,
+            });
+            setSavedAt(historyMatch.timestamp);
+            setHydrated(true);
+            return;
+          }
+
+          setHydrated(true);
+          void runSingleResolve(cleanInitial, true);
+          return;
+        }
+        setHydrated(true);
+      } catch {
+        if (!cancelled) setHydrated(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Debounced persistence of this Resolve tab's state & results
+  useEffect(() => {
+    if (!hydrated) return;
+    if (!result && !bulkText.trim() && bulkParseItems.length === 0 && !bulkJob && !input.trim()) {
+      return;
+    }
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      const payload: PersistedResolveState = {
+        mode,
+        input,
+        subTab,
+        result,
+        bulkText,
+        bulkOp,
+        bulkParseItems,
+        bulkJob: bulkJob && bulkJob.status !== 'running' ? bulkJob : null,
+        savedAt: savedAt ?? new Date().toISOString(),
+      };
+      void savePersistedResolve(
+        `tab:${tabId}`,
+        payload as unknown as Record<string, unknown>
+      );
+    }, 500);
+
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [
+    bulkJob,
+    bulkOp,
+    bulkParseItems,
+    bulkText,
+    hydrated,
+    input,
+    mode,
+    result,
+    savedAt,
+    subTab,
+    tabId,
+  ]);
 
   // Poll bulk resolve job
   useEffect(() => {
@@ -291,6 +475,24 @@ export const ResolveTab: React.FC<ResolveTabProps> = ({
                 <Play className="w-3.5 h-3.5" />
                 <span>Resolve</span>
               </Button>
+              {meta && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={resolving || !input.trim()}
+                  onClick={() => void runSingleResolve(input, true)}
+                  title="Re-fetch fresh metadata from live sourcers"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${resolving ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </Button>
+              )}
+              {meta && savedAt && (
+                <span className="text-[11px] text-fg-faint font-mono tabular-nums whitespace-nowrap hidden xl:inline">
+                  Saved {formatResolveSavedAge(savedAt)}
+                </span>
+              )}
             </form>
           )}
         </div>

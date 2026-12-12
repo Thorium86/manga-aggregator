@@ -153,8 +153,8 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
   return (
     <div className="min-w-0 rounded-lg border border-line bg-inset overflow-hidden flex flex-col">
       {/* Series Header */}
-      <div className="px-2.5 py-2 border-b border-line bg-white/80 bg-inset flex items-start gap-2.5">
-        <div className="w-9 h-12 rounded overflow-hidden bg-slate-200 bg-raised shrink-0 flex items-center justify-center">
+      <div className="px-2.5 py-2 border-b border-line bg-raised flex items-start gap-2.5">
+        <div className="w-9 h-12 rounded overflow-hidden bg-inset border border-line shrink-0 flex items-center justify-center">
           {coverUrl ? (
             <img
               src={coverUrl}
@@ -164,7 +164,7 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
               className="w-full h-full object-cover"
             />
           ) : (
-            <ImageIcon className="w-4 h-4 text-slate-400 dark:text-slate-600" />
+            <ImageIcon className="w-4 h-4 text-fg-faint" />
           )}
         </div>
         <div className="min-w-0 flex-1">
@@ -174,12 +174,12 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
               {title}
             </span>
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-fg-faint font-mono tabular-nums">
             <span>
               {chapters.length} chapter{chapters.length === 1 ? '' : 's'}
             </span>
             {sources.map((src) => (
-              <span key={src} className="font-sans font-medium text-slate-600 dark:text-slate-300">
+              <span key={src} className="font-sans font-medium text-fg-muted">
                 · {SOURCE_LABELS[src] ?? src}
               </span>
             ))}
@@ -188,9 +188,9 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
       </div>
 
       {/* Chapters Under Series */}
-      <div className="divide-y divide-slate-200/70 divide-line/80 max-h-[220px] overflow-y-auto">
+      <div className="divide-y divide-line max-h-[220px] overflow-y-auto">
         {chapters.length === 0 ? (
-          <div className="px-2.5 py-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+          <div className="px-2.5 py-2 text-[11px] text-fg-faint font-mono">
             {fallbackEntryId}
           </div>
         ) : (
@@ -207,14 +207,12 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
               <div
                 key={ch.entryId}
                 className={`px-2.5 py-2 space-y-1.5 text-[11px] ${
-                  isMatched
-                    ? 'bg-amber-50/70 dark:bg-amber-950/20'
-                    : 'bg-transparent'
+                  isMatched ? 'bg-warn-bg/50' : 'bg-transparent'
                 }`}
               >
                 <div className="flex items-start gap-2">
                   {/* Chapter cover art / first page thumbnail */}
-                  <div className="w-7 h-10 rounded overflow-hidden bg-slate-200 bg-raised shrink-0 flex items-center justify-center border border-line">
+                  <div className="w-7 h-10 rounded overflow-hidden bg-raised shrink-0 flex items-center justify-center border border-line">
                     {ch.entry.coverUrl ? (
                       <img
                         src={ch.entry.coverUrl}
@@ -224,13 +222,13 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
                         className="w-full h-full object-cover"
                       />
                     ) : (
-                      <ImageIcon className="w-3 h-3 text-slate-400 dark:text-slate-600" />
+                      <ImageIcon className="w-3 h-3 text-fg-faint" />
                     )}
                   </div>
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 tabular-nums">
+                      <span className="font-mono text-[10px] font-semibold text-fg-muted shrink-0 tabular-nums">
                         Ch. {chLabel}
                       </span>
                       <span
@@ -246,7 +244,7 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-faint font-mono tabular-nums mt-0.5">
                       {ch.entry.languages.length > 0 && (
                         <span>{ch.entry.languages.slice(0, 3).join('/')}</span>
                       )}
@@ -262,7 +260,7 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
                       type="button"
                       onClick={() => onMoveChapter(ch.entryId, series.id, oppositeSeries.id)}
                       title={`Move "${ch.entry.displayTitle}" to "${oppositeSeries.baseTitle}"`}
-                      className="h-6 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-[10px] font-medium text-slate-700 dark:text-slate-200 hover:border-accent hover:text-accent transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                      className="h-6 px-2 inline-flex items-center gap-1 rounded border border-line bg-panel text-[10px] font-medium text-fg hover:border-accent hover:text-accent hover:bg-hover transition-colors cursor-pointer shrink-0 whitespace-nowrap"
                     >
                       {side === 'left' ? (
                         <>
@@ -291,7 +289,7 @@ const SeriesColumn: React.FC<SeriesColumnProps> = ({
                         title={lnk.url}
                         className="inline-flex items-center gap-1 text-[10px] font-mono text-accent hover:underline break-all max-w-full"
                       >
-                        <span className="font-sans font-semibold text-slate-600 dark:text-slate-300">
+                        <span className="font-sans font-semibold text-fg-muted">
                           {lnk.label}:
                         </span>
                         <span className="truncate max-w-[180px]">{lnk.url.replace(/^https?:\/\//i, '')}</span>
@@ -361,10 +359,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
   return (
     <section
       aria-label="Ranked merge suggestions inbox"
-      className="bg-white bg-inset border border-amber-300/80 dark:border-amber-800/60 rounded-lg overflow-hidden"
+      className="bg-panel border border-line rounded-lg overflow-hidden"
     >
       {/* Header + Bulk Accept / Reject Controls */}
-      <div className="px-3.5 py-2.5 bg-amber-50/70 dark:bg-amber-950/25 border-b border-amber-200/80 dark:border-amber-900/40 space-y-2">
+      <div className="px-3.5 py-2.5 bg-raised border-b border-line space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 text-warn shrink-0" />
@@ -377,7 +375,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   {pendingCount} pending · {candidates.length} ranked
                 </span>
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+              <p className="text-[11px] text-fg-muted">
                 Ranked side-by-side by score with title diffs, shared tags, page counts, chapter
                 moves, and bulk accept/reject.
               </p>
@@ -389,10 +387,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
               <button
                 type="button"
                 onClick={() => setFilterMode('pending')}
-                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
+                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums whitespace-nowrap ${
                   filterMode === 'pending'
-                    ? 'bg-slate-900 dark:bg-accent text-white'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-accent text-accent-fg'
+                    : 'text-fg-muted hover:text-fg'
                 }`}
               >
                 Pending ({pendingCount})
@@ -400,10 +398,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
               <button
                 type="button"
                 onClick={() => setFilterMode('all')}
-                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums ${
+                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer tabular-nums whitespace-nowrap ${
                   filterMode === 'all'
-                    ? 'bg-slate-900 dark:bg-accent text-white'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-accent text-accent-fg'
+                    : 'text-fg-muted hover:text-fg'
                 }`}
               >
                 All ({candidates.length})
@@ -413,7 +411,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
               type="button"
               onClick={onClose}
               aria-label="Close merge suggestions inbox"
-              className="h-7 w-7 inline-flex items-center justify-center rounded border border-line bg-panel text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              className="h-7 w-7 inline-flex items-center justify-center rounded border border-line bg-panel text-fg-muted hover:text-fg hover:bg-hover transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -422,9 +420,9 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
 
         {/* Threshold Bulk Accept & Bulk Reject Bar */}
         {pendingCount > 0 && (onBulkAcceptAbove || onBulkReject) && (
-          <div className="pt-2 border-t border-amber-200/70 dark:border-amber-900/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="pt-2 border-t border-line flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+              <label className="inline-flex items-center gap-2 text-[11px] text-fg-muted font-mono tabular-nums">
                 <span>Threshold ≥ {bulkThresholdPct}%</span>
                 <input
                   type="range"
@@ -441,7 +439,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   type="button"
                   disabled={eligibleForBulkAccept.length === 0}
                   onClick={() => onBulkAcceptAbove(bulkThresholdPct / 100)}
-                  className="h-7 px-2.5 inline-flex items-center gap-1 rounded bg-ok hover:bg-ok/90 disabled:opacity-40 text-white text-[11px] font-semibold cursor-pointer tabular-nums whitespace-nowrap"
+                  className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-ok/40 bg-ok-bg text-ok hover:bg-ok-bg/80 disabled:opacity-40 text-[11px] font-semibold cursor-pointer tabular-nums whitespace-nowrap transition-colors"
                 >
                   <Check className="w-3.5 h-3.5" />
                   <span>
@@ -455,7 +453,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
               <button
                 type="button"
                 onClick={() => onBulkReject(pendingCandidates)}
-                className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-line bg-panel text-slate-700 dark:text-slate-200 hover:bg-hover text-[11px] font-medium cursor-pointer tabular-nums whitespace-nowrap"
+                className="h-7 px-2.5 inline-flex items-center gap-1 rounded border border-line bg-panel text-fg hover:bg-hover text-[11px] font-medium cursor-pointer tabular-nums whitespace-nowrap transition-colors"
               >
                 <Split className="w-3 h-3" />
                 <span>Reject all pending ({pendingCount})</span>
@@ -466,7 +464,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
       </div>
 
       {/* Candidate List */}
-      <div className="divide-y divide-slate-200/80 divide-line max-h-[580px] overflow-y-auto">
+      <div className="divide-y divide-line max-h-[580px] overflow-y-auto bg-panel">
         {visibleCandidates.map((cand) => {
           const scorePct = Math.round(cand.score * 100);
           const leftSeries = seriesByEntryId.get(cand.leftEntryId) ?? null;
@@ -508,16 +506,16 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                     className={`text-[10px] font-semibold uppercase tracking-wide ${
                       cand.actionTaken === 'auto-merged' || isSameSeries
                         ? 'text-warn'
-                        : 'text-slate-500 dark:text-slate-400'
+                        : 'text-fg-faint'
                     }`}
                   >
                     · {isSameSeries ? 'Same Series' : cand.actionTaken === 'auto-merged' ? 'Auto-Merged' : 'Separate Series'}
                   </span>
-                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  <span className="text-[11px] font-mono tabular-nums text-fg-faint">
                     · {leftPages ? `${leftPages}p` : '?p'} vs {rightPages ? `${rightPages}p` : '?p'}
                   </span>
                   {cand.reasons.length > 0 && (
-                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                    <span className="text-[11px] text-fg-muted">
                       — {cand.reasons.join(' · ')}
                     </span>
                   )}
@@ -529,7 +527,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                     <button
                       type="button"
                       onClick={() => onMergeWholeSeries(leftSeries.id, rightSeries.id, cand)}
-                      className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold rounded bg-accent hover:bg-accent-hover text-white transition-colors cursor-pointer whitespace-nowrap"
+                      className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold rounded bg-accent hover:bg-accent-hover text-accent-fg transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <GitMerge className="w-3.5 h-3.5" />
                       <span>Merge Whole Series</span>
@@ -538,10 +536,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                     <button
                       type="button"
                       onClick={() => onDecide(cand, 'confirmed')}
-                      className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
+                      className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
                         cand.status === 'confirmed'
-                          ? 'bg-emerald-600 border-emerald-600 text-white'
-                          : 'border-emerald-300 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50'
+                          ? 'bg-ok-bg border-ok text-ok font-semibold'
+                          : 'border-ok/40 bg-ok-bg/70 text-ok hover:bg-ok-bg'
                       }`}
                     >
                       <Check className="w-3.5 h-3.5" />
@@ -552,10 +550,10 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   <button
                     type="button"
                     onClick={() => onDecide(cand, 'rejected')}
-                    className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer ${
+                    className={`h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
                       cand.status === 'rejected'
-                        ? 'bg-slate-800 dark:bg-slate-200 border-slate-800 dark:border-slate-200 text-white dark:text-slate-900'
-                        : 'border-line bg-panel text-slate-700 dark:text-slate-300 hover:bg-hover'
+                        ? 'bg-selected border-accent text-accent font-semibold'
+                        : 'border-line bg-panel text-fg hover:bg-hover'
                     }`}
                   >
                     <Split className="w-3.5 h-3.5" />
@@ -567,7 +565,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                       type="button"
                       onClick={() => onOpenInMergeWindow(cand)}
                       title="Open both series in the Docked Merge Studio"
-                      className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border border-line text-slate-600 dark:text-slate-300 hover:bg-hover cursor-pointer whitespace-nowrap"
+                      className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium rounded border border-line bg-panel text-fg-muted hover:text-fg hover:bg-hover cursor-pointer whitespace-nowrap transition-colors"
                     >
                       <GitMerge className="w-3.5 h-3.5" />
                       <span>Studio</span>
@@ -580,14 +578,14 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
               <div className="px-2.5 py-1.5 rounded border border-line bg-inset space-y-1 text-[11px]">
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
                   <div className="min-w-0 leading-snug">
-                    <span className="font-mono text-[10px] text-slate-400 mr-1.5">L:</span>
+                    <span className="font-mono text-[10px] text-fg-faint mr-1.5">L:</span>
                     {titleDiff.left.map((tok, i) => (
                       <span
                         key={i}
                         className={
                           tok.status === 'shared'
-                            ? 'text-slate-900 dark:text-slate-100 font-medium mr-1'
-                            : 'text-warn bg-amber-100/70 dark:bg-amber-950/50 px-0.5 rounded mr-1'
+                            ? 'text-fg font-medium mr-1'
+                            : 'text-warn bg-warn-bg px-0.5 rounded mr-1'
                         }
                       >
                         {tok.text}
@@ -595,14 +593,14 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                     ))}
                   </div>
                   <div className="min-w-0 leading-snug">
-                    <span className="font-mono text-[10px] text-slate-400 mr-1.5">R:</span>
+                    <span className="font-mono text-[10px] text-fg-faint mr-1.5">R:</span>
                     {titleDiff.right.map((tok, i) => (
                       <span
                         key={i}
                         className={
                           tok.status === 'shared'
-                            ? 'text-slate-900 dark:text-slate-100 font-medium mr-1'
-                            : 'text-accent bg-blue-100/70 dark:bg-blue-950/50 px-0.5 rounded mr-1'
+                            ? 'text-fg font-medium mr-1'
+                            : 'text-accent bg-accent-soft px-0.5 rounded mr-1'
                         }
                       >
                         {tok.text}
@@ -611,7 +609,7 @@ export const BorderlineLinksReviewPanel: React.FC<BorderlineLinksReviewPanelProp
                   </div>
                 </div>
                 {sharedTags.length > 0 && (
-                  <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  <p className="text-[10px] text-fg-faint truncate">
                     Shared tags ({sharedTags.length}): {sharedTags.slice(0, 10).join(' · ')}
                   </p>
                 )}

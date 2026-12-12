@@ -38,12 +38,20 @@ export interface WorkbenchLayoutState {
   bottomDockTab: DockTab;
 }
 
+export type CatalogDisplayLayoutPref = 'table' | 'grid' | 'compact';
+export type CatalogViewModePref = 'grouped' | 'flat';
+export type CatalogSortModePref = 'ready' | 'missing' | 'chapters' | 'newest' | 'oldest' | 'title';
+
 export interface WorkbenchSettings {
   theme: ThemeMode;
   density: DensityMode;
   restoreTabsOnLaunch: boolean;
-  defaultCatalogView: 'table' | 'grid' | 'compact';
+  defaultCatalogView: CatalogDisplayLayoutPref;
+  defaultCatalogMode: CatalogViewModePref;
+  defaultCatalogSort: CatalogSortModePref;
   catalogAutoLoadAll: boolean;
+  autoLoadOnSearch: boolean;
+  storeLocallyForUpload: boolean;
 }
 
 export interface PersistedDraftDescriptor {
@@ -80,7 +88,11 @@ export const DEFAULT_SETTINGS: WorkbenchSettings = {
   density: 'compact',
   restoreTabsOnLaunch: true,
   defaultCatalogView: 'table',
+  defaultCatalogMode: 'grouped',
+  defaultCatalogSort: 'ready',
   catalogAutoLoadAll: false,
+  autoLoadOnSearch: false,
+  storeLocallyForUpload: true,
 };
 
 export function safeGetStorage(key: string): string | null {
@@ -107,9 +119,59 @@ export function safeRemoveStorage(key: string): void {
   }
 }
 
+export function normalizeWorkbenchSettings(
+  raw: Partial<WorkbenchSettings> | null | undefined,
+  fallback: WorkbenchSettings = DEFAULT_SETTINGS
+): WorkbenchSettings {
+  const base: WorkbenchSettings = { ...fallback };
+  if (!raw || typeof raw !== 'object') return base;
+
+  if (raw.theme === 'light' || raw.theme === 'dark' || raw.theme === 'auto') {
+    base.theme = raw.theme;
+  }
+  if (raw.density === 'compact' || raw.density === 'default' || raw.density === 'comfortable') {
+    base.density = raw.density;
+  }
+  if (typeof raw.restoreTabsOnLaunch === 'boolean') {
+    base.restoreTabsOnLaunch = raw.restoreTabsOnLaunch;
+  }
+  if (
+    raw.defaultCatalogView === 'table' ||
+    raw.defaultCatalogView === 'grid' ||
+    raw.defaultCatalogView === 'compact'
+  ) {
+    base.defaultCatalogView = raw.defaultCatalogView;
+  }
+  if (raw.defaultCatalogMode === 'grouped' || raw.defaultCatalogMode === 'flat') {
+    base.defaultCatalogMode = raw.defaultCatalogMode;
+  }
+  if (
+    raw.defaultCatalogSort === 'ready' ||
+    raw.defaultCatalogSort === 'missing' ||
+    raw.defaultCatalogSort === 'chapters' ||
+    raw.defaultCatalogSort === 'newest' ||
+    raw.defaultCatalogSort === 'oldest' ||
+    raw.defaultCatalogSort === 'title'
+  ) {
+    base.defaultCatalogSort = raw.defaultCatalogSort;
+  }
+  if (typeof raw.catalogAutoLoadAll === 'boolean') {
+    base.catalogAutoLoadAll = raw.catalogAutoLoadAll;
+  }
+  if (typeof raw.autoLoadOnSearch === 'boolean') {
+    base.autoLoadOnSearch = raw.autoLoadOnSearch;
+  }
+  if (typeof raw.storeLocallyForUpload === 'boolean') {
+    base.storeLocallyForUpload = raw.storeLocallyForUpload;
+  }
+  return base;
+}
+
 export function loadWorkbenchSettings(): WorkbenchSettings {
   const savedTheme = safeGetStorage(THEME_STORAGE_KEY);
   const savedDensity = safeGetStorage(DENSITY_STORAGE_KEY);
+  const legacyAutoLoad = safeGetStorage('manga-metadata-hub:catalog-autoload:v1');
+  const legacyStoreLocally = safeGetStorage('manga-metadata-hub:store-chapters-locally:v1');
   const base: WorkbenchSettings = { ...DEFAULT_SETTINGS };
 
   if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'auto') {
@@ -118,34 +180,14 @@ export function loadWorkbenchSettings(): WorkbenchSettings {
   if (savedDensity === 'compact' || savedDensity === 'default' || savedDensity === 'comfortable') {
     base.density = savedDensity;
   }
+  if (legacyAutoLoad === 'true') base.autoLoadOnSearch = true;
+  if (legacyStoreLocally === 'false') base.storeLocallyForUpload = false;
 
   const raw = safeGetStorage(SETTINGS_STORAGE_KEY);
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as Partial<WorkbenchSettings>;
-      if (parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'auto') {
-        base.theme = parsed.theme;
-      }
-      if (
-        parsed.density === 'compact' ||
-        parsed.density === 'default' ||
-        parsed.density === 'comfortable'
-      ) {
-        base.density = parsed.density;
-      }
-      if (typeof parsed.restoreTabsOnLaunch === 'boolean') {
-        base.restoreTabsOnLaunch = parsed.restoreTabsOnLaunch;
-      }
-      if (
-        parsed.defaultCatalogView === 'table' ||
-        parsed.defaultCatalogView === 'grid' ||
-        parsed.defaultCatalogView === 'compact'
-      ) {
-        base.defaultCatalogView = parsed.defaultCatalogView;
-      }
-      if (typeof parsed.catalogAutoLoadAll === 'boolean') {
-        base.catalogAutoLoadAll = parsed.catalogAutoLoadAll;
-      }
+      return normalizeWorkbenchSettings(parsed, base);
     } catch {
       // Fall back to defaults
     }
@@ -157,6 +199,11 @@ export function saveWorkbenchSettings(settings: WorkbenchSettings): void {
   safeSetStorage(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   safeSetStorage(THEME_STORAGE_KEY, settings.theme);
   safeSetStorage(DENSITY_STORAGE_KEY, settings.density);
+  safeSetStorage('manga-metadata-hub:catalog-autoload:v1', String(settings.autoLoadOnSearch));
+  safeSetStorage(
+    'manga-metadata-hub:store-chapters-locally:v1',
+    String(settings.storeLocallyForUpload)
+  );
 }
 
 export function loadWorkbenchLayout(): WorkbenchLayoutState {

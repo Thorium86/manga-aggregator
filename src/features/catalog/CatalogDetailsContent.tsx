@@ -225,21 +225,22 @@ export const CatalogDetailsContent: React.FC<CatalogDetailsContentProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {/* DRAFT & UPLOAD TAB: Preflight, Related Series, Bundles, Chapter Covers live ONLY here */}
+        {/* PRIMARY INSPECTOR FLOW: 1. Chapters -> 2. Related Series -> 3. Flightcheck -> 4. Upload to MangaDot */}
         {activeTab === 'upload' && (
           <>
-            {series && statusInfo && preflight && (
-              <SeriesPreflightPanel
-                seriesIndex={seriesIndex}
-                totalSeriesCount={totalSeriesCount}
-                statusInfo={statusInfo}
-                preflight={preflight}
-                hasNextUndone={hasNextUndone}
-                onStepPrev={onStepPrev}
-                onStepNext={onStepNext}
-                onSetState={onSetState}
-                onDoneAndNext={onDoneAndNext}
-                onMarkAllCompleteEditionsIntentional={onMarkAllCompleteEditionsIntentional}
+            {/* 1. CHAPTERS (at the top) */}
+            {series && (
+              <ChapterTableAndLanesPanel
+                series={series}
+                artistKey={artistKey}
+                chapters={effectiveChapters}
+                currentTitle={effectiveTitle}
+                currentCoverUrl={effectiveCover}
+                rules={classificationRules}
+                onChangeChapters={onChangeChapters}
+                onSelectTitle={onSelectTitle}
+                onSelectCover={onSelectCover}
+                onSaveRules={onSaveRules}
               />
             )}
 
@@ -302,6 +303,7 @@ export const CatalogDetailsContent: React.FC<CatalogDetailsContentProps> = ({
               </div>
             )}
 
+            {/* 2. RELATED SERIES */}
             {series && allSeries.length > 1 && (
               <FindRelatedSeriesPanel
                 currentSeries={series}
@@ -310,6 +312,23 @@ export const CatalogDetailsContent: React.FC<CatalogDetailsContentProps> = ({
               />
             )}
 
+            {/* 3. FLIGHTCHECK (PREFLIGHT) */}
+            {series && statusInfo && preflight && (
+              <SeriesPreflightPanel
+                seriesIndex={seriesIndex}
+                totalSeriesCount={totalSeriesCount}
+                statusInfo={statusInfo}
+                preflight={preflight}
+                hasNextUndone={hasNextUndone}
+                onStepPrev={onStepPrev}
+                onStepNext={onStepNext}
+                onSetState={onSetState}
+                onDoneAndNext={onDoneAndNext}
+                onMarkAllCompleteEditionsIntentional={onMarkAllCompleteEditionsIntentional}
+              />
+            )}
+
+            {/* 4. UPLOAD TO MANGADOT */}
             {showSelectiveRegen && (
               <SelectiveSourceRegenPanel
                 entryTitle={effectiveTitle}

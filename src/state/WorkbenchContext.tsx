@@ -1,7 +1,16 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { ArtistSearchScope, CanonicalMetadata } from '../core/types';
 import type {
   ArtistHistoryEntry,
+  CatalogUploadRecord,
   InfoResponse,
   LookupHistoryEntry,
   ResolveResponse,
@@ -10,12 +19,20 @@ import type { SemanticTone, ToastItem } from '../ui';
 import type { ActivityLogEntry, ProblemItem, WorkbenchJob } from './jobsTypes';
 import { isJobActive } from './jobsTypes';
 import {
+  fetchServerWorkbenchState,
+  pushServerWorkbenchPatch,
+} from './persistenceClient';
+import {
+  DEFAULT_LAYOUT,
   loadArtistHistory,
   loadComposeDraftsIndex,
   loadLookupHistory,
   loadPersistedTabs,
   loadWorkbenchLayout,
   loadWorkbenchSettings,
+  normalizeWorkbenchSettings,
+  safeGetStorage,
+  safeSetStorage,
   saveArtistHistory,
   saveComposeDraftsIndex,
   saveLookupHistory,
@@ -33,6 +50,43 @@ import {
   type WorkspaceTab,
   type WorkspaceTabParams,
 } from './settings';
+
+const CATALOG_UPLOADS_STORAGE_KEY = 'manga-metadata-hub:catalog-uploads:v1';
+const CATALOG_EXCLUDED_STORAGE_KEY = 'manga-metadata-hub:catalog-excluded:v1';
+
+function loadLocalUploadRecords(): Record<string, CatalogUploadRecord> {
+  const raw = safeGetStorage(CATALOG_UPLOADS_STORAGE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, CatalogUploadRecord>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalUploadRecords(records: Record<string, CatalogUploadRecord>): void {
+  safeSetStorage(CATALOG_UPLOADS_STORAGE_KEY, JSON.stringify(records));
+}
+
+function loadLocalExcludedKeys(): string[] {
+  const raw = safeGetStorage(CATALOG_EXCLUDED_STORAGE_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalExcludedKeys(keys: string[]): void {
+  safeSetStorage(CATALOG_EXCLUDED_STORAGE_KEY, JSON.stringify(keys));
+}
 
 export interface DetailsPanelSlot {
   ownerTabId: string;
@@ -98,6 +152,14 @@ interface WorkbenchContextValue {
   upsertDraftDescriptor: (desc: PersistedDraftDescriptor) => void;
   removeDraftDescriptor: (draftKey: string) => void;
 
+  // Shared MangaDot upload records & excluded catalog keys (persisted across restarts)
+  uploadRecords: Record<string, CatalogUploadRecord>;
+  updateUploadRecords: (
+    updater: (prev: Record<string, CatalogUploadRecord>) => Record<string, CatalogUploadRecord>
+  ) => void;
+  excludedKeys: string[];
+  updateExcludedKeys: (updater: (prev: string[]) => string[]) => void;
+
   // Unified jobs, activity log, problems
   jobs: WorkbenchJob[];
   activeJobCount: number;
@@ -151,12 +213,210 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [lookupHistory, setLookupHistory] = useState<LookupHistoryEntry[]>(loadLookupHistory);
   const [artistHistory, setArtistHistory] = useState<ArtistHistoryEntry[]>(loadArtistHistory);
   const [draftsIndex, setDraftsIndex] = useState<PersistedDraftDescriptor[]>(loadComposeDraftsIndex);
+  const [uploadRecords, setUploadRecords] =
+    useState<Record<string, CatalogUploadRecord>>(loadLocalUploadRecords);
+  const [excludedKeys, setExcludedKeys] = useState<string[]>(loadLocalExcludedKeys);
 
   const [jobsMap, setJobsMap] = useState<Record<string, WorkbenchJob>>({});
   const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>([]);
   const [problemsBySource, setProblemsBySource] = useState<Record<string, ProblemItem[]>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [detailsSlot, setDetailsSlot] = useState<DetailsPanelSlot | null>(null);
+
+  const serverHydratedRef = useRef(false);
+  const serverSyncTimerRef = useRef<number | null>(null);
+
+  // Hydrate durable workbench state from server store on boot (reconciles when browser cache
+  // is empty or server has newer state, and seeds server if server store is brand-new)
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const serverState = await fetchServerWorkbenchState();
+      if (cancelled) return;
+      if (serverState && serverState.updatedAt) {
+        if (serverState.settings && typeof serverState.settings === 'object') {
+          setSettings((prev) => {
+            const merged = normalizeWorkbenchSettings(
+              serverState.settings as Partial<WorkbenchSettings>,
+              prev
+            );
+            saveWorkbenchSettings(merged);
+            return merged;
+          });
+        }
+        if (serverState.layout && typeof serverState.layout === 'object') {
+          const parsed = serverState.layout as Partial<WorkbenchLayoutState>;
+          setLayout((prev) => {
+            const next: WorkbenchLayoutState = {
+              sidePanelOpen:
+                typeof parsed.sidePanelOpen === 'boolean'
+                  ? parsed.sidePanelOpen
+                  : prev.sidePanelOpen,
+              sidePanelWidth:
+                typeof parsed.sidePanelWidth === 'number'
+                  ? Math.max(200, Math.min(400, parsed.sidePanelWidth))
+                  : prev.sidePanelWidth,
+              detailsPanelOpen:
+                typeof parsed.detailsPanelOpen === 'boolean'
+                  ? parsed.detailsPanelOpen
+                  : prev.detailsPanelOpen,
+              detailsPanelWidth:
+                typeof parsed.detailsPanelWidth === 'number'
+                  ? Math.max(320, Math.min(820, parsed.detailsPanelWidth))
+                  : prev.detailsPanelWidth,
+              detailsPanelExpanded:
+                typeof parsed.detailsPanelExpanded === 'boolean'
+                  ? parsed.detailsPanelExpanded
+                  : prev.detailsPanelExpanded,
+              bottomDockOpen:
+                typeof parsed.bottomDockOpen === 'boolean'
+                  ? parsed.bottomDockOpen
+                  : prev.bottomDockOpen,
+              bottomDockHeight:
+                typeof parsed.bottomDockHeight === 'number'
+                  ? Math.max(140, Math.min(460, parsed.bottomDockHeight))
+                  : prev.bottomDockHeight,
+              bottomDockTab:
+                parsed.bottomDockTab === 'jobs' ||
+                parsed.bottomDockTab === 'activity' ||
+                parsed.bottomDockTab === 'problems'
+                  ? parsed.bottomDockTab
+                  : DEFAULT_LAYOUT.bottomDockTab,
+            };
+            saveWorkbenchLayout(next);
+            return next;
+          });
+        }
+        if (Array.isArray(serverState.tabs) && serverState.tabs.length > 0) {
+          const validKinds = new Set<RailSection>([
+            'catalog',
+            'compose',
+            'resolve',
+            'archives',
+            'jobs',
+            'system',
+          ]);
+          const cleanTabs = (serverState.tabs as WorkspaceTab[]).filter(
+            (t) =>
+              Boolean(t) &&
+              typeof t.id === 'string' &&
+              validKinds.has(t.kind) &&
+              typeof t.title === 'string'
+          );
+          if (cleanTabs.length > 0) {
+            setTabs((prev) => {
+              // If browser only had the default empty home tab while server has real tabs, restore server tabs
+              const prevIsDefaultOnly =
+                prev.length === 1 &&
+                prev[0].id === 'tab-catalog-home' &&
+                !prev[0].params?.artistQuery;
+              if (prevIsDefaultOnly) {
+                const nextActive =
+                  typeof serverState.activeTabId === 'string' &&
+                  cleanTabs.some((t) => t.id === serverState.activeTabId)
+                    ? serverState.activeTabId
+                    : cleanTabs[0].id;
+                setActiveTabId(nextActive);
+                const found = cleanTabs.find((t) => t.id === nextActive);
+                if (found) setActiveSectionState(found.kind);
+                savePersistedTabs(cleanTabs, nextActive);
+                return cleanTabs;
+              }
+              return prev;
+            });
+          }
+        }
+        if (Array.isArray(serverState.artistHistory) && serverState.artistHistory.length > 0) {
+          setArtistHistory((prev) => {
+            const byKey = new Map<string, ArtistHistoryEntry>();
+            for (const entry of [...(serverState.artistHistory as ArtistHistoryEntry[]), ...prev]) {
+              if (!entry || typeof entry.query !== 'string' || !entry.query.trim()) continue;
+              const k = `${entry.scope}:${entry.query.trim().toLowerCase()}`;
+              const existing = byKey.get(k);
+              if (
+                !existing ||
+                (entry.timestamp || '').localeCompare(existing.timestamp || '') > 0
+              ) {
+                byKey.set(k, entry);
+              }
+            }
+            const merged = Array.from(byKey.values())
+              .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+              .slice(0, 30);
+            saveArtistHistory(merged);
+            return merged;
+          });
+        }
+        if (Array.isArray(serverState.lookupHistory) && serverState.lookupHistory.length > 0) {
+          setLookupHistory((prev) => {
+            const byKey = new Map<string, LookupHistoryEntry>();
+            for (const entry of [...(serverState.lookupHistory as LookupHistoryEntry[]), ...prev]) {
+              if (!entry || typeof entry.rawInput !== 'string' || !entry.metadata?.title?.display) {
+                continue;
+              }
+              const existing = byKey.get(entry.rawInput);
+              if (
+                !existing ||
+                (entry.timestamp || '').localeCompare(existing.timestamp || '') > 0
+              ) {
+                byKey.set(entry.rawInput, entry);
+              }
+            }
+            const merged = Array.from(byKey.values())
+              .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+              .slice(0, 20);
+            saveLookupHistory(merged);
+            return merged;
+          });
+        }
+        if (Array.isArray(serverState.draftsIndex) && serverState.draftsIndex.length > 0) {
+          setDraftsIndex((prev) => {
+            const byKey = new Map<string, PersistedDraftDescriptor>();
+            for (const d of [...(serverState.draftsIndex as PersistedDraftDescriptor[]), ...prev]) {
+              if (!d || typeof d.draftKey !== 'string') continue;
+              const existing = byKey.get(d.draftKey);
+              if (!existing || (d.updatedAt || '').localeCompare(existing.updatedAt || '') > 0) {
+                byKey.set(d.draftKey, d);
+              }
+            }
+            const merged = Array.from(byKey.values())
+              .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+              .slice(0, 30);
+            saveComposeDraftsIndex(merged);
+            return merged;
+          });
+        }
+        if (serverState.uploadRecords && typeof serverState.uploadRecords === 'object') {
+          setUploadRecords((prev) => {
+            const merged = {
+              ...(serverState.uploadRecords as Record<string, CatalogUploadRecord>),
+              ...prev,
+            };
+            saveLocalUploadRecords(merged);
+            return merged;
+          });
+        }
+        if (Array.isArray(serverState.excludedKeys) && serverState.excludedKeys.length > 0) {
+          setExcludedKeys((prev) => {
+            const merged = Array.from(
+              new Set([
+                ...(serverState.excludedKeys as unknown[]).filter(
+                  (k): k is string => typeof k === 'string'
+                ),
+                ...prev,
+              ])
+            );
+            saveLocalExcludedKeys(merged);
+            return merged;
+          });
+        }
+      }
+      serverHydratedRef.current = true;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Apply theme (light / dark / auto) and density to <html>
   useEffect(() => {
@@ -190,6 +450,60 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       savePersistedTabs(tabs, activeTabId);
     }
   }, [tabs, activeTabId, settings.restoreTabsOnLaunch]);
+
+  // Debounced sync of full workbench state to server local store (never includes uploadToken)
+  useEffect(() => {
+    if (!serverHydratedRef.current) return;
+    if (serverSyncTimerRef.current !== null) {
+      window.clearTimeout(serverSyncTimerRef.current);
+    }
+    serverSyncTimerRef.current = window.setTimeout(() => {
+      serverSyncTimerRef.current = null;
+      const compactTabs = tabs.slice(0, 20).map((t) => ({
+        id: t.id,
+        kind: t.kind,
+        title: t.title,
+        params: t.params
+          ? {
+              artistQuery: t.params.artistQuery,
+              artistScope: t.params.artistScope,
+              draftKey: t.params.draftKey,
+              metadataOnly: t.params.metadataOnly,
+              rawInput: t.params.rawInput,
+              resolveMode: t.params.resolveMode,
+              systemPage: t.params.systemPage,
+              archiveSubTab: t.params.archiveSubTab,
+            }
+          : undefined,
+      }));
+      void pushServerWorkbenchPatch({
+        settings,
+        layout,
+        tabs: settings.restoreTabsOnLaunch ? compactTabs : [],
+        activeTabId,
+        lookupHistory,
+        artistHistory,
+        draftsIndex,
+        uploadRecords,
+        excludedKeys,
+      });
+    }, 350);
+    return () => {
+      if (serverSyncTimerRef.current !== null) {
+        window.clearTimeout(serverSyncTimerRef.current);
+      }
+    };
+  }, [
+    settings,
+    layout,
+    tabs,
+    activeTabId,
+    lookupHistory,
+    artistHistory,
+    draftsIndex,
+    uploadRecords,
+    excludedKeys,
+  ]);
 
   const refreshServerInfo = useCallback(async () => {
     try {
@@ -591,6 +905,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
+  const updateUploadRecords = useCallback(
+    (updater: (prev: Record<string, CatalogUploadRecord>) => Record<string, CatalogUploadRecord>) => {
+      setUploadRecords((prev) => {
+        const next = updater(prev);
+        if (next !== prev) saveLocalUploadRecords(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const updateExcludedKeys = useCallback((updater: (prev: string[]) => string[]) => {
+    setExcludedKeys((prev) => {
+      const next = updater(prev);
+      if (next !== prev) saveLocalExcludedKeys(next);
+      return next;
+    });
+  }, []);
+
   const upsertJob = useCallback((job: WorkbenchJob) => {
     setJobsMap((prev) => ({ ...prev, [job.id]: job }));
   }, []);
@@ -692,6 +1025,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       draftsIndex,
       upsertDraftDescriptor,
       removeDraftDescriptor,
+      uploadRecords,
+      updateUploadRecords,
+      excludedKeys,
+      updateExcludedKeys,
       jobs,
       activeJobCount,
       failedJobCount,
@@ -746,6 +1083,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       draftsIndex,
       upsertDraftDescriptor,
       removeDraftDescriptor,
+      uploadRecords,
+      updateUploadRecords,
+      excludedKeys,
+      updateExcludedKeys,
       jobs,
       activeJobCount,
       failedJobCount,

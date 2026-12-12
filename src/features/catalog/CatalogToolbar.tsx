@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { ArtistSearchScope } from '../../core/types';
 import type { LocalStorageStatusResponse } from '../../types/api';
-import { Button, IconButton, Input, Popover, SegmentedControl, Switch, Toolbar } from '../../ui';
+import { Button, Input, Popover, SegmentedControl, Switch, Toolbar } from '../../ui';
 import { ARTIST_PRESETS } from './catalogUtils';
 
 export interface CatalogToolbarProps {
@@ -25,6 +25,7 @@ export interface CatalogToolbarProps {
   searching: boolean;
   onSearch: (overrideQuery?: string, overrideScope?: ArtistSearchScope, forceRefresh?: boolean) => void;
   hasCatalog: boolean;
+  savedAt?: string | null;
   autoLoadOnSearch: boolean;
   onToggleAutoLoad: (checked: boolean) => void;
   storeLocallyForUpload: boolean;
@@ -58,6 +59,7 @@ export const CatalogToolbar: React.FC<CatalogToolbarProps> = ({
   searching,
   onSearch,
   hasCatalog,
+  savedAt,
   autoLoadOnSearch,
   onToggleAutoLoad,
   storeLocallyForUpload,
@@ -86,6 +88,19 @@ export const CatalogToolbar: React.FC<CatalogToolbarProps> = ({
     e.preventDefault();
     if (query.trim()) onSearch(query, scope, false);
   };
+
+  const savedAgeLabel = (() => {
+    if (!savedAt) return null;
+    const ts = Date.parse(savedAt);
+    if (!Number.isFinite(ts)) return null;
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return 'Saved just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `Saved ${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `Saved ${diffHr}h ago`;
+    return `Saved ${new Date(ts).toLocaleDateString()}`;
+  })();
 
   return (
     <Toolbar className="justify-between bg-panel">
@@ -155,15 +170,27 @@ export const CatalogToolbar: React.FC<CatalogToolbarProps> = ({
         </Popover>
 
         {hasCatalog && (
-          <IconButton
-            label="Force refresh catalog from sourcers"
-            size="sm"
-            variant="secondary"
-            disabled={searching || !query.trim()}
-            onClick={() => onSearch(query, scope, true)}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${searching ? 'animate-spin' : ''}`} />
-          </IconButton>
+          <div className="inline-flex items-center gap-1.5 shrink-0">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={searching || !query.trim()}
+              onClick={() => onSearch(query, scope, true)}
+              title="Re-scrape live metadata sourcers for this artist/circle (preserves your edits & overrides)"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${searching ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </Button>
+            {savedAgeLabel && !searching && (
+              <span
+                className="hidden 2xl:inline text-[11px] font-mono tabular-nums text-fg-faint whitespace-nowrap"
+                title={`Last scraped & saved at ${savedAt}`}
+              >
+                {savedAgeLabel}
+              </span>
+            )}
+          </div>
         )}
       </form>
 

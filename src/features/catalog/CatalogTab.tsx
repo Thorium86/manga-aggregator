@@ -94,6 +94,10 @@ import type { SelectiveRegenResultPayload } from '../../components/SelectiveSour
 import { SeriesMergeWindowModal } from '../../components/SeriesMergeWindowModal';
 import { SeriesUnmergeDialog } from '../../components/SeriesUnmergeDialog';
 import { useWorkbench } from '../../state/WorkbenchContext';
+import {
+  loadSavedArtistWorkspace,
+  saveArtistWorkspace,
+} from '../../state/persistenceClient';
 import { Button, EmptyState, ErrorBanner, SelectionBar } from '../../ui';
 import { CatalogDetailsContent, type DetailsTabId } from './CatalogDetailsContent';
 import { CatalogFilterBar } from './CatalogFilterBar';
@@ -103,26 +107,15 @@ import {
   ARTIST_PRESETS,
   buildInitialChaptersForEntry,
   buildInitialChaptersForSeries,
-  CATALOG_AUTOLOAD_KEY,
-  CATALOG_STORE_LOCALLY_KEY,
   EMPTY_OVERRIDES,
   getCoverageFromChapters,
   getEntryEditKey,
   getEntryExcludeKey,
   getSeriesEditKey,
-  loadAutoLoadPreference,
-  loadCatalogUploadRecords,
-  loadExcludedKeys,
-  loadStoreLocallyPreference,
   normalizeArtistCurationKey,
   normalizeTitleRecordKey,
   resolveUploadBadge,
-  saveCatalogUploadRecords,
-  saveExcludedKeys,
-  type CatalogDisplayLayout,
-  type CatalogViewMode,
   type CurationFilterMode,
-  type SortMode,
   type UploadStatusFilter,
 } from './catalogUtils';
 import { useCatalogCuration } from './useCatalogCuration';
@@ -211,8 +204,13 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   const {
     uploadToken,
     settings,
+    updateSettings,
     updateTab,
     recordArtistHistory,
+    uploadRecords,
+    updateUploadRecords,
+    excludedKeys: excludedKeysList,
+    updateExcludedKeys,
     setDetailsSlot,
     updateLayout,
     openComposeTab,
@@ -224,32 +222,34 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   const [query, setQuery] = useState(initialQuery);
   const [scope, setScope] = useState<ArtistSearchScope>(initialScope);
   const [catalog, setCatalog] = useState<ArtistCatalogResponse | null>(null);
+  const [catalogSavedAt, setCatalogSavedAt] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const loadAllAbortRef = useRef<AbortController | null>(null);
   const initialSearchTriggeredRef = useRef(false);
+  const activeArtistKeyRef = useRef<string>('');
+  const workspacePersistTimerRef = useRef<number | null>(null);
+  const isHydratingWorkspaceRef = useRef(false);
 
-  // View & filters
-  const [viewMode, setViewMode] = useState<CatalogViewMode>('grouped');
-  const [displayLayout, setDisplayLayout] = useState<CatalogDisplayLayout>('table');
+  // Persisted view & preferences (synced to WorkbenchSettings -> localStorage + server store)
+  const viewMode = settings.defaultCatalogMode;
+  const displayLayout = settings.defaultCatalogView;
+  const sortMode = settings.defaultCatalogSort;
+  const autoLoadOnSearch = settings.autoLoadOnSearch;
+  const storeLocallyForUpload = settings.storeLocallyForUpload;
+
+  // Transient filters
   const [uploadFilter, setUploadFilter] = useState<UploadStatusFilter>('all');
   const [missingFilter, setMissingFilter] = useState<
     'all' | 'any-missing' | 'complete' | MissingInfoKind
   >('all');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [curationFilter, setCurationFilter] = useState<CurationFilterMode>('all');
-  const [sortMode, setSortMode] = useState<SortMode>('ready');
 
-  // Preferences
-  const [autoLoadOnSearch, setAutoLoadOnSearch] = useState(loadAutoLoadPreference);
-  const [storeLocallyForUpload, setStoreLocallyForUpload] = useState(loadStoreLocallyPreference);
-
-  // Records & session edits
-  const [uploadRecords, setUploadRecords] =
-    useState<Record<string, CatalogUploadRecord>>(loadCatalogUploadRecords);
-  const [excludedKeys, setExcludedKeys] = useState<Set<string>>(() => new Set(loadExcludedKeys()));
+  // Records & persisted artist edits / hydrated metadata
+  const excludedKeys = useMemo(() => new Set(excludedKeysList), [excludedKeysList]);
   const [resolvedCache, setResolvedCache] = useState<Record<string, CanonicalMetadata>>({});
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(new Set());
   const [resolveErrors, setResolveErrors] = useState<Record<string, string>>({});
@@ -280,17 +280,6 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   // Auto-load-all state
   const [loadAllState, setLoadAllState] = useState<CatalogLoadAllState>(() =>
     createInitialLoadAllState()
-  );
-
-  const updateUploadRecords = useCallback(
-    (updater: (prev: Record<string, CatalogUploadRecord>) => Record<string, CatalogUploadRecord>) => {
-      setUploadRecords((prev) => {
-        const next = updater(prev);
-        if (next !== prev) saveCatalogUploadRecords(next);
-        return next;
-      });
-    },
-    []
   );
 
   const jobs = useCatalogJobs({
@@ -588,7 +577,35 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     [catalog, curation.overrides, getEntryChapters, getSeriesChapters, resolvedCache, viewMode]
   );
 
-  // Main streaming search
+  // Debounced persistence of the active artist catalog, hydrated metadata, and chapter edits
+  // to both browser IndexedDB and the durable server store (data/workspace/catalogs/).
+  useEffect(() => {
+    if (!catalog || !catalog.query?.trim() || searching || isHydratingWorkspaceRef.current) return;
+    if (workspacePersistTimerRef.current !== null) {
+      window.clearTimeout(workspacePersistTimerRef.current);
+    }
+    workspacePersistTimerRef.current = window.setTimeout(() => {
+      workspacePersistTimerRef.current = null;
+      void saveArtistWorkspace({
+        query: catalog.query,
+        scope: catalog.scope,
+        catalog,
+        resolvedCache,
+        sessionEdits,
+        savedAt: catalogSavedAt ?? undefined,
+      }).then((res) => {
+        setCatalogSavedAt((prev) => prev ?? res.savedAt);
+      });
+    }, 450);
+
+    return () => {
+      if (workspacePersistTimerRef.current !== null) {
+        window.clearTimeout(workspacePersistTimerRef.current);
+      }
+    };
+  }, [catalog, resolvedCache, sessionEdits, searching, catalogSavedAt]);
+
+  // Main search with instant saved-workspace restore (no auto re-scrape unless forceRefresh = true)
   const runArtistSearch = useCallback(
     async (
       targetQuery: string,
@@ -603,12 +620,18 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       const ctrl = new AbortController();
       searchAbortRef.current = ctrl;
 
-      setSearching(true);
+      const targetKey = normalizeArtistCurationKey(clean, targetScope);
+      const isSameArtist = activeArtistKeyRef.current === targetKey;
+      activeArtistKeyRef.current = targetKey;
+
       setSearchError(null);
       setSelectedIds(new Set());
-      setActiveWorkId(null);
-      setSessionEdits({});
-      setResolvedCache({});
+      if (!isSameArtist) {
+        setActiveWorkId(null);
+        setSessionEdits({});
+        setResolvedCache({});
+        setCatalogSavedAt(null);
+      }
       curation.setOverridesEditedLocally(false);
       updateTab(tabId, { title: clean, params: { artistQuery: clean, artistScope: targetScope } });
 
@@ -618,14 +641,66 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       )
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (data?.overrides) {
-            loadedDiskOverrides = data.overrides as ChapterGroupingOverrides;
+          const parsedOverrides =
+            (data?.overrides as ChapterGroupingOverrides | undefined) ??
+            (data?.registry as ChapterGroupingOverrides | undefined);
+          if (parsedOverrides) {
+            loadedDiskOverrides = parsedOverrides;
             curation.setOverrides(loadedDiskOverrides);
           }
         })
         .catch(() => {
           // non-fatal
         });
+
+      // Step 1: Unless user explicitly clicked Refresh, check saved workspace (IndexedDB + Server store)
+      // and restore immediately without querying any live metadata sourcer.
+      if (!forceRefresh) {
+        setSearching(true);
+        try {
+          const [savedWorkspace] = await Promise.all([
+            loadSavedArtistWorkspace(clean, targetScope),
+            overridesPromise,
+          ]);
+          if (ctrl.signal.aborted) return;
+
+          if (savedWorkspace?.catalog) {
+            isHydratingWorkspaceRef.current = true;
+            const restoredEntries = Array.isArray(savedWorkspace.catalog.entries)
+              ? savedWorkspace.catalog.entries
+              : [];
+            const restoredGroups = groupEntriesIntoSeries(restoredEntries, loadedDiskOverrides);
+            const restoredCatalog: ArtistCatalogResponse = {
+              ...savedWorkspace.catalog,
+              entries: restoredEntries,
+              totalEntries: restoredEntries.length,
+              seriesGroups: restoredGroups,
+              totalSeriesGroups: restoredGroups.length,
+            };
+            setCatalog(restoredCatalog);
+            setResolvedCache(savedWorkspace.resolvedCache ?? {});
+            setSessionEdits(savedWorkspace.sessionEdits ?? {});
+            setCatalogSavedAt(savedWorkspace.savedAt || savedWorkspace.updatedAt || null);
+            setSnapshotRevision((r) => r + 1);
+            setSearching(false);
+            recordArtistHistory({
+              query: clean,
+              scope: targetScope,
+              totalEntries: restoredCatalog.totalEntries,
+              detectedAliases: restoredCatalog.detectedAliases,
+              timestamp: savedWorkspace.savedAt || new Date().toISOString(),
+            });
+            window.setTimeout(() => {
+              isHydratingWorkspaceRef.current = false;
+            }, 0);
+            return;
+          }
+        } catch {
+          // Fall through to live search if saved workspace read fails
+        }
+      }
+
+      setSearching(true);
 
       const applyTranslationPatches = (patches: CatalogTranslationPatch[]) => {
         if (patches.length === 0) return;
@@ -650,21 +725,37 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       };
 
       const finalizeCatalog = (payload: ArtistCatalogResponse, isFinal: boolean) => {
-        setCatalog(payload);
+        const syncedCatalog: ArtistCatalogResponse = {
+          ...payload,
+          seriesGroups: groupEntriesIntoSeries(payload.entries, loadedDiskOverrides),
+        };
+        syncedCatalog.totalSeriesGroups = syncedCatalog.seriesGroups?.length ?? 0;
+        setCatalog(syncedCatalog);
         if (isFinal) {
+          const scrapedAt = new Date().toISOString();
+          setCatalogSavedAt(scrapedAt);
           recordArtistHistory({
             query: clean,
             scope: targetScope,
-            totalEntries: payload.totalEntries,
-            detectedAliases: payload.detectedAliases,
-            timestamp: new Date().toISOString(),
+            totalEntries: syncedCatalog.totalEntries,
+            detectedAliases: syncedCatalog.detectedAliases,
+            timestamp: scrapedAt,
+          });
+          void saveArtistWorkspace({
+            query: clean,
+            scope: targetScope,
+            catalog: syncedCatalog,
+            resolvedCache: isSameArtist ? resolvedCache : {},
+            sessionEdits: isSameArtist ? sessionEdits : {},
+            replaceCatalog: true,
+            savedAt: scrapedAt,
           });
           if (autoLoadOnSearch) {
             const groups =
-              payload.seriesGroups && payload.seriesGroups.length > 0
-                ? payload.seriesGroups
-                : groupEntriesIntoSeries(payload.entries, loadedDiskOverrides);
-            void runLoadAll(payload, groups);
+              syncedCatalog.seriesGroups && syncedCatalog.seriesGroups.length > 0
+                ? syncedCatalog.seriesGroups
+                : groupEntriesIntoSeries(syncedCatalog.entries, loadedDiskOverrides);
+            void runLoadAll(syncedCatalog, groups);
           }
         }
       };
@@ -687,10 +778,11 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: ctrl.signal,
-            body: JSON.stringify({ query: clean, scope: targetScope }),
+            body: JSON.stringify({ query: clean, scope: targetScope, forceRefresh }),
           });
           const data = await fallbackRes.json();
           if (!fallbackRes.ok) throw new Error(data.error || 'Artist search failed');
+          await overridesPromise;
           finalizeCatalog(data as ArtistCatalogResponse, true);
           return;
         }
@@ -794,10 +886,19 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         if (searchAbortRef.current === ctrl) setSearching(false);
       }
     },
-    [autoLoadOnSearch, curation, recordArtistHistory, runLoadAll, tabId, updateTab]
+    [
+      autoLoadOnSearch,
+      curation,
+      recordArtistHistory,
+      resolvedCache,
+      runLoadAll,
+      sessionEdits,
+      tabId,
+      updateTab,
+    ]
   );
 
-  // Trigger initial search ONLY if initialQuery was passed (e.g. from SidePanel or Resolve)
+  // Restore saved workspace (or run initial search if uncached) when tab opens with an artistQuery
   useEffect(() => {
     if (!initialSearchTriggeredRef.current && initialQuery.trim()) {
       initialSearchTriggeredRef.current = true;
@@ -1056,24 +1157,26 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     });
   }, [allRows, curationFilter, languageFilter, missingFilter, sortMode, uploadFilter, viewMode]);
 
-  const toggleExcludeRow = useCallback((row: CatalogTableRow) => {
-    const keysToToggle = row.series
-      ? row.series.chapters.map((c) => getEntryExcludeKey(c.entry))
-      : row.entry
-        ? [getEntryExcludeKey(row.entry)]
-        : [];
-    if (keysToToggle.length === 0) return;
-    setExcludedKeys((prev) => {
-      const next = new Set(prev);
-      const willExclude = !row.isExcluded;
-      for (const k of keysToToggle) {
-        if (willExclude) next.add(k);
-        else next.delete(k);
-      }
-      saveExcludedKeys(Array.from(next));
-      return next;
-    });
-  }, []);
+  const toggleExcludeRow = useCallback(
+    (row: CatalogTableRow) => {
+      const keysToToggle = row.series
+        ? row.series.chapters.map((c) => getEntryExcludeKey(c.entry))
+        : row.entry
+          ? [getEntryExcludeKey(row.entry)]
+          : [];
+      if (keysToToggle.length === 0) return;
+      updateExcludedKeys((prev) => {
+        const next = new Set(prev);
+        const willExclude = !row.isExcluded;
+        for (const k of keysToToggle) {
+          if (willExclude) next.add(k);
+          else next.delete(k);
+        }
+        return Array.from(next);
+      });
+    },
+    [updateExcludedKeys]
+  );
 
   const openWorkDetails = useCallback(
     (row: CatalogTableRow, tab: DetailsTabId = 'upload') => {
@@ -1652,23 +1755,14 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         searching={searching}
         onSearch={(q, sc, force) => void runArtistSearch(q ?? query, sc ?? scope, Boolean(force))}
         hasCatalog={Boolean(catalog)}
+        savedAt={catalogSavedAt}
         autoLoadOnSearch={autoLoadOnSearch}
         onToggleAutoLoad={(checked) => {
-          setAutoLoadOnSearch(checked);
-          try {
-            localStorage.setItem(CATALOG_AUTOLOAD_KEY, String(checked));
-          } catch {
-            // ignore
-          }
+          updateSettings({ autoLoadOnSearch: checked });
         }}
         storeLocallyForUpload={storeLocallyForUpload}
         onToggleStoreLocally={(checked) => {
-          setStoreLocallyForUpload(checked);
-          try {
-            localStorage.setItem(CATALOG_STORE_LOCALLY_KEY, String(checked));
-          } catch {
-            // ignore
-          }
+          updateSettings({ storeLocallyForUpload: checked });
         }}
         localStorageStatus={jobs.localStorageStatus}
         onStartLocalDownload={() =>
@@ -1697,11 +1791,11 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
         <CatalogFilterBar
           viewMode={viewMode}
           onViewModeChange={(m) => {
-            setViewMode(m);
+            updateSettings({ defaultCatalogMode: m });
             setSelectedIds(new Set());
           }}
           displayLayout={displayLayout}
-          onDisplayLayoutChange={setDisplayLayout}
+          onDisplayLayoutChange={(layout) => updateSettings({ defaultCatalogView: layout })}
           uploadFilter={uploadFilter}
           onUploadFilterChange={setUploadFilter}
           missingFilter={missingFilter}
@@ -1711,7 +1805,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
           curationFilter={curationFilter}
           onCurationFilterChange={setCurationFilter}
           sortMode={sortMode}
-          onSortModeChange={setSortMode}
+          onSortModeChange={(s) => updateSettings({ defaultCatalogSort: s })}
           availableLanguages={availableLanguages}
           shownCount={filteredRows.length}
           totalCount={allRows.length}

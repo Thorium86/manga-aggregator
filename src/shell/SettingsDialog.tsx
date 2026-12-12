@@ -1,8 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Database, Eye, EyeOff, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
 import type { CurationBackupSummary } from '../types/api';
 import { useWorkbench } from '../state/WorkbenchContext';
 import type { DensityMode, ThemeMode } from '../state/settings';
+import {
+  clearAllSavedCatalogsClient,
+  clearAllSavedResolvesClient,
+  deleteSavedCatalogClient,
+  fetchWorkspaceStats,
+  type SavedArtistWorkspaceSummary,
+  type WorkspaceStatsResponse,
+} from '../state/persistenceClient';
 import {
   Badge,
   Button,
@@ -42,6 +50,12 @@ export const SettingsDialog: React.FC = () => {
   const [loadingBackups, setLoadingBackups] = useState(false);
   const [restoringFile, setRestoringFile] = useState<string | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [confirmClearScrapes, setConfirmClearScrapes] = useState(false);
+  const [clearingScrapes, setClearingScrapes] = useState(false);
+  const [deletingCatalogKey, setDeletingCatalogKey] = useState<string | null>(null);
+  const [workspaceStats, setWorkspaceStats] = useState<WorkspaceStatsResponse['stats'] | null>(null);
+  const [savedCatalogs, setSavedCatalogs] = useState<SavedArtistWorkspaceSummary[]>([]);
+  const [loadingWorkspaceStats, setLoadingWorkspaceStats] = useState(false);
 
   const loadBackups = async () => {
     setLoadingBackups(true);
@@ -58,11 +72,60 @@ export const SettingsDialog: React.FC = () => {
     }
   };
 
+  const loadWorkspaceStats = async () => {
+    setLoadingWorkspaceStats(true);
+    try {
+      const data = await fetchWorkspaceStats();
+      if (data?.ok) {
+        setWorkspaceStats(data.stats ?? null);
+        setSavedCatalogs(Array.isArray(data.catalogs) ? data.catalogs : []);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingWorkspaceStats(false);
+    }
+  };
+
   useEffect(() => {
     if (settingsDialogOpen && tab === 'data') {
       void loadBackups();
+      void loadWorkspaceStats();
     }
   }, [settingsDialogOpen, tab]);
+
+  const handleDeleteSavedCatalog = async (item: SavedArtistWorkspaceSummary) => {
+    setDeletingCatalogKey(item.key);
+    try {
+      await deleteSavedCatalogClient(item.query, item.scope);
+      pushToast(`Removed saved scrape for ${item.query}`, { tone: 'ok' });
+      await loadWorkspaceStats();
+    } catch {
+      pushToast('Failed to remove saved scrape.', { tone: 'danger' });
+    } finally {
+      setDeletingCatalogKey(null);
+    }
+  };
+
+  const handleClearSavedScrapes = async () => {
+    setClearingScrapes(true);
+    try {
+      await Promise.all([clearAllSavedCatalogsClient(), clearAllSavedResolvesClient()]);
+      setConfirmClearScrapes(false);
+      pushToast('Cleared all saved artist scrapes and resolve caches.', { tone: 'ok' });
+      await loadWorkspaceStats();
+    } catch {
+      pushToast('Failed to clear saved scrapes.', { tone: 'danger' });
+    } finally {
+      setClearingScrapes(false);
+    }
+  };
+
+  const formatStorageBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
 
   const handleRestoreBackup = async (filename: string) => {
     setRestoringFile(filename);
@@ -244,8 +307,8 @@ export const SettingsDialog: React.FC = () => {
                   </div>
                 </div>
                 <Switch
-                  checked={settings.catalogAutoLoadAll}
-                  onChange={(v) => updateSettings({ catalogAutoLoadAll: v })}
+                  checked={settings.autoLoadOnSearch || settings.catalogAutoLoadAll}
+                  onChange={(v) => updateSettings({ catalogAutoLoadAll: v, autoLoadOnSearch: v })}
                 />
               </div>
             </div>
@@ -253,6 +316,90 @@ export const SettingsDialog: React.FC = () => {
 
           {tab === 'data' && (
             <div className="space-y-4">
+              {/* Saved Workspace Storage (Server Disk + Browser Cache) */}
+              <div className="space-y-2.5 p-3 rounded border border-line bg-inset">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-fg flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-accent shrink-0" />
+                      <span>Saved Workspace Storage</span>
+                    </div>
+                    <div className="text-[12px] text-fg-muted tabular-nums mt-0.5">
+                      {workspaceStats ? (
+                        <>
+                          {workspaceStats.savedCatalogsCount} saved scrapes ·{' '}
+                          {workspaceStats.totalHydratedMetadata} hydrated ·{' '}
+                          {workspaceStats.totalEditedWorks} edited ·{' '}
+                          {workspaceStats.savedDraftsCount} drafts ·{' '}
+                          {workspaceStats.savedResolvesCount} resolves ·{' '}
+                          {formatStorageBytes(workspaceStats.totalBytes)}
+                        </>
+                      ) : loadingWorkspaceStats ? (
+                        'Loading workspace storage summary…'
+                      ) : (
+                        'Local server store + browser cache'
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={loadingWorkspaceStats}
+                      icon={<RefreshCw className="w-3.5 h-3.5" />}
+                      onClick={() => void loadWorkspaceStats()}
+                    >
+                      Refresh
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      icon={<Trash2 className="w-3.5 h-3.5" />}
+                      onClick={() => setConfirmClearScrapes(true)}
+                      disabled={
+                        savedCatalogs.length === 0 && (workspaceStats?.savedResolvesCount ?? 0) === 0
+                      }
+                    >
+                      Clear saved scrapes
+                    </Button>
+                  </div>
+                </div>
+
+                {savedCatalogs.length > 0 && (
+                  <div className="border border-line rounded divide-y divide-line max-h-44 overflow-y-auto bg-panel">
+                    {savedCatalogs.map((item) => (
+                      <div
+                        key={item.key}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-fg truncate">
+                            {item.query}{' '}
+                            <span className="text-[11px] font-normal text-fg-faint">
+                              ({item.scope})
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-fg-faint tabular-nums">
+                            {item.totalEntries} works · {item.hydratedCount} hydrated ·{' '}
+                            {item.editedCount} edited · Updated{' '}
+                            {new Date(item.updatedAt || item.savedAt).toLocaleString()}
+                          </div>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          loading={deletingCatalogKey === item.key}
+                          icon={<Trash2 className="w-3 h-3" />}
+                          onClick={() => void handleDeleteSavedCatalog(item)}
+                        >
+                          Remove
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="flex items-center justify-between p-3 rounded border border-line bg-inset">
                 <div>
                   <div className="text-[13px] font-medium text-fg">Local Search &amp; Lookup History</div>
@@ -334,6 +481,16 @@ export const SettingsDialog: React.FC = () => {
         title="Clear local histories?"
         description="This removes your recent artist searches and lookup history from this browser. Saved server curation data and backups are untouched."
         confirmLabel="Clear histories"
+        danger
+      />
+
+      <ConfirmDialog
+        open={confirmClearScrapes}
+        onClose={() => setConfirmClearScrapes(false)}
+        onConfirm={() => void handleClearSavedScrapes()}
+        title="Clear all saved artist scrapes?"
+        description="This deletes saved artist catalogs, cached metadata, and cached resolves from both the local server store and browser cache. Your settings, Compose drafts, and curation merge/split overrides are kept."
+        confirmLabel={clearingScrapes ? 'Clearing…' : 'Clear saved scrapes'}
         danger
       />
     </>
