@@ -4,6 +4,11 @@ import * as yauzl from 'yauzl';
 import { ArchiveInspector } from '../inspectors/ArchiveInspector.ts';
 import { inferScanlator } from '../parsers/ScanlatorInferrer.ts';
 import { cleanSingleDisplayTitle } from '../normalizers/TitleNormalizer.ts';
+import {
+  detectImageMagic,
+  isPrivateOrBlockedHost,
+  safeFetchWithRedirects,
+} from '../http/ssrfGuard.ts';
 import type {
   AcquisitionProbeResult,
   AcquisitionSegmentDraft,
@@ -15,6 +20,8 @@ import type {
   SplitThumbnailsResponse,
   StagedCbzChapterInfo,
 } from './types.ts';
+
+export { isPrivateOrBlockedHost };
 
 export interface AcquiredPageImage {
   bytes: Buffer;
@@ -103,48 +110,7 @@ const ALLOWED_ACQUISITION_HOST_PATTERNS: RegExp[] = [
   /^[a-z0-9-]+\.gold-usergeneratedcontent\.net$/i,
 ];
 
-/**
- * Checks whether a hostname is a loopback, link-local, or private IP/host that must never be fetched.
- */
-export function isPrivateOrBlockedHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!lower) return true;
-  if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower === 'metadata.google.internal'
-  ) {
-    return true;
-  }
-
-  // IPv4 literal check
-  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1]);
-    const b = Number(ipv4Match[2]);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-
-  // IPv6 loopback / unique local / link-local
-  if (
-    lower === '::1' ||
-    lower === '::' ||
-    lower.startsWith('fc') ||
-    lower.startsWith('fd') ||
-    lower.startsWith('fe80:')
-  ) {
-    return true;
-  }
-
-  return false;
-}
+// isPrivateOrBlockedHost is imported and re-exported from ../http/ssrfGuard.ts
 
 /**
  * Validates that an outbound acquisition or image CDN URL uses http/https,
@@ -1935,27 +1901,22 @@ export class AcquisitionEngine {
       }
 
       try {
-        const res = await fetch(allowedUrl.toString(), {
+        const res = await safeFetchWithRedirects(allowedUrl.toString(), {
           method: 'GET',
           headers: {
             'User-Agent': DEFAULT_UA,
             Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
             Referer: options.referer,
           },
-          redirect: 'follow',
-          signal: options.signal
-            ? AbortSignal.any([options.signal, AbortSignal.timeout(20000)])
-            : AbortSignal.timeout(20000),
+          maxBytes: MAX_IMAGE_BYTES,
+          maxRedirects: 5,
+          timeoutMs: 20000,
+          signal: options.signal,
+          validateUrl: isAllowedAcquisitionUrl,
         });
 
         if (!res.ok) {
           lastError = `HTTP ${res.status} from ${allowedUrl.hostname}`;
-          continue;
-        }
-
-        const finalUrl = isAllowedAcquisitionUrl(res.url);
-        if (!finalUrl) {
-          lastError = 'Image request redirected to an untrusted host.';
           continue;
         }
 
@@ -1965,15 +1926,23 @@ export class AcquisitionEngine {
           continue;
         }
 
-        const buf = Buffer.from(await res.arrayBuffer());
+        const buf = res.bytes;
         if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
           lastError = 'Image is empty or exceeds the 15 MB per-page cap.';
           continue;
         }
 
-        const mimeType = ALLOWED_IMAGE_MIMES.has(rawMime)
-          ? rawMime
-          : extToMime(allowedUrl.pathname.split('.').pop() || 'jpg');
+        const detectedMagic = detectImageMagic(buf);
+        if (!detectedMagic) {
+          lastError = 'Downloaded payload failed image magic-byte validation.';
+          continue;
+        }
+
+        const mimeType = ALLOWED_IMAGE_MIMES.has(detectedMagic)
+          ? detectedMagic
+          : ALLOWED_IMAGE_MIMES.has(rawMime)
+            ? rawMime
+            : extToMime(allowedUrl.pathname.split('.').pop() || 'jpg');
         const ext = mimeToExt(mimeType);
         return { bytes: buf, mimeType, ext };
       } catch (err) {

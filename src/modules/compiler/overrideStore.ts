@@ -103,14 +103,208 @@ function isSafeCoverUrl(value: unknown): value is string {
 }
 
 /**
- * Checks whether a user-authored regex pattern is syntactically valid and avoids
- * nested-quantifier catastrophic backtracking shapes.
+ * Structural regex safety analyzer that rejects patterns prone to catastrophic
+ * backtracking (ReDoS): nested quantifiers across arbitrary group depths (star-height > 1),
+ * quantified alternations with overlapping/ambiguous branches (e.g. `(a|a)+`, `(a|ab)+`, `([a-z]|a)+`),
+ * backreferences, lookarounds inside quantified groups, and excessive quantifier counts.
  */
+interface RegexGroupFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  hasWildcardOrClass: boolean;
+  hasLookaround: boolean;
+  branches: string[];
+  currentBranch: string;
+}
+
+function readQuantifierAt(pattern: string, index: number): { length: number; repeatsMultiple: boolean } | null {
+  const ch = pattern[index];
+  if (ch === '*' || ch === '+') {
+    const lazy = pattern[index + 1] === '?' ? 1 : 0;
+    return { length: 1 + lazy, repeatsMultiple: true };
+  }
+  if (ch === '?') {
+    const lazy = pattern[index + 1] === '?' ? 1 : 0;
+    return { length: 1 + lazy, repeatsMultiple: false };
+  }
+  if (ch === '{') {
+    const rest = pattern.slice(index);
+    const match = rest.match(/^\{(\d+)(?:,(\d*))?\}(\?)?/);
+    if (!match) return null;
+    const min = Number(match[1]);
+    const hasComma = match[0].includes(',');
+    const max = match[2] ? Number(match[2]) : hasComma ? Infinity : min;
+    return {
+      length: match[0].length,
+      repeatsMultiple: max > 1 || min > 1,
+    };
+  }
+  return null;
+}
+
+function areAlternationBranchesSafelyDisjoint(branches: string[]): boolean {
+  if (branches.length < 2) return true;
+  const seenLeadingChars = new Set<string>();
+  for (const raw of branches) {
+    // Empty branch inside a quantified alternation like (a|)+ is classic ReDoS
+    if (!raw) return false;
+    // Any metacharacter/class/escape wildcard at branch start could overlap
+    const first = raw[0];
+    if (
+      first === '.' ||
+      first === '[' ||
+      first === '(' ||
+      first === '\\' ||
+      first === '^' ||
+      first === '$'
+    ) {
+      return false;
+    }
+    const lower = first.toLowerCase();
+    if (seenLeadingChars.has(lower)) return false;
+    seenLeadingChars.add(lower);
+  }
+  return true;
+}
+
 export function isSafeRegexPattern(pattern: string): boolean {
   const trimmed = pattern.trim();
   if (!trimmed || trimmed.length > 160) return false;
-  // Reject obvious nested quantifiers like (a+)+, (.*)*, (\w+){2,}
-  if (/\([^)]*[+*?]\s*\)[+*?{]/.test(trimmed)) return false;
+
+  // Reject numeric or named backreferences (NP-complete matching risk)
+  if (/\\(?:[1-9]|k<[^>]+>)/.test(trimmed)) return false;
+
+  const stack: RegexGroupFrame[] = [
+    {
+      hasQuantifier: false,
+      hasAlternation: false,
+      hasWildcardOrClass: false,
+      hasLookaround: false,
+      branches: [],
+      currentBranch: '',
+    },
+  ];
+
+  let inCharClass = false;
+  let totalQuantifiers = 0;
+  let maxDepth = 0;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    const top = stack[stack.length - 1];
+
+    if (ch === '\\') {
+      const next = trimmed[i + 1];
+      if (!next) return false;
+      if (!inCharClass && /[dDwWsSpP]/.test(next)) {
+        top.hasWildcardOrClass = true;
+      }
+      top.currentBranch += `\\${next}`;
+      i += 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      top.currentBranch += ch;
+      if (ch === ']') {
+        inCharClass = false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      top.hasWildcardOrClass = true;
+      top.currentBranch += ch;
+      continue;
+    }
+
+    if (ch === '.') {
+      top.hasWildcardOrClass = true;
+      top.currentBranch += ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      let isLookaround = false;
+      if (trimmed[i + 1] === '?') {
+        const prefix = trimmed.slice(i + 2, i + 4);
+        if (prefix.startsWith('=') || prefix.startsWith('!') || prefix === '<=' || prefix === '<!') {
+          isLookaround = true;
+          top.hasLookaround = true;
+        }
+      }
+      stack.push({
+        hasQuantifier: false,
+        hasAlternation: false,
+        hasWildcardOrClass: false,
+        hasLookaround: isLookaround,
+        branches: [],
+        currentBranch: '',
+      });
+      maxDepth = Math.max(maxDepth, stack.length - 1);
+      if (maxDepth > 4) return false;
+      continue;
+    }
+
+    if (ch === '|') {
+      top.hasAlternation = true;
+      top.branches.push(top.currentBranch);
+      top.currentBranch = '';
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length <= 1) return false;
+      const closed = stack.pop()!;
+      closed.branches.push(closed.currentBranch);
+      const parent = stack[stack.length - 1];
+
+      const quant = readQuantifierAt(trimmed, i + 1);
+      if (quant) {
+        totalQuantifiers += 1;
+        if (totalQuantifiers > 12) return false;
+        if (quant.repeatsMultiple) {
+          // Star-height > 1: quantified group containing any inner quantifier
+          if (closed.hasQuantifier) return false;
+          // Lookaround inside a repeated group
+          if (closed.hasLookaround) return false;
+          // Quantified alternation with overlapping or wildcard branches (e.g. (a|a)+, (a|ab)+, (\w|a)+)
+          if (closed.hasAlternation && !areAlternationBranchesSafelyDisjoint(closed.branches)) {
+            return false;
+          }
+        }
+        parent.hasQuantifier = true;
+        i += quant.length;
+      }
+
+      if (closed.hasQuantifier) parent.hasQuantifier = true;
+      if (closed.hasWildcardOrClass) parent.hasWildcardOrClass = true;
+      if (closed.hasLookaround) parent.hasLookaround = true;
+      parent.currentBranch += '(...)';
+      continue;
+    }
+
+    const quant = readQuantifierAt(trimmed, i);
+    if (quant) {
+      totalQuantifiers += 1;
+      if (totalQuantifiers > 12) return false;
+      if (quant.repeatsMultiple) {
+        top.hasQuantifier = true;
+      }
+      // Reject adjacent ambiguous unbounded quantifiers like .*.* or \w+\w+
+      if (quant.repeatsMultiple && trimmed[i + quant.length] === '.' && readQuantifierAt(trimmed, i + quant.length + 1)?.repeatsMultiple) {
+        return false;
+      }
+      i += quant.length - 1;
+      continue;
+    }
+
+    top.currentBranch += ch;
+  }
+
+  if (inCharClass || stack.length !== 1) return false;
+
   try {
     // eslint-disable-next-line no-new
     new RegExp(trimmed, 'i');

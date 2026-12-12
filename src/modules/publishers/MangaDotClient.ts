@@ -7,6 +7,11 @@ import {
   type MangaDotCreateDraft,
 } from './MangaDotTagMapper.ts';
 import { buildCbzArchive } from '../pipeline/ChapterStitcher.ts';
+import {
+  detectImageMagic,
+  isPrivateOrBlockedHost,
+  safeFetchWithRedirects,
+} from '../http/ssrfGuard.ts';
 
 const MANGADOT_BASE_URL = 'https://mangadot.net';
 const DEFAULT_CREATE_PATH = '/api/manga/create-from-mangabaka';
@@ -210,6 +215,7 @@ function isAllowedCoverUrl(rawUrl: string): URL | null {
     if (parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password) return null;
     const host = parsed.hostname.toLowerCase();
+    if (isPrivateOrBlockedHost(host)) return null;
     const matched = ALLOWED_COVER_HOST_PATTERNS.some((re) => re.test(host));
     return matched ? parsed : null;
   } catch {
@@ -388,34 +394,38 @@ export class MangaDotClient {
       );
     }
 
-    const res = await fetch(validatedUrl.toString(), {
+    const res = await safeFetchWithRedirects(validatedUrl.toString(), {
       method: 'GET',
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         Accept: 'image/*,*/*;q=0.8',
       },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
+      maxBytes: MAX_COVER_BYTES,
+      maxRedirects: 5,
+      timeoutMs: 15000,
+      validateUrl: isAllowedCoverUrl,
     });
 
     if (!res.ok) {
       throw new Error(`Failed to fetch cover image from source (HTTP ${res.status}).`);
     }
 
-    const finalUrl = isAllowedCoverUrl(res.url);
-    if (!finalUrl) {
-      throw new Error('Cover URL redirected to an untrusted host.');
-    }
-
-    const rawMime = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
-    const mimeType = ALLOWED_IMAGE_MIMES.has(rawMime) ? rawMime : 'image/jpeg';
-    const arrayBuffer = await res.arrayBuffer();
-    const bytes = Buffer.from(arrayBuffer);
-
+    const bytes = res.bytes;
     if (bytes.length === 0 || bytes.length > MAX_COVER_BYTES) {
       throw new Error('Fetched cover image is empty or exceeds the 10 MB size cap.');
     }
+
+    const detectedMagic = detectImageMagic(bytes);
+    const rawMime = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!detectedMagic) {
+      throw new Error('Fetched cover image did not match a valid image file signature.');
+    }
+    const mimeType = ALLOWED_IMAGE_MIMES.has(detectedMagic)
+      ? detectedMagic
+      : ALLOWED_IMAGE_MIMES.has(rawMime)
+        ? rawMime
+        : 'image/jpeg';
 
     const ext = mimeToExt(mimeType);
     return { bytes, mimeType, filename: `cover.${ext}` };

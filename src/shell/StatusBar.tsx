@@ -59,9 +59,9 @@ export const StatusBar: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => openSystemTab('architecture')}
+          onClick={() => openSystemTab('quality')}
           className="hover:text-fg transition-colors cursor-pointer tabular-nums"
-          title="Open sourcers registry"
+          title="Open Quality & Source Health diagnostics"
         >
           <StatusDot
             tone="ok"

@@ -592,7 +592,11 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   // Debounced persistence of the active artist catalog, hydrated metadata, and chapter edits
   // to both browser IndexedDB and the durable server store (data/workspace/catalogs/).
   useEffect(() => {
-    if (!catalog || !catalog.query?.trim() || searching || isHydratingWorkspaceRef.current) return;
+    if (!catalog || !catalog.query?.trim() || searching) return;
+    if (isHydratingWorkspaceRef.current) {
+      isHydratingWorkspaceRef.current = false;
+      return;
+    }
     if (workspacePersistTimerRef.current !== null) {
       window.clearTimeout(workspacePersistTimerRef.current);
     }
@@ -702,9 +706,6 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
               detectedAliases: restoredCatalog.detectedAliases,
               timestamp: savedWorkspace.savedAt || new Date().toISOString(),
             });
-            window.setTimeout(() => {
-              isHydratingWorkspaceRef.current = false;
-            }, 0);
             return;
           }
         } catch {
@@ -1079,6 +1080,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
     isEntryExcluded,
     isSeriesExcluded,
     jobs.localStorageStatus?.records,
+    resolvedCache,
     seriesGroups,
     sessionEdits,
     uploadRecords,

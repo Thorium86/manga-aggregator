@@ -588,12 +588,12 @@ export function toHalfWidthDigits(input: string): string {
  */
 export function normalizeSeriesTitleKey(raw: string): string {
   if (!raw) return '';
-  return toHalfWidthDigits(raw)
+  return toHalfWidthDigits(raw.normalize('NFKC'))
     .replace(/×/g, 'x')
     .replace(/[\[【][^\]】]*[\]】]/g, ' ')
     .replace(/[(\（][^()（）]*[)\）]/g, ' ')
     .replace(/[\{｛][^}｝]*[\}｝]/g, ' ')
-    .replace(/[\s　\-–—_.,!?！？。、「」『』~〜～:：;；・'"`+＋/／]+/g, '')
+    .replace(/[\s　\-–—_.,!?！？。、「」『』~〜～:：;；・'"`+＋/／♡♥❤☆★♪♫]+/g, '')
     .toLowerCase()
     .trim();
 }

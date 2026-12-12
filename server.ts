@@ -79,6 +79,18 @@ import type {
   PipelineChapterDraft,
   PipelineTargetMode,
 } from './src/modules/pipeline/types.ts';
+import {
+  closeSharedHubDatabase,
+  getSharedHubDatabase,
+} from './src/modules/db/HubDatabase.ts';
+import { LocalSearchIndex } from './src/modules/db/LocalSearchIndex.ts';
+import { migrateLegacyJsonToSqlite } from './src/modules/db/legacyMigrator.ts';
+import { sharedAdaptiveHostLimiter } from './src/modules/http/AdaptiveHostLimiter.ts';
+import { sharedSingleFlight } from './src/modules/http/SingleFlight.ts';
+import { sharedSourceRegistry } from './src/sources/registry.ts';
+import { getRecentParseIssues } from './src/sources/schemas.ts';
+import { buildSeedLabeledPairs, loadLabeledCorpusFile } from './src/eval/labels.ts';
+import { evaluateLinkerCorpus } from './src/eval/linkerEval.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -118,7 +130,23 @@ const artistCatalogAggregator = new ArtistCatalogAggregator(
     enableTimingLogs: true,
   }
 );
+const hubDb = getSharedHubDatabase();
+const localSearchIndex = new LocalSearchIndex(hubDb);
+try {
+  migrateLegacyJsonToSqlite(hubDb);
+} catch (err) {
+  console.warn('Legacy JSON->SQLite migration skipped:', err instanceof Error ? err.message : err);
+}
+
+sharedSourceRegistry.registerSourcerModule(dlsiteSourcer, { minDelayMs: 800 });
+sharedSourceRegistry.registerSourcerModule(ehentaiSourcer, { minDelayMs: 1500 });
+sharedSourceRegistry.registerSourcerModule(mangaUpdatesSourcer, { minDelayMs: 500 });
+sharedSourceRegistry.registerSourcerModule(nhentaiSourcer, { minDelayMs: 1200 });
+sharedSourceRegistry.registerSourcerModule(mangaDexSourcer, { minDelayMs: 350 });
+
 const master = new MasterClient(parser);
+master.setSourceRegistry(sharedSourceRegistry);
+master.setTelemetryDb(hubDb);
 master.registerSourcer(dlsiteSourcer);
 master.registerSourcer(ehentaiSourcer);
 master.registerSourcer(mangaUpdatesSourcer);
@@ -2975,6 +3003,111 @@ export function createApiApp(options?: CreateApiAppOptions) {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // Workstream A7 / B5 / B7 / C8 / C11: Quality, Source Health & Local FTS5 Search
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/system/quality', (_req: Request, res: Response) => {
+    const corpusPath = path.resolve('data', 'eval', 'labels.json');
+    const loadedCorpus = loadLabeledCorpusFile(corpusPath);
+    const evalPairs =
+      loadedCorpus && loadedCorpus.pairs.length > 0
+        ? loadedCorpus.pairs
+        : buildSeedLabeledPairs();
+    const evalReport = evaluateLinkerCorpus(evalPairs);
+
+    res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      politeMode: sharedAdaptiveHostLimiter.isPoliteMode(),
+      sources: sharedSourceRegistry.getHealthReports(),
+      cache: sharedResponseCache.getStats(),
+      singleFlight: sharedSingleFlight.getStats(),
+      database: hubDb.getStats(),
+      recentParseIssues: getRecentParseIssues(25),
+      unmappedTags: hubDb.listTopUnmappedTags(25),
+      linkerEval: {
+        totalPairs: evalReport.pairwise.total,
+        precision: evalReport.pairwise.precision,
+        recall: evalReport.pairwise.recall,
+        f1: evalReport.pairwise.f1,
+        wrongMerges: evalReport.pairwise.wrongMerges,
+        borderlineRate: evalReport.pairwise.borderlineRate,
+        bcubedF1: evalReport.bcubed.f1,
+      },
+    });
+  });
+
+  app.patch('/api/system/sources/:id/policy', jsonSmall, (req: Request, res: Response) => {
+    const rawId = typeof req.params.id === 'string' ? req.params.id.trim().toLowerCase() : '';
+    const plugin = sharedSourceRegistry.getPlugin(rawId);
+    if (!plugin) {
+      res.status(404).json({ ok: false, error: `Unknown source plugin "${rawId}".` });
+      return;
+    }
+
+    const patch: { enabled?: boolean; minDelayMs?: number; maxConcurrency?: number } = {};
+    if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
+    if (typeof req.body?.minDelayMs === 'number' && Number.isFinite(req.body.minDelayMs)) {
+      patch.minDelayMs = req.body.minDelayMs;
+    }
+    if (typeof req.body?.maxConcurrency === 'number' && Number.isFinite(req.body.maxConcurrency)) {
+      patch.maxConcurrency = req.body.maxConcurrency;
+    }
+
+    const policy = sharedSourceRegistry.updatePolicy(plugin.id, patch);
+    res.json({
+      ok: true,
+      sourceId: plugin.id,
+      policy,
+      sources: sharedSourceRegistry.getHealthReports(),
+    });
+  });
+
+  app.post('/api/system/polite-mode', jsonSmall, (req: Request, res: Response) => {
+    const enabled = Boolean(req.body?.enabled);
+    sharedAdaptiveHostLimiter.setPoliteMode(enabled);
+    res.json({
+      ok: true,
+      politeMode: sharedAdaptiveHostLimiter.isPoliteMode(),
+    });
+  });
+
+  app.post('/api/system/db/backup', jsonSmall, (_req: Request, res: Response) => {
+    try {
+      const backupPath = hubDb.createRollingBackup();
+      const integrity = hubDb.checkIntegrity();
+      res.json({
+        ok: true,
+        backupCreated: Boolean(backupPath),
+        backupName: backupPath ? path.basename(backupPath) : null,
+        integrityOk: integrity.ok,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Database backup failed.',
+      });
+    }
+  });
+
+  app.get('/api/search/local', (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const rawLimit = Number(req.query.limit ?? 30);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 30;
+    if (!q) {
+      res.json({ ok: true, query: '', totalIndexed: localSearchIndex.countIndexed(), hits: [] });
+      return;
+    }
+    const hits = localSearchIndex.search(q, limit);
+    res.json({
+      ok: true,
+      query: q,
+      totalIndexed: localSearchIndex.countIndexed(),
+      hits,
+    });
+  });
+
   // Consistent JSON error responses for malformed JSON or oversized payloads
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (!err || typeof err !== 'object') {
@@ -3016,11 +3149,12 @@ async function startServer() {
 
   if (!serveStaticDist) {
     const { createServer: createViteServer } = await import('vite');
-    const disableHmr = process.env.DISABLE_HMR === 'true';
+    const disableHmr = process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: disableHmr ? false : { server: httpServer },
+        ...(disableHmr ? { ws: false as const } : {}),
         watch: disableHmr
           ? null
           : {
@@ -3035,6 +3169,62 @@ async function startServer() {
       appType: 'spa',
     });
     viteServer = vite;
+    if (disableHmr) {
+      const noWsViteClientJs = [
+        'const sheetsMap = new Map();',
+        'const linkSheetsMap = new Map();',
+        'if (typeof document !== "undefined") {',
+        '  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => sheetsMap.set(el.getAttribute("data-vite-dev-id"), el));',
+        '  document.querySelectorAll(\'link[rel="stylesheet"][data-vite-dev-id]\').forEach((el) => linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el));',
+        '}',
+        'let lastInsertedStyle;',
+        'function updateStyle(id, content) {',
+        '  if (linkSheetsMap.has(id)) return;',
+        '  let style = sheetsMap.get(id);',
+        '  if (!style) {',
+        '    style = document.createElement("style");',
+        '    style.setAttribute("type", "text/css");',
+        '    style.setAttribute("data-vite-dev-id", id);',
+        '    style.textContent = content;',
+        '    if (!lastInsertedStyle) {',
+        '      document.head.appendChild(style);',
+        '      setTimeout(() => { lastInsertedStyle = undefined; }, 0);',
+        '    } else {',
+        '      lastInsertedStyle.insertAdjacentElement("afterend", style);',
+        '    }',
+        '    lastInsertedStyle = style;',
+        '  } else if (style.textContent !== content) {',
+        '    style.textContent = content;',
+        '  }',
+        '  sheetsMap.set(id, style);',
+        '}',
+        'function removeStyle(id) {',
+        '  if (linkSheetsMap.has(id)) {',
+        '    document.querySelectorAll(`link[rel="stylesheet"][data-vite-dev-id="${CSS.escape(id)}"]`).forEach((el) => el.remove());',
+        '    linkSheetsMap.delete(id);',
+        '  }',
+        '  const style = sheetsMap.get(id);',
+        '  if (style) { document.head.removeChild(style); sheetsMap.delete(id); }',
+        '}',
+        'function createHotContext() {',
+        '  return { data: {}, accept() {}, acceptExports() {}, dispose() {}, prune() {}, decline() {}, invalidate() {}, on() {}, off() {}, send() {} };',
+        '}',
+        'function injectQuery(url, queryToInject) {',
+        '  if (url[0] !== "." && url[0] !== "/") return url;',
+        '  const pathname = url.replace(/[?#].*$/, "");',
+        '  const { search, hash } = new URL(url, "http://vite.dev");',
+        '  return `${pathname}?${queryToInject}${search ? "&" + search.slice(1) : ""}${hash || ""}`;',
+        '}',
+        'class ErrorOverlay extends HTMLElement {}',
+        'export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle };',
+      ].join('\n');
+
+      app.get('/@vite/client', (_req: Request, res: Response) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(noWsViteClientJs);
+      });
+    }
     app.use(vite.middlewares);
   } else {
     app.use(
@@ -3101,6 +3291,11 @@ async function startServer() {
         console.error('Error closing Vite dev server:', err);
       }
       httpServer.close(() => {
+        try {
+          closeSharedHubDatabase();
+        } catch {
+          // ignore close error on shutdown
+        }
         clearTimeout(forceExitTimer);
         process.exit(0);
       });

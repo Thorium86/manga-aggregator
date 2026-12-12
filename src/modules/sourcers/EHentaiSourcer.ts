@@ -20,6 +20,11 @@ import {
   sharedResponseCache,
 } from '../cache/PersistentResponseCache.ts';
 import { sanitizeTitleText } from '../normalizers/TextSanitizer.ts';
+import { MicroBatcher } from '../http/SingleFlight.ts';
+import {
+  EHentaiGDataResponseSchema,
+  validateUpstreamPayload,
+} from '../../sources/schemas.ts';
 
 interface EHentaiGMetadataEntry {
   gid?: number | string;
@@ -90,11 +95,13 @@ export class EHentaiSourcer implements ISourcerModule {
   private minDelayMs: number;
   private burstCount = 0;
   private cache: PersistentResponseCache | null;
+  private gdataBatcher: MicroBatcher<{ gid: string; token: string }, EHentaiGMetadataEntry>;
 
   constructor(options?: {
     minDelayMs?: number;
     timeoutMs?: number;
     cache?: PersistentResponseCache | null;
+    batchWindowMs?: number;
   }) {
     this.minDelayMs = options?.minDelayMs ?? 1500;
     this.cache = options?.cache === null ? null : (options?.cache ?? sharedResponseCache);
@@ -108,6 +115,12 @@ export class EHentaiSourcer implements ISourcerModule {
         'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
         Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
       },
+    });
+    this.gdataBatcher = new MicroBatcher({
+      maxBatchSize: 25,
+      windowMs: options?.batchWindowMs ?? 25,
+      keyOf: (item) => `${item.gid}/${item.token.toLowerCase()}`,
+      dispatchBatch: (items) => this.dispatchGdataBatch(items),
     });
   }
 
@@ -272,21 +285,18 @@ export class EHentaiSourcer implements ISourcerModule {
     await sharedHostThrottleQueue.schedule('e-hentai.org', requiredDelay, async () => {});
   }
 
-  private async fetchGalleryMetadata(
-    gid: string,
-    token: string
-  ): Promise<EHentaiGMetadataEntry | null> {
-    const cacheKey = `${gid}/${token.toLowerCase()}`;
-    const cached = this.cache?.get<EHentaiGMetadataEntry>('eh-gdata', cacheKey);
-    if (cached?.hit && cached.value) {
-      return cached.value;
-    }
+  private async dispatchGdataBatch(
+    items: Array<{ gid: string; token: string }>
+  ): Promise<Map<string, EHentaiGMetadataEntry>> {
+    const out = new Map<string, EHentaiGMetadataEntry>();
+    if (items.length === 0) return out;
+
     await this.throttle();
     const res = await this.http.post<EHentaiGDataResponse>(
       EH_API_URL,
       {
         method: 'gdata',
-        gidlist: [[Number(gid), token]],
+        gidlist: items.map((i) => [Number(i.gid), i.token]),
         namespace: 1,
       },
       {
@@ -296,17 +306,49 @@ export class EHentaiSourcer implements ISourcerModule {
       }
     );
 
-    if (res.data?.error) {
-      throw new Error(`E-Hentai API error: ${res.data.error}`);
+    const validated = validateUpstreamPayload(
+      this.name,
+      'EHentaiGDataResponse',
+      EHentaiGDataResponseSchema,
+      res.data
+    );
+    const payload = validated.ok ? validated.data : res.data;
+
+    if (payload?.error) {
+      throw new Error(`E-Hentai API error: ${payload.error}`);
     }
 
-    const entries = res.data?.gmetadata;
+    const entries = payload?.gmetadata;
     if (!Array.isArray(entries) || entries.length === 0) {
-      return null;
+      return out;
     }
 
-    this.cache?.set('eh-gdata', cacheKey, entries[0], DISCOVERY_PAGE_TTL_MS);
-    return entries[0];
+    for (let idx = 0; idx < entries.length; idx++) {
+      const entry = entries[idx] as EHentaiGMetadataEntry;
+      const reqItem = items[idx];
+      const entryGid = entry?.gid !== undefined ? String(entry.gid) : reqItem?.gid;
+      const entryToken = (entry?.token || reqItem?.token || '').toLowerCase();
+      if (!entryGid || !entryToken) continue;
+      const key = `${entryGid}/${entryToken}`;
+      out.set(key, entry);
+      if (!entry.error && !entry.expunged) {
+        this.cache?.set('eh-gdata', key, entry, DISCOVERY_PAGE_TTL_MS);
+      }
+    }
+    return out;
+  }
+
+  private async fetchGalleryMetadata(
+    gid: string,
+    token: string
+  ): Promise<EHentaiGMetadataEntry | null> {
+    const normalizedToken = token.toLowerCase();
+    const cacheKey = `${gid}/${normalizedToken}`;
+    const cached = this.cache?.get<EHentaiGMetadataEntry>('eh-gdata', cacheKey);
+    if (cached?.hit && cached.value) {
+      return cached.value;
+    }
+    return this.gdataBatcher.load({ gid, token: normalizedToken });
   }
 
   private async searchBestMatch(query: ParsedQuery): Promise<SearchCandidate | null> {

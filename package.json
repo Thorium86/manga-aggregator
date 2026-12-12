@@ -12,6 +12,9 @@
     "start:prod": "node -e \"process.env.NODE_ENV='production'; import('./server.ts')\"",
     "cli": "tsx src/index.ts",
     "test": "node --import tsx --test \"src/tests/*.test.ts\"",
+    "eval": "tsx scripts/eval/linker-eval.ts",
+    "eval:labels": "tsx scripts/eval/extract-labels.ts",
+    "bench": "tsx scripts/bench/compile-scaling.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "node -e \"import('node:fs').then((fs)=>{fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});})\"",
@@ -31,12 +34,14 @@
     "compression": "^1.8.2",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "fast-check": "^4.11.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
-    "yauzl": "^3.4.0"
+    "yauzl": "^3.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

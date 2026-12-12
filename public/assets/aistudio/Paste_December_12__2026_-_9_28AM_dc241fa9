@@ -1,0 +1,1157 @@
+# Manga Metadata Hub — Architecture Evolution & Improvement Blueprint
+
+> **Subject:** `Thorium86/manga-aggregator` ("Manga Metadata Hub")
+> **Purpose:** A detailed, sequenced plan to make the hub faster, more accurate, more reliable, and easier to extend into a genuinely powerful metadata workbench.
+> **Audience:** The maintainer, plus any AI coding agent or contributor implementing the work.
+> **Snapshot reviewed:** `main` at commit `d204cf8` (12 commits), December 2026.
+
+---
+
+## 0. How to read this document
+
+### 0.1 Evidence legend
+
+Every claim in this document carries one of four evidence levels. Treat them differently.
+
+| Tag | Meaning | How much to trust it |
+| --- | --- | --- |
+| **[Measured]** | I ran code or a benchmark in a sandbox and observed the result. | High, but numbers are from a sandbox and synthetic data. Re-measure on your machine. |
+| **[Verified]** | I read the relevant code and confirmed the behavior or absence of a feature. | High for what I read. I did not read all ~62k lines. |
+| **[Proposal]** | A design recommendation. | It is my judgment. Validate it with the eval harness (Workstream A) before committing. |
+| **[Unverified]** | An assumption about an external system (a site's API, a library's behavior, Node versions). | Check before relying on it. |
+
+### 0.2 What I did *not* do
+
+- I did not run the app against the live sources (DLsite, E-Hentai, nHentai, MangaDex, MangaUpdates). The sandbox could not reach them. **Any statement about live scraping accuracy is unverified.**
+- I did not render the React UI or read every component.
+- I did not read all of `fieldPolicy.ts`, `SeriesMergePlanner.ts`, `CatalogLoadAll.ts`, or `TitleNormalizer.ts` line-by-line. Where a proposal overlaps code I only skimmed, it is flagged.
+- Effort estimates are rough ranges for one experienced developer, not commitments.
+
+### 0.3 A correction to the earlier review
+
+In the earlier code review I reported "132 silent catch blocks." That figure came from a loose grep that matched *every* binding-less `catch {` and overstated the problem. A proper parse gives:
+
+| Measure **[Measured]** | Count |
+| --- | --- |
+| Non-test `catch` blocks | 227 |
+| Truly empty | 1 |
+| Comment-only (swallow with no action) | 75 |
+| Contain any `console.*` logging | 3 |
+
+So **76 of 227 swallow the error entirely and only 3 log**. Many of those are legitimately non-fatal (cache writes, optional parsing), but there is no policy and almost no telemetry. See **J7**.
+
+### 0.4 Item numbering
+
+Work is grouped into lettered **workstreams** (A–J). Each item has an ID such as `C3` so you can refer to it in issues and commits. Each item uses this template:
+
+- **Problem / Evidence** — what is wrong or missing, and how I know.
+- **Proposal** — what to build.
+- **Design notes** — interfaces, schemas, algorithms.
+- **Acceptance criteria** — how you know it is done.
+- **Effort / Risk** — rough size and what could go wrong.
+
+---
+
+## 1. Executive summary
+
+### 1.1 The thesis
+
+The hub already has unusually good *domain logic* for a hobby project: a two-pass anchor-based resolver, a constrained union-find linker with hard cannot-link rules, deterministic CBZ construction, golden-fixture tests, and careful input limits. The weaknesses are not in the ideas. They are in four structural gaps:
+
+1. **No measurement loop.** Accuracy is governed by hand-tuned constants validated against two fixtures. You collect high-quality human corrections (merges, splits, borderline decisions) and then do not use them to improve the system.
+2. **Throughput is gated by politeness delays, not by compute.** Per-host sleeps dominate wall-clock time, and only one of five sources handles `429`/`Retry-After`.
+3. **State and jobs are fragmented.** About 59 synchronous file operations across five JSON stores, four separate in-memory job managers, and a full-workbench-blob sync from the browser. Jobs die on restart.
+4. **Extension is expensive.** Adding a source touches a type union, positional constructor arguments, the aggregator, `server.ts`, and the UI.
+
+### 1.2 The ten changes that matter most
+
+| # | Change | Workstream | Primary gain | Effort | Do it when |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Evaluation harness over your own curation labels | A | Accuracy (makes all other accuracy work measurable) | S | **First** |
+| 2 | SQLite as the single state store (+ eviction, op log) | B | Reliability, speed, queryability | M | Phase 1 |
+| 3 | Adaptive per-host limiter + circuit breaker + single-flight | C | Speed, resilience | S | Phase 2 |
+| 4 | Batch E-Hentai/MangaDex lookups; negative caching | C | Speed (potentially 5–20× fewer requests) | S | Phase 2 |
+| 5 | Durable unified job queue + SSE | F | Reliability, UX | M | Phase 2 |
+| 6 | Streaming CBZ builder + file-based TUS uploads | F | Memory safety, scale | S | Phase 2 |
+| 7 | Learned linker scorer + active-learning review queue | D | Accuracy | M | Phase 3 |
+| 8 | Cover perceptual hashing + stronger title similarity | D | Accuracy (cross-language matching) | M | Phase 3 |
+| 9 | `Source` plugin contract + recorded-HTTP contract tests | C | Extensibility, scraper durability | M | Phase 4 |
+| 10 | Library scanner, watchlist, and sidecar export | I | New capability | L | Phase 5 |
+
+### 1.3 What not to do
+
+- **Do not rewrite.** The domain logic is the valuable part. Every proposal here is incremental and gated by tests.
+- **Do not add an LLM to the matching path** as a decider. LLM assist is proposed only as an optional *proposer* with human confirmation (see **I12**).
+- **Do not tune weights by feel** after Workstream A exists. If a change does not move the eval numbers, it does not ship.
+
+---
+
+## 2. Baseline: what exists today
+
+### 2.1 Architecture snapshot **[Verified]**
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ React 19 SPA (Vite 8, Tailwind 4)                                        │
+│  Catalog • Compose • Resolve • Jobs • Archives • Settings                │
+│  WorkbenchContext (1,258 lines) ── debounced full-state PUT every 350ms  │
+└───────────────┬──────────────────────────────────────────────────────────┘
+                │ JSON/NDJSON + polling (GET /jobs/:id)
+┌───────────────▼──────────────────────────────────────────────────────────┐
+│ Express 4 — server.ts (3,143 lines, ~60 routes, no auth)                 │
+│  incl. ~600 lines of inline test-runner behind /api/tests                │
+└───┬──────────────────┬──────────────────┬──────────────────┬─────────────┘
+    │                  │                  │                  │
+┌───▼────────┐  ┌──────▼───────┐  ┌───────▼────────┐  ┌──────▼───────────┐
+│MasterClient│  │ArtistCatalog │  │Upload pipeline │  │Persistence       │
+│ 2-pass     │  │ Aggregator   │  │ Acquisition    │  │ 5 JSON/file      │
+│ anchor     │  │ + compiler/  │  │ Stitcher (CBZ) │  │ stores, sync fs  │
+│ resolve    │  │ linker (DSU) │  │ MangaDotClient │  │ .cache/, data/   │
+│ + ONNX     │  │ + curation   │  │ (TUS 1.0)      │  │                  │
+└───┬────────┘  └──────┬───────┘  └───────┬────────┘  └──────────────────┘
+    │                  │                  │
+┌───▼──────────────────▼──────────────────▼────────────────────────────────┐
+│ 5 Sourcers: DLsite • E-Hentai • MangaUpdates • nHentai • MangaDex        │
+│ axios (sourcers) + fetch (acquisition/cover) — two HTTP stacks           │
+│ HostThrottleQueue: fixed per-host min-delay (800–4500 ms)                │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 Strengths to preserve **[Verified]**
+
+These are domain invariants and engineering choices that the rest of this document must not break:
+
+- **Two-pass anchor resolution.** Pass 1 fans out to all sources; the best match becomes the *anchor*; unmatched/rejected sources are re-queried with the anchor's Japanese title or RJ code. This is genuinely smart and should be kept.
+- **Hard cannot-link constraints** in the linker, with a constrained union-find that refuses merges violating them, plus persisted `forcedMerges`/`forcedSplits`/`borderlineDecisions`.
+- **MangaDex excluded from descriptions**; DLsite preferred for synopses; no invented descriptions (blank beats wrong).
+- **Deterministic CBZ output** (fixed timestamps), at most one uploadable "Ch. 00 — Complete Edition" per series per language.
+- **Safe path handling**: SHA-256 key hashing plus resolved-path containment checks.
+- **Atomic writes** (tmp + rename) in `WorkspacePersistenceStore`.
+- **Job-map pruning** in all four managers; staged-CBZ TTL eviction.
+- **Strict TypeScript** passes (`tsc` 7 defaults to strict) with a single `any`.
+- **174 passing tests**, including golden fixtures for catalog compilation.
+- **Per-route body limits** and explicit validation on most inputs.
+
+### 2.3 Measured findings **[Measured]** unless noted
+
+| Finding | Number | Source of the number |
+| --- | --- | --- |
+| `compileCatalog` time at 12 / 150 / 300 / 600 / 1,200 entries | 37 / 80 / 208 / 638 / 1,526 ms | Synthetic scale-up of the `minamoto` fixture |
+| Scaling shape | 4× entries (300→1,200) ≈ 7× time | Same benchmark. Superlinear, not catastrophic |
+| E-Hentai inter-request delay | 1.5 s, escalating to 4.5 s after every 4th request | `EHentaiSourcer.ts:270` **[Verified]** |
+| Other per-host delays | DLsite 0.8 s, nHentai 1.2 s, MangaUpdates 0.6 s, MangaDex 0.45 s | Sourcer constructors **[Verified]** |
+| Sources that handle `429`/`Retry-After` | 1 of 5 (nHentai) | grep **[Verified]** |
+| Tag dictionary (JP→EN) size | 91 entries | `TagNormalizer.getDictionarySize()` |
+| MangaDot tag allowlist | 99 tags | `MangaDotTagMapper.ts` **[Verified]** |
+| Whole-archive buffering | Entire CBZ in memory; cap 500 MB per Ch.00; batch concurrency 8 | `ChapterStitcher.ts`, `AcquisitionEngine.ts`, `CatalogBatchManager.ts` **[Verified]** |
+| Sync fs calls in stores | ~59 (`cache/*`, `overrideStore`, `LocalChapterStore`) | grep **[Verified]** |
+| Non-test `catch` blocks that swallow with no action | 76 of 227 | AST-less parse **[Measured]** |
+| ReDoS guard accepts catastrophic patterns | 27–60 s block at n=32 | See Appendix A, bug 2 **[Measured]** |
+| Raw-HTML snapshot tests for sourcers | 0 | `src/tests/fixtures` listing **[Verified]** |
+| Schema validation library (zod, etc.) | none | `package.json` **[Verified]** |
+| Job progress transport | polling | no `EventSource`/WebSocket usage **[Verified]** |
+
+**Interpretation.** CPU time in the linker is *not* your current bottleneck. Waiting on politeness delays is. Accuracy work is currently *unmeasurable*, which is the more urgent problem.
+
+### 2.4 Estimated time cost of the current E-Hentai path **[Proposal — estimate]**
+
+The delay pattern is 1.5 s, 1.5 s, 1.5 s, 4.5 s, repeating (average ≈ 2.25 s). If each of 100 works makes one single-gallery `gdata` call, that is about **225 seconds (≈ 3.75 min) of pure waiting** for E-Hentai alone, and other sources run in parallel but are bounded by the same shape. Batching 25 galleries per `gdata` call (which the API supports and the code already does on one path, `EHentaiSourcer.ts:814`) reduces 100 calls to 4. This is an estimate derived from the code's delays, not a live measurement.
+
+---
+
+## 3. Guiding principles
+
+1. **Measure before you optimize.** No accuracy or speed change merges without a number.
+2. **Human decisions are data.** Every merge, split, rejection, and tag mapping is a label. Capture them durably and reuse them.
+3. **Fail soft, never fail silent.** A source being down degrades one field; it never blanks a result, and it always shows up in a health view.
+4. **Be a polite client.** Adaptive limits, honoring `Retry-After`, caching aggressively, batching. This is both ethical and the way to avoid bans.
+5. **One way to do each thing.** One HTTP stack, one state store, one job queue, one validation layer.
+6. **Explainability is a feature.** Every automated decision (link, tag map, field winner) must be inspectable in the UI.
+7. **Local-first and private.** The tool runs on the user's machine; secrets never reach the browser bundle; network exposure is opt-in.
+8. **Incremental migration.** Strangler pattern: new components sit beside old ones behind flags, with golden tests guarding behavior.
+
+### 3.1 Explicit non-goals
+
+- Becoming a hosted multi-tenant SaaS. (Some items, like auth modes, keep that door ajar but it is not the target.)
+- Replacing the human curation workflow with full automation. The goal is to *reduce* review load and make it faster, not eliminate it.
+- Supporting every metadata site. Depth and reliability on a few sources beat shallow coverage of many.
+
+---
+
+## 4. Roadmap overview
+
+### 4.1 Dependency graph
+
+```mermaid
+flowchart TD
+  A[A: Eval & quality infra] --> D[D: Matching & linking]
+  A --> E[E: Fields & normalization]
+  B[B: SQLite data layer] --> F[F: Durable job queue]
+  B --> C[C: Source layer]
+  B --> D
+  C --> F
+  G[G: Server architecture] --> F
+  G --> H[H: Frontend]
+  F --> H
+  D --> I[I: New features]
+  E --> I
+  F --> I
+  C --> I
+  J[J: DevEx & ops] -.-> A
+  J -.-> G
+```
+
+### 4.2 Phases
+
+| Phase | Theme | Workstream items | Outcome |
+| --- | --- | --- | --- |
+| **0** | Stabilize | Appendix A fixes, J1–J3 | Clean install, CI, known bugs closed |
+| **1** | Foundations | A1–A4, B1–B4, G1–G3 | Measurable accuracy; one state store; typed, modular server |
+| **2** | Speed & reliability | C1–C6, F1–F6, G5 | Faster loads, durable jobs, safe uploads, hardened network posture |
+| **3** | Accuracy | D1–D6, E1–E4 | Learned linker, better similarity, cover hashing, better tag mapping |
+| **4** | Extensibility | C7–C10, G6–G8, H1–H3 | Plugin sources, contract tests, workers, observability, modern UI state |
+| **5** | Features | I1–I8, E5–E10 | Library reconcile, watchlist, sidecars, rules, inbox |
+| **6** | Advanced | D7–D11, I9–I16, H4–H8 | Identity graph, smart assist, plugin SDK, polish |
+
+### 4.3 Rough timeline **[Proposal — rough]**
+
+Assuming one developer working part-time on a hobby project, treat these as relative sizes, not dates. **S** ≈ a day or two, **M** ≈ a week, **L** ≈ several weeks.
+
+| Phase | Relative size |
+| --- | --- |
+| 0 | S |
+| 1 | M–L |
+| 2 | L |
+| 3 | L |
+| 4 | L |
+| 5 | L–XL |
+| 6 | open-ended |
+
+---
+
+# Workstream A — Evaluation & Quality Infrastructure
+
+> **Why first:** every accuracy claim in the rest of this document is a hypothesis until this exists. It is also the cheapest high-leverage item, because the labeled data is already sitting in your curation files.
+
+## A1. Extract a labeled corpus from existing curation data
+
+**Problem / Evidence.** The override store persists `forcedMerges: string[][]`, `forcedSplits: string[]`, and `borderlineDecisions: Record<pairId, 'confirmed' | 'rejected'>` per artist **[Verified]** (`overrideStore.ts`, `linker.ts:695-745`). These are human-verified statements about which editions are the same work. Today they only patch the output for that one artist; they are never used to evaluate or improve the algorithm.
+
+**Proposal.** Build a `labels` extractor that turns curation state into labeled pairs, and snapshot the underlying `Edition` records so labels remain evaluable after upstream data changes.
+
+**Design notes.**
+
+Label sources, ordered by reliability:
+
+| Origin | Label | Reliability |
+| --- | --- | --- |
+| `borderlineDecisions[pair] = 'confirmed'` | same-work = **true** | Highest. Human saw the evidence and said yes. |
+| `borderlineDecisions[pair] = 'rejected'` | same-work = **false** | Highest. |
+| `forcedMerges` group `[a,b,c]` | all pairs within group = **true** | High. |
+| `forcedSplits` entry | Edition must not be grouped with its auto-group | Medium. Says "wrong", not "which pair". Use as a negative against the auto-proposed pairs only. |
+| Unreviewed automatic links | same-work = true (**weak**) | Low. Selection bias: only reviewed pairs are *known* correct. Keep out of training; use only for drift monitoring. |
+
+Store each label with a **frozen snapshot of both editions' feature inputs** so retraining or re-evaluating next year does not depend on the live site still returning the same data.
+
+```ts
+// src/eval/labels.ts  (sketch — not compiled against the repo)
+export interface LabeledPair {
+  pairId: string;
+  scopeKey: string;           // artist/circle query key
+  a: Edition;                 // frozen snapshot
+  b: Edition;                 // frozen snapshot
+  label: 0 | 1;
+  origin: 'borderline_confirmed' | 'borderline_rejected' | 'forced_merge' | 'forced_split_negative';
+  labeledAt: string;
+}
+
+export function extractLabels(registry: FullCurationRegistry, editionsByKey: Map<string, Edition>): LabeledPair[] {
+  const out: LabeledPair[] = [];
+  for (const [scopeKey, scope] of Object.entries(registry.artists)) {
+    for (const [pairId, decision] of Object.entries(scope.overrides.borderlineDecisions ?? {})) {
+      const [ka, kb] = parseBorderlinePairId(pairId);          // inverse of buildBorderlinePairId
+      const a = editionsByKey.get(ka), b = editionsByKey.get(kb);
+      if (!a || !b) continue;                                  // edition no longer fetchable: skip, count as 'orphaned'
+      out.push({ pairId, scopeKey, a, b, label: decision === 'confirmed' ? 1 : 0,
+                 origin: decision === 'confirmed' ? 'borderline_confirmed' : 'borderline_rejected',
+                 labeledAt: scope.updatedAt });
+    }
+    for (const group of scope.overrides.forcedMerges ?? []) {
+      for (let i = 0; i < group.length; i++) for (let j = i + 1; j < group.length; j++) {
+        const a = editionsByKey.get(group[i]), b = editionsByKey.get(group[j]);
+        if (a && b) out.push({ pairId: buildBorderlinePairId(group[i], group[j]), scopeKey, a, b, label: 1,
+                               origin: 'forced_merge', labeledAt: scope.updatedAt });
+      }
+    }
+  }
+  return dedupeByPairId(out);
+}
+```
+
+**Acceptance criteria.**
+- `npm run eval:labels` prints counts per origin and per artist, plus the number of orphaned labels.
+- Labels are stored in SQLite (`labels` table, **B1**) with frozen edition snapshots.
+- A guard test fails if a label references an edition with no snapshot.
+
+**Effort / Risk.** S. Risk: very few labels at first. Mitigation: A3 (hand-written adversarial pairs) and I6 (review inbox) both generate labels faster.
+
+---
+
+## A2. The eval harness and its metrics
+
+**Problem.** There is no number that says "the linker got better or worse."
+
+**Proposal.** `npm run eval` replays labeled pairs through `scoreSameWork` (and later the learned scorer) and reports:
+
+| Metric | Definition | Why it matters |
+| --- | --- | --- |
+| **Pairwise precision** | TP / (TP + FP) | Wrong merges are the most damaging error: they corrupt published uploads. |
+| **Pairwise recall** | TP / (TP + FN) | Missed merges create duplicates and more review work. |
+| **F1** | Harmonic mean | Single headline number. |
+| **Wrong-merge count at threshold** | FP count (hard gate: 0 on golden set) | Your golden tests already gate on "0 wrong merges." Keep that philosophy. |
+| **Borderline rate** | % of candidate pairs landing in the borderline band | This is your human review load. Lower is better *at equal precision*. |
+| **B-cubed P/R** | Cluster-level metric over final series/works | Pairwise metrics over-weight large clusters. B-cubed corrects that. |
+| **Chapter order errors** | From existing golden test logic | Already measured. Keep. |
+| **Calibration (ECE)** | Expected calibration error of scores | Needed once you use probabilities (D3). |
+
+**Design notes.**
+
+- Report metrics **per origin** and **overall**, plus a **confusion list** (top 20 false positives and false negatives with their `reasons`). The confusion list is where you will learn the most.
+- Emit a machine-readable JSON (`eval-report.json`) and a short Markdown summary. CI compares against a committed baseline.
+- Use **leave-one-artist-out** cross-validation once you train anything (D3). Random pair splits leak: pairs from the same artist share title vocabulary.
+
+```ts
+// scripts/eval/linker-eval.ts (sketch)
+interface EvalReport {
+  generatedAt: string;
+  scorer: string;                       // 'heuristic-v1' | 'logreg-v2' ...
+  threshold: number;
+  counts: { pairs: number; positives: number; negatives: number };
+  pairwise: { precision: number; recall: number; f1: number; fp: number; fn: number };
+  borderlineRate: number;
+  byOrigin: Record<string, { n: number; precision: number; recall: number }>;
+  topFalsePositives: Array<{ pairId: string; score: number; reasons: string[] }>;
+  topFalseNegatives: Array<{ pairId: string; score: number; reasons: string[] }>;
+}
+
+export function evaluate(pairs: LabeledPair[], score: (a: Edition, b: Edition) => { score: number; cannotLink: boolean; reasons: string[] },
+                         threshold: number): EvalReport { /* tally TP/FP/FN, cannotLink counts as predicted=0 */ }
+```
+
+**Acceptance criteria.**
+- `npm run eval` runs in under 10 seconds on a few thousand pairs.
+- CI fails if wrong-merge count increases or F1 drops more than a configured tolerance versus `eval/baseline.json`.
+- The report lists *why* the worst errors happened (the `reasons` array).
+
+**Effort / Risk.** S–M. Risk: tiny label set makes metrics noisy. Report confidence intervals (bootstrap) and refuse to gate on fewer than N labels.
+
+---
+
+## A3. Expand the golden fixture set with adversarial cases
+
+**Problem.** Two golden artists (`minamoto`, `hatake_no_oniku`) is a thin safety net for a linker with ~15 weighted rules.
+
+**Proposal.** Add curated fixtures that target known failure classes. Write these as small synthetic `Edition` sets (no network needed) plus a few more recorded real artists.
+
+| Failure class | Example scenario |
+| --- | --- |
+| Shared title prefix, different works | "Summer Days" vs "Summer Days 2" vs "Summer Days: Extra" |
+| Volume/chapter number confusion | `Vol.1` vs `Vol.10` vs `Ch.1-10` |
+| Decorative characters | `☆`, `♪`, full-width vs half-width, ellipsis variants |
+| Same title, different creators | Common words like "Sisters" by two unrelated artists |
+| JP ↔ romaji only | Native title on DLsite, romanized-only on a gallery site |
+| Translations | Same work in `en`, `zh`, `es` galleries |
+| Compilations vs chapters | An "all chapters" bundle alongside individual chapters |
+| E-Hentai version chains | `parent_gid`, `first_gid`, expunged galleries |
+| Page-count traps | Cover/credits pages making counts differ by a few pages |
+| Date traps | Event release (Comiket) vs storefront release months apart |
+| Circle ↔ artist alias | Circle name on one site, artist name on another |
+| Short ambiguous titles | 1–3 character titles |
+
+**Acceptance criteria.** Each class has at least 3 cases; each case documents the expected decision and why. Failures are tracked as `known-failing` (not deleted) so improvements are visible.
+
+**Effort / Risk.** M. Risk: fixtures encode today's behavior as "correct." Review each expected outcome against the real works, not against the algorithm's output.
+
+---
+
+## A4. Record/replay HTTP for sourcers (VCR-style)
+
+**Problem.** There are no raw-HTML or raw-JSON snapshots for sourcers **[Verified]**. Scraper breakage (a selector changes on DLsite) is invisible until a user notices bad data. Tests that mock at too high a level cannot catch it.
+
+**Proposal.** Introduce record/replay at the HTTP layer (after **C2** unifies the HTTP stack; before that, at the axios adapter level).
+
+**Design notes.**
+
+- `RECORD=1 npm test` hits the live site once and stores sanitized responses under `src/tests/fixtures/http/<source>/<sha256(method+url+body)>.json` (status, headers subset, body).
+- Default mode is **replay-only**: an unmatched request fails the test, so tests are offline and deterministic.
+- **Scrub** `Cookie`, `Set-Cookie`, `Authorization`, API keys, and IP-bearing headers before writing. Add a test that scans fixtures for secret-shaped strings.
+- Each fixture stores `recordedAt`. A weekly scheduled CI job (or a local `npm run fixtures:check`) re-fetches a *small* sample and diffs the **parsed output** (not raw HTML) against the stored expectation. A diff means the site changed.
+
+```ts
+// src/testing/vcr.ts (sketch)
+export function installVcr(client: HttpClient, mode: 'replay' | 'record' | 'passthrough') {
+  client.use(async (req, next) => {
+    const key = fixtureKey(req);
+    if (mode !== 'record') {
+      const hit = loadFixture(key);
+      if (!hit) throw new Error(`VCR: no fixture for ${req.method} ${req.url} (run with RECORD=1)`);
+      return toResponse(hit);
+    }
+    const res = await next(req);
+    saveFixture(key, scrub(res));
+    return res;
+  });
+}
+```
+
+**Acceptance criteria.** Every sourcer has at least: one matched work, one unmatched query, one rate-limited (`429`) response, one malformed-body response, and one site-redesign-shaped response (missing fields) fixture.
+
+**Effort / Risk.** M. Risk: fixtures contain adult-site HTML; keep them minimal (trim to the relevant DOM subtree) to limit repo bloat and content exposure.
+
+---
+
+## A5. Property-based and fuzz tests for parsers and normalizers
+
+**Problem.** `TitleParser`, `parseChapterSpan`, and `TitleNormalizer` are regex-heavy and process hostile, messy real-world strings. Example-based tests cover cases someone thought of.
+
+**Proposal.** Add `fast-check` property tests for invariants:
+
+| Component | Property |
+| --- | --- |
+| `TitleParser.parse` | Never throws on any string (including lone surrogates, 10k-char strings, control characters). |
+| `TitleParser.parse` | Runs in bounded time (assert < N ms for adversarial inputs, catching ReDoS in your *own* regexes). |
+| `normalizeCoreTitle` | **Idempotent:** `f(f(x)) == f(x)`. |
+| `scoreSameWork(a, b)` | **Symmetric:** `score(a,b) == score(b,a)`. A failure here is a real bug. |
+| `scoreSameWork(a, a)` | Self-score is maximal. |
+| Linker output | **Order independence:** shuffling input editions yields the same partition. Non-determinism makes golden tests flaky and curation confusing. |
+| Linker output | **Transitivity audit:** report (not forbid) pairs where A≈B, B≈C but A≉C, to find threshold cliffs. |
+| `parseChapterSpan` | `start <= end` whenever both are defined. |
+
+**Effort / Risk.** S–M. Risk: symmetry or order-independence failures may surface real bugs. That is the point; triage them with A2 numbers.
+
+---
+
+## A6. Performance benchmarks with budgets
+
+**Problem.** Performance claims drift. Today only a one-off measurement exists.
+
+**Proposal.** Commit a benchmark script and baseline. The one I used is reproducible:
+
+```ts
+// scripts/bench/compile-scaling.ts
+import { compileCatalog } from '../../src/modules/compiler/compileCatalog.ts';
+// Load a recorded fixture, replicate with mutated IDs/titles to N entries, time compileCatalog.
+// Sizes: 12, 150, 300, 600, 1200, 2500, 5000. Report ms and ms/entry.
+```
+
+**Budgets to enforce (starting points, tune after measuring on your machine):**
+
+| Operation | Budget |
+| --- | --- |
+| `compileCatalog` @ 300 entries | < 300 ms |
+| `compileCatalog` @ 1,200 entries | < 2 s (currently ~1.5 s **[Measured]**) |
+| `TitleParser.parse` p99 | < 1 ms |
+| `scoreSameWork` p99 | < 50 µs |
+| Event-loop lag during any API call | p99 < 50 ms (measure with `perf_hooks.monitorEventLoopDelay`) |
+
+CI should compare **relative** change against a stored baseline with a generous tolerance (±25%); absolute thresholds on shared CI runners are flaky.
+
+**Effort / Risk.** S.
+
+---
+
+## A7. In-app quality & health dashboard
+
+**Proposal.** A "System → Quality" page showing, computed from your own data: per-source latency (p50/p95), error and `429` rate, cache hit rate, borderline rate, label counts, eval F1 trend, and a list of unmapped tags and orphaned labels. This closes the loop: the metrics A2 produces become visible during normal use, and it is where **C8** (source health) lives.
+
+**Effort / Risk.** M. Depends on **B1** and **G7**.
+
+---
+
+# Workstream B — Data Layer
+
+> **Why:** State is spread across `data/` and `.cache/` JSON files with ~59 synchronous fs calls in request paths **[Verified]**. That blocks the event loop, offers no transactions, grows without bound (**the response cache never evicts from disk [Verified]**), and cannot answer questions like "which pairs did I reject for artist X?" without loading everything.
+
+## B1. Adopt SQLite as the single store
+
+**Problem / Evidence.**
+- `PersistentResponseCache`: sync `existsSync` + `readFileSync` on every cache hit, non-atomic `writeFileSync`, no eviction. Its doc comment says "LRU" but `get()` never refreshes recency, so the memory layer is FIFO **[Verified]**.
+- `WorkspacePersistenceStore`: 21 sync fs calls; `PUT /api/workspace/*` accepts up to 15 MB bodies and writes them synchronously **[Verified]**.
+- `overrideStore`: 18 sync fs calls with hand-rolled rolling backups and a 50-entry history cap.
+
+**Proposal.** Move all durable state to one SQLite database in WAL mode, behind a small repository layer so the engine is swappable.
+
+**Engine choice.**
+
+| Option | Pros | Cons |
+| --- | --- | --- |
+| `better-sqlite3` | Mature, fast, synchronous API, widely used | Native module (prebuilt binaries exist for common platforms **[Unverified]** for yours) |
+| `node:sqlite` (built in) | Zero dependencies | Still marked experimental in Node 22 (emits a warning). I confirmed it works on Node 22.23 with SQLite 3.54 and FTS5 **[Measured]** |
+
+**Recommendation:** start with `better-sqlite3` for maturity, hide it behind a `Db` interface, and re-evaluate `node:sqlite` once it is stable. Run with `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`.
+
+**Synchronous API caveat.** SQLite calls from Node's main thread block the event loop. For indexed point queries that is microseconds and fine. For large scans, FTS rebuilds, or bulk imports, run in a worker (see **G6**).
+
+### Proposed schema (v1)
+
+```sql
+-- migrations/001_init.sql  (sketch — review before use)
+PRAGMA user_version = 1;
+
+-- ───────── Caching (replaces PersistentResponseCache) ─────────
+CREATE TABLE http_cache (
+  namespace    TEXT NOT NULL,
+  key_hash     TEXT NOT NULL,              -- sha256 of canonical key
+  value_json   TEXT NOT NULL,
+  is_negative  INTEGER NOT NULL DEFAULT 0, -- remembered "no match"
+  stored_at    INTEGER NOT NULL,           -- epoch ms
+  expires_at   INTEGER NOT NULL,
+  stale_until  INTEGER NOT NULL,
+  last_access  INTEGER NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  PRIMARY KEY (namespace, key_hash)
+) WITHOUT ROWID;
+CREATE INDEX idx_http_cache_expiry ON http_cache(stale_until);
+CREATE INDEX idx_http_cache_access ON http_cache(last_access);
+
+-- ───────── Source health & telemetry ─────────
+CREATE TABLE source_calls (
+  id          INTEGER PRIMARY KEY,
+  source      TEXT NOT NULL,
+  endpoint    TEXT NOT NULL,
+  started_at  INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  status      INTEGER,                     -- HTTP status or NULL on network error
+  outcome     TEXT NOT NULL,               -- ok | empty | rate_limited | error | circuit_open
+  bytes       INTEGER
+);
+CREATE INDEX idx_source_calls_src_time ON source_calls(source, started_at);
+
+-- ───────── Entities: creators, circles, aliases (see B6) ─────────
+CREATE TABLE creators (
+  id             INTEGER PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (kind IN ('artist','circle','unknown')),
+  canonical_name TEXT NOT NULL,
+  canonical_norm TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+CREATE TABLE creator_aliases (
+  id          INTEGER PRIMARY KEY,
+  creator_id  INTEGER NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+  alias       TEXT NOT NULL,
+  alias_norm  TEXT NOT NULL,
+  script      TEXT,                        -- latin | kana | kanji | hangul | mixed
+  source      TEXT,                        -- where observed
+  confidence  REAL NOT NULL DEFAULT 0.5,
+  confirmed   INTEGER NOT NULL DEFAULT 0,  -- human-confirmed
+  UNIQUE (creator_id, alias_norm)
+);
+CREATE INDEX idx_alias_norm ON creator_aliases(alias_norm);
+
+-- ───────── Editions snapshot (frozen features for eval & offline work) ─────────
+CREATE TABLE editions (
+  edition_key  TEXT PRIMARY KEY,
+  source       TEXT NOT NULL,
+  source_id    TEXT NOT NULL,
+  scope_key    TEXT,
+  payload_json TEXT NOT NULL,              -- full Edition
+  fetched_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_editions_scope ON editions(scope_key);
+CREATE INDEX idx_editions_source ON editions(source, source_id);
+
+-- ───────── Curation: append-only operation log (see B4) ─────────
+CREATE TABLE curation_ops (
+  op_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_key   TEXT NOT NULL,
+  ts          INTEGER NOT NULL,
+  type        TEXT NOT NULL,               -- merge | split | unmerge | borderline | rule_save | discard | ...
+  payload_json TEXT NOT NULL,
+  inverse_of  INTEGER REFERENCES curation_ops(op_id), -- set on undo ops
+  actor       TEXT NOT NULL DEFAULT 'local'
+);
+CREATE INDEX idx_ops_scope ON curation_ops(scope_key, op_id);
+
+-- ───────── Labels for evaluation & training (see A1) ─────────
+CREATE TABLE labels (
+  pair_id     TEXT PRIMARY KEY,
+  scope_key   TEXT NOT NULL,
+  a_key       TEXT NOT NULL,
+  b_key       TEXT NOT NULL,
+  label       INTEGER NOT NULL CHECK (label IN (0,1)),
+  origin      TEXT NOT NULL,
+  a_snapshot  TEXT NOT NULL,
+  b_snapshot  TEXT NOT NULL,
+  labeled_at  INTEGER NOT NULL
+);
+
+-- ───────── Tag taxonomy (see E2/E3) ─────────
+CREATE TABLE tag_map (
+  source       TEXT NOT NULL,
+  source_tag   TEXT NOT NULL,              -- id if the source has stable ids, else normalized text
+  canonical    TEXT,                       -- NULL = reviewed, intentionally unmapped
+  decided_by   TEXT NOT NULL,              -- builtin | user
+  decided_at   INTEGER NOT NULL,
+  PRIMARY KEY (source, source_tag)
+) WITHOUT ROWID;
+CREATE TABLE tag_unmapped (
+  source TEXT NOT NULL, source_tag TEXT NOT NULL,
+  seen_count INTEGER NOT NULL DEFAULT 1, last_seen INTEGER NOT NULL,
+  PRIMARY KEY (source, source_tag)
+) WITHOUT ROWID;
+
+-- ───────── Translations (persist; see E7) ─────────
+CREATE TABLE translations (
+  content_hash TEXT NOT NULL,              -- sha256(model || '\0' || source_text)
+  model        TEXT NOT NULL,
+  src_lang     TEXT NOT NULL,
+  text_out     TEXT NOT NULL,
+  quality      REAL,
+  created_at   INTEGER NOT NULL,
+  PRIMARY KEY (content_hash, model)
+) WITHOUT ROWID;
+
+-- ───────── Cover hashes (see D5) ─────────
+CREATE TABLE cover_hashes (
+  url_hash   TEXT PRIMARY KEY,
+  url        TEXT NOT NULL,
+  dhash      TEXT NOT NULL,               -- 64-bit hex
+  phash      TEXT,
+  width      INTEGER, height INTEGER,
+  fetched_at INTEGER NOT NULL
+);
+
+-- ───────── Jobs (see F1) ─────────
+CREATE TABLE jobs (
+  id           TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  state        TEXT NOT NULL,              -- queued | running | succeeded | failed | cancelled | paused
+  priority     INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL,
+  result_json  TEXT,
+  error        TEXT,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  run_after    INTEGER NOT NULL DEFAULT 0,
+  lease_until  INTEGER,                    -- crash recovery
+  parent_id    TEXT REFERENCES jobs(id),
+  idempotency_key TEXT UNIQUE,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_jobs_ready ON jobs(state, priority DESC, run_after);
+CREATE TABLE job_events (
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  seq    INTEGER NOT NULL,
+  ts     INTEGER NOT NULL,
+  type   TEXT NOT NULL,
+  data   TEXT,
+  PRIMARY KEY (job_id, seq)
+) WITHOUT ROWID;
+
+-- ───────── Upload ledger (see F5) ─────────
+CREATE TABLE uploads_ledger (
+  content_hash TEXT PRIMARY KEY,           -- sha256 of final CBZ
+  manga_id     TEXT,
+  chapter_id   TEXT,
+  chapter_key  TEXT,
+  status       TEXT NOT NULL,
+  uploaded_at  INTEGER NOT NULL
+);
+
+-- ───────── UI workspace state with optimistic concurrency (see H2) ─────────
+CREATE TABLE workspace_kv (
+  key        TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  version    INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+```
+
+**Acceptance criteria.**
+- All five JSON/file stores read and write through the repository layer.
+- No `*Sync` fs calls remain in request-handling paths.
+- Concurrent writes from two tabs cannot corrupt state (transaction + `version` check on `workspace_kv`).
+- Cache has a size cap and TTL sweep; disk use is bounded.
+
+**Effort / Risk.** M. Risk: migration bugs losing curation data. Mitigated by **B3**.
+
+---
+
+## B2. Cache semantics: TTL, stale-while-revalidate, negative caching, eviction
+
+**Problem.** The cache already has fresh/stale TTLs **[Verified]** (7 days DLsite product, 4 h discovery pages, 2 h/24 h catalog snapshot). Missing: negative caching ("no match" is re-fetched every time), disk eviction, true LRU, and request coalescing.
+
+**Proposal.**
+
+1. **Negative entries** with their own, shorter TTL (e.g., 6–24 h) and `is_negative=1`. A "not found on nHentai" result should not trigger a new search on every refresh.
+2. **Single-flight** in front of the cache (see **C4**).
+3. **Eviction:** on startup and hourly, `DELETE FROM http_cache WHERE stale_until < ?`; if total `size_bytes` exceeds a configured cap (default 500 MB), delete least-recently-used rows until under 80% of the cap.
+4. **Revalidate in background:** serve stale immediately (UI shows a "refreshing" badge), enqueue a low-priority refresh job (**F1**).
+5. **Conditional requests** where the source supports them: store `ETag`/`Last-Modified`, send `If-None-Match`; a `304` costs one cheap request and renews the TTL.
+
+**Acceptance criteria.** Cache hit-rate and negative-hit-rate visible in **A7**; repeated "refresh artist" with unchanged data performs zero full fetches.
+
+**Effort / Risk.** S–M.
+
+---
+
+## B3. Migration plan from the existing JSON stores
+
+**Proposal.** A strangler migration, never a flag-day.
+
+1. **Write importers** for each store: `catalog-curation.json` (v3, with v2 compat that already exists), workspace files under `data/workspace/**`, `AliasBridgeStore`, `LocalChapterStore` manifest. Import is **idempotent** and re-runnable.
+2. **Dual-write phase** (one release): writes go to SQLite *and* the legacy JSON; reads come from SQLite; a startup check compares checksums of key aggregates (counts of overrides, labels, drafts) and logs mismatches.
+3. **Cut over**: stop writing JSON; keep the legacy files untouched under `data/legacy-backup-<date>/` for one more release.
+4. **Export remains JSON.** Keep a "Export workspace" command emitting the legacy-compatible JSON, so users can leave and so bug reports can attach data.
+5. **Back up before migrating** automatically, and refuse to start migration if the backup fails.
+
+**Acceptance criteria.** A fixture directory of real-shaped legacy data migrates to SQLite and round-trips through export with deep equality on every curation field. Existing golden and curation tests pass unchanged.
+
+**Effort / Risk.** M. The risk is entirely data loss; the dual-write checksum phase is the control.
+
+---
+
+## B4. Event-sourced curation (operation log)
+
+**Problem / Evidence.** `CurationWorkflowEngine` already supports merge/split/unmerge, and the override store keeps undo/redo history capped at 50 **[Verified]**. State is stored as *results* (current overrides), not *operations*, so history is lossy and capped, and "who changed what when" is not recoverable.
+
+**Proposal.** Persist every curation action as an immutable row in `curation_ops`. Current state is a projection (fold) of ops. Undo/redo append compensating ops rather than deleting.
+
+**Design notes.**
+
+- Op types: `merge`, `split`, `unmerge`, `borderline_decision`, `classification_rule_save/delete`, `discard`, `restore`, `series_customize`, `chapter_edit`, `tag_map_decision`.
+- **Projection:** `fold(ops) -> ChapterGroupingOverrides + series customizations`. Cache the projection per `scope_key`; rebuild incrementally on append; snapshot every N=200 ops for fast cold start.
+- **Labels fall out for free** (A1): a `merge` or `borderline_decision` op *is* a label.
+- **Audit and sync:** ops are the natural unit for exporting corrections ("share my corrections for artist X", **I15**).
+- Undo = append `{type, inverse_of: <op_id>}`. Redo = undo the undo.
+
+**Acceptance criteria.** Replaying the full log reproduces byte-identical overrides to the legacy store for fixture scenarios; undo depth is unbounded; every op records a timestamp.
+
+**Effort / Risk.** M. Risk: projection bugs. Property test: `fold(ops) == fold(compact(ops))`.
+
+---
+
+## B5. Search over your own data (FTS5), with a CJK caveat
+
+**Proposal.** A global "find anything" over editions, works, series, creators, and tags, backed by SQLite FTS5.
+
+**Important gotcha — measured.** FTS5's `trigram` tokenizer, the usual choice for CJK substring search, **returns no results for queries shorter than 3 characters** **[Measured]**: `お肉` (2 chars) matched 0 rows while `畑のお` (3 chars) and `畑のお肉` matched 1. Many Japanese words and names are 2 characters, so this fails silently.
+
+**Strategies (pick one, test with real data):**
+
+1. **Hybrid:** use `MATCH` for queries ≥ 3 chars and fall back to `LIKE '%q%'` on a normalized column for 1–2 chars. Simple; `LIKE` scans, which is fine at your data sizes (tens of thousands of rows). I confirmed `LIKE` finds the 2-char case **[Measured]**.
+2. **Bigram index:** at write time, store a space-separated string of character bigrams in a second FTS column (`unicode61` tokenizer) and query by bigrams. Handles 2-char queries natively.
+3. Pre-segment with a Japanese tokenizer (heavier dependency; defer).
+
+```sql
+CREATE VIRTUAL TABLE search_fts USING fts5(
+  title, native, creators, tags,
+  tokenize = 'trigram'
+);
+-- For queries < 3 chars, route to:
+-- SELECT ... FROM search_docs WHERE native_norm LIKE '%' || ? || '%' OR title_norm LIKE '%' || ? || '%';
+```
+
+Normalize *both* the stored text and the query identically (NFKC, kana folding, width folding, lowercase) via the same function used by the linker (**E4**).
+
+**Acceptance criteria.** Searching `お肉`, `肉`, `oniku`, and a creator alias all return the expected work.
+
+**Effort / Risk.** S–M.
+
+---
+
+## B6. A creator/circle identity graph
+
+**Problem / Evidence.** There is an `AliasBridgeStore` and alias detection during discovery (`detectedAliases`) **[Verified]**, and the linker penalizes creator mismatch only when scripts are comparable. But identity is treated per-query, not as a persistent graph. "Circle X" and "Artist Y (member of X)" and "Y's pseudonym Z" are rediscovered every time.
+
+**Proposal.** Persist `creators` and `creator_aliases` (schema in **B1**) plus membership edges. Resolve any incoming name to a `creator_id` before searching, so a query for any alias triggers the union of known aliases (more recall at discovery) and so the linker's creator-overlap feature compares IDs instead of strings.
+
+**Design notes.**
+
+- **Sources of alias evidence:** DLsite maker pages, E-Hentai `artist:`/`group:` namespaces (note: group vs artist is a real distinction), MangaUpdates author alt names, user confirmation.
+- **Confidence:** start low for auto-detected aliases; raise on repeated co-occurrence across sources; `confirmed=1` on human approval.
+- **Never auto-merge two creators on name equality alone** for short or common names (one or two characters, or very common words). Require a second signal.
+- **Membership edges:** `artist_in_circle(artist_id, circle_id, since, until, source)` for artists who publish under different circles over time.
+- UI: a **Creator detail** page listing aliases (with source and confidence), works, and a merge/split control that writes to the op log (**B4**).
+
+**Acceptance criteria.** Querying a known circle alias discovers works that were only listed under a member's name, with zero new wrong merges on the golden set.
+
+**Effort / Risk.** M–L. Risk: wrong identity merges poison everything downstream. Hence "never auto-merge on weak evidence" and human-confirmed flag.
+
+---
+
+## B7. Backups, schema versioning, export/import
+
+**Proposal.**
+
+- **Schema versioning** via `PRAGMA user_version` and ordered migration files; migrations run in a transaction; refuse to open a DB with a newer `user_version` than the app knows.
+- **Rolling backups:** `VACUUM INTO 'backups/hub-YYYYMMDD-HHMM.sqlite'` daily and before every migration; keep N=14.
+- **Integrity:** `PRAGMA integrity_check` on startup (fast on small DBs) and before backup.
+- **Export/import:** zip containing DB snapshot + a JSON manifest (app version, schema version). Import validates version and offers merge vs replace.
+- **Secrets are never stored in the DB.** The MangaDot upload token stays in `.env` or in browser session memory, as today **[Verified]** (`SettingsDialog`).
+
+**Acceptance criteria.** Kill -9 during a write leaves a consistent DB (WAL guarantees); restoring from last night's backup is a documented one-command operation.
+
+**Effort / Risk.** S.
+
+---
+
+# Workstream C — Source Layer (speed, resilience, extensibility)
+
+> **Why:** This is where wall-clock time goes **[Measured/Verified]** and where the product is most fragile (scrapers). It is also where "add a new source" is currently most expensive.
+
+## C1. A `Source` plugin contract and registry
+
+**Problem / Evidence.**
+- Adding a source today touches the `CatalogSourceName` type, `ArtistCatalogAggregator`'s constructor (which takes sourcers *positionally*: `new ArtistCatalogAggregator(dl, eh, mu, nh, md, undefined, undefined, {...})` **[Verified]**, `server.ts` instantiation, `MasterClient.registerSourcer`, the UI's source lists, and the tag/priority tables in `fieldPolicy.ts` (`SOURCE_PRIORITY_ORDER`).
+- Capabilities differ per source (some can discover by creator, some only resolve by ID, some can batch) but this is encoded in ad-hoc `canHandle` and per-class methods rather than declared.
+
+**Proposal.** Define one interface, make sources self-describing, and register them in a registry. The aggregator, `MasterClient`, the UI, and the health page iterate the registry.
+
+```ts
+// src/sources/types.ts  (sketch — not compiled against the repo)
+export type SourceId = string;                       // open string, validated by registry (not a closed union)
+
+export type Capability =
+  | 'search.title' | 'search.creator'
+  | 'resolve.id'   | 'resolve.batch'
+  | 'discover.creator' | 'chapters.list' | 'cover';
+
+export interface RateLimitPolicy {
+  minIntervalMs: number;            // floor
+  maxIntervalMs: number;            // ceiling under backoff
+  burst?: number;                   // allowed back-to-back requests
+  honorRetryAfter: boolean;
+  maxConcurrent: number;
+}
+
+export interface SourceDescriptor {
+  id: SourceId;
+  displayName: string;
+  hosts: readonly string[];         // for SSRF allowlist + limiter keys
+  capabilities: ReadonlySet<Capability>;
+  defaultPriority: number;          // user-overridable per field family (see E1)
+  rateLimit: RateLimitPolicy;
+  requiresCredentials?: { envVar: string; optional: boolean }[];
+  contentNotes?: string[];          // e.g. 'adult', for UI filtering
+  enabledByDefault: boolean;
+}
+
+export interface Source {
+  readonly descriptor: SourceDescriptor;
+  canHandle(q: ParsedQuery): boolean;
+  resolve(q: ParsedQuery, ctx: SourceContext): Promise<SourcerResult | null>;
+  resolveBatch?(qs: ParsedQuery[], ctx: SourceContext): Promise<Array<SourcerResult | null>>;
+  discover?(q: CreatorQuery, ctx: SourceContext): AsyncIterable<DiscoveryPage>;
+  health(ctx: SourceContext): Promise<HealthReport>;   // cheap canary (see C8)
+}
+
+export interface SourceContext {
+  http: HttpClient;                 // the unified client (C2): limiter, cache, SSRF, telemetry baked in
+  cache: Cache;
+  signal: AbortSignal;
+  log: Logger;
+  priority: 'interactive' | 'background';
+}
+```
+
+```ts
+// src/sources/registry.ts
+const sources = new Map<SourceId, Source>();
+export function registerSource(s: Source) {
+  if (sources.has(s.descriptor.id)) throw new Error(`duplicate source ${s.descriptor.id}`);
+  sources.set(s.descriptor.id, s);
+}
+export const listSources = (filter?: (d: SourceDescriptor) => boolean) =>
+  [...sources.values()].filter(s => !filter || filter(s.descriptor));
+```
+
+**Migration path (strangler).** Wrap each existing sourcer in an adapter that implements `Source` without rewriting its internals. Move one source at a time to the new context object, keeping all 174 tests green. The positional-constructor aggregator becomes `new ArtistCatalogAggregator({ registry, cache, ... })`.
+
+**Acceptance criteria.**
+- A trivial fake source (in tests) can be added with one file and one `registerSource` call and appears in resolve, discovery, the health page, and the UI source filter without any other edits.
+- `CatalogSourceName` is no longer a closed union at runtime boundaries (it can remain a type alias derived from the registry for compile-time ergonomics).
+
+**Effort / Risk.** M. Risk: type-level churn across `core/types.ts`. Do it behind adapters.
+
+---
+
+## C2. One HTTP stack, with security and telemetry built in
+
+**Problem / Evidence.**
+- Two HTTP stacks: `axios` with shared keep-alive agents for sourcers, and bare `fetch` for acquisition and cover downloads **[Verified]**. Timeouts, redirects, size caps, and error handling are re-implemented per call site.
+- The image/cover fetchers use `redirect: 'follow'` and validate `res.url` *after* the request has been sent, and buffer the whole body with `arrayBuffer()` before checking the size cap **[Verified]** (`AcquisitionEngine.ts:1945-1976`, `MangaDotClient.ts:398-424`).
+
+**Proposal.** A single `HttpClient` built on `undici` (the engine behind Node's `fetch`) as middleware layers:
+
+1. **SSRF-safe connect** — a guarded DNS `lookup` that validates the *resolved* address at connect time.
+2. **Manual redirects** — follow up to N hops, re-validating the allowlist and resolved IP on each hop *before* sending.
+3. **Streaming size caps** — abort as soon as `Content-Length` or accumulated bytes exceed the cap, instead of buffering everything.
+4. **Limiter + circuit breaker** (**C3**), keyed by host.
+5. **Single-flight + cache** (**C4**).
+6. **Telemetry** — write a row to `source_calls` for every request (duration, status, outcome).
+7. **Content checks** — for images, verify magic bytes, not just `Content-Type`.
+
+### SSRF defense — verified behavior
+
+A guarded `lookup` blocks hostnames that *resolve* to private addresses at connection time, which defeats DNS-rebinding on outbound requests. I tested it against a local server:
+
+```ts
+import net from 'node:net';
+import dns from 'node:dns';
+
+export function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
+           (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  const l = ip.toLowerCase();
+  if (l.startsWith('::ffff:')) return isPrivateIp(l.slice(7));          // IPv4-mapped IPv6
+  return l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe80');
+}
+
+export function safeLookup(hostname: string, options: any, cb: (...a: any[]) => void) {
+  dns.lookup(hostname, options, (err, address, family) => {
+    if (err) return cb(err);
+    const addrs = Array.isArray(address) ? address.map((a: any) => a.address) : [address];
+    if (addrs.some(isPrivateIp)) return cb(Object.assign(new Error('blocked private address'), { code: 'ESSRF' }));
+    cb(null, address, family);
+  });
+}
+```
+
+**[Measured]** results:
+
+- `new http.Agent({ lookup: safeLookup })` blocked `localhost` (resolving to `127.0.0.1`) at connect time with code `ESSRF`.
+- **IP literals bypass `lookup` entirely** (Node does not call `lookup` for them). A request to `127.0.0.1` reached the server despite the guard. **You need both layers:** your existing literal-IP check (`isPrivateOrBlockedHost`) *and* the guarded `lookup`.
+- The same `lookup` option works on the shared `https.Agent` the sourcers already use with axios, so you can ship this *before* the full undici migration as a low-effort hardening step.
+
+Also fix while here (all **[Verified]** in `isPrivateOrBlockedHost`): `startsWith('fc'|'fd')` is applied to *any* hostname, not only IPv6 literals, so a hostname such as `fdn.example` is treated as private; and IPv4-mapped IPv6 (`::ffff:127.0.0.1`) is not covered. The allowlist is what actually protects you today; these are defense-in-depth gaps.
+
+**Design notes.**
+
+- Pools: one `undici.Agent` (or `Pool` per origin) with `connections` bounded per origin, so the limiter, not socket exhaustion, is what throttles.
+- Timeouts: separate `connect`, `headers`, and `body` timeouts instead of one 12 s axios timeout.
+- Return a uniform `Response` type; sourcers never import `axios` or `fetch`.
+- A `Retry-After` parser accepting both delta-seconds and HTTP-date forms.
+
+**Acceptance criteria.** No sourcer or pipeline module imports `axios` or calls global `fetch` directly (lint rule). A test proves a redirect to `http://169.254.169.254/` is refused *without a request being sent*.
+
+**Effort / Risk.** M. Risk: subtle behavior differences (cookie jars, gzip/brotli handling, header casing) versus axios. The VCR fixtures (**A4**) catch these.
+
+---
+
+## C3. Adaptive per-host limiter + circuit breaker
+
+**Problem / Evidence.**
+- `HostThrottleQueue` enforces a *fixed* minimum interval per host **[Verified]**. It is correct (FIFO, no read-then-sleep race) but static.
+- E-Hentai's escalation to 4.5 s after four requests is hard-coded in the sourcer (`burstCount`), not learned.
+- Only nHentai retries on `429` with `Retry-After` **[Verified]**. Other sources throw, and a single `429` aborts the work item.
+- There is no circuit breaker. If a site is down, every work item waits out its full timeout (12 s) before failing.
+
+**Proposal.** Replace the fixed queue with an **AIMD** limiter (additive-increase/multiplicative-decrease, the same idea as TCP congestion control) plus a circuit breaker, plus request priorities.
+
+- On success: shrink the interval slowly toward `minIntervalMs` (additive decrease).
+- On `429`/`5xx`: double the interval up to `maxIntervalMs` (multiplicative increase) and honor `Retry-After` if present.
+- After K consecutive failures: **open** the circuit for a cooldown; calls fail fast with `circuit-open` instead of waiting for timeouts. After the cooldown, allow one probe ("half-open").
+- **Priority lanes:** `interactive` (user clicked something) jumps ahead of `background` (cache refresh, watchlist). Today an 8-way background batch can make the UI feel frozen because everything shares one FIFO.
+
+I implemented and ran this core **[Measured]**:
+
+```ts
+export class HostLimiter {
+  intervalMs: number; next = 0; fails = 0; openUntil = 0;
+  constructor(private cfg: { minMs: number; maxMs: number; tripAfter: number; cooldownMs: number }) {
+    this.intervalMs = cfg.minMs;
+  }
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (Date.now() < this.openUntil) throw Object.assign(new Error('circuit-open'), { code: 'CIRCUIT_OPEN' });
+    const start = Math.max(Date.now(), this.next);
+    this.next = start + this.intervalMs;                       // reserve slot (no read-then-sleep race)
+    if (start > Date.now()) await sleep(start - Date.now());
+    try { const r = await task(); this.onOk(); return r; }
+    catch (e: any) { this.onFail(e); throw e; }
+  }
+  private onOk()  { this.fails = 0; this.intervalMs = Math.max(this.cfg.minMs, this.intervalMs - 50); }
+  private onFail(e: any) {
+    this.fails++;
+    if (e?.status === 429 || e?.status >= 500) this.intervalMs = Math.min(this.cfg.maxMs, this.intervalMs * 2);
+    if (this.fails >= this.cfg.tripAfter) this.openUntil = Date.now() + this.cfg.cooldownMs;
+  }
+}
+```
+
+Observed behavior: five calls with `minMs=100` started exactly 100 ms apart; under a simulated all-`429` upstream, the interval went 100→200→400→800→1600 ms and the breaker opened after the 4th failure, so **no further upstream attempts were made**.
+
+For priorities, replace the single reservation counter with two queues (interactive always drains first, with a small starvation guard so background work still progresses).
+
+**Acceptance criteria.**
+- A simulated `429` storm reduces request rate within two requests and recovers afterwards.
+- With the circuit open, a work item fails in under 50 ms with a clear, user-visible "source unavailable" status rather than a 12-second hang.
+- An interactive request issued during a 200-item background batch is served within one interval.
+
+**Effort / Risk.** S–M. Risk: too-aggressive backoff makes a healthy site slow. Tune `maxMs` and `tripAfter` per source using the telemetry from **A7**.
+
+---
+
+## C4. Single-flight, request coalescing, and negative caching
+
+**Problem.** Two parts of the UI (or a batch plus a manual action) can request the same gallery at the same moment and each pays the full cost. Misses are not remembered (**B2**).
+
+**Proposal.**
+
+1. **Single-flight:** concurrent identical requests share one in-flight promise. Verified **[Measured]**: 20 concurrent callers for the same key produced exactly 1 upstream call.
+
+```ts
+export class SingleFlight {
+  private m = new Map<string, Promise<unknown>>();
+  do<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const hit = this.m.get(key) as Promise<T> | undefined;
+    if (hit) return hit;
+    const p = fn().finally(() => this.m.delete(key));
+    this.m.set(key, p);
+    return p;
+  }
+}
+```
+
+2. **Abort semantics:** if one waiter aborts, the shared request must continue for the others. Use a reference count and only abort the underlying request when the *last* waiter leaves.
+3. **Request coalescing across work items:** when 25 gallery IDs are needed within a short window, collect them for ~50–100 ms and issue one `gdata` call (see **C5**). This is a micro-batcher (a "DataLoader" pattern).
+4. **Negative caching:** cache "no match" with a short TTL and a *query-fingerprint* key so a reworded query is still allowed to try again.
+
+**Acceptance criteria.** A synthetic test fires 50 concurrent resolves with 5 distinct keys and observes exactly 5 upstream calls. A cancelled waiter does not cancel the others.
+
+**Effort / Risk.** S.
+
+---
+
+## C5. Batch wherever the upstream allows it
+
+**Problem / Evidence.** E-Hentai's `gdata` API accepts up to 25 `[gid, token]` pairs per call; the code uses that on one path (`EHentaiSourcer.ts:814-815`, `pairs.slice(0, 25)`) but the single-resolve path sends a one-element list (`gidlist: [[Number(gid), token]]`, line 289) **[Verified]**. Each single call also pays the 1.5–4.5 s throttle slot.
+
+**Proposal.** Use a micro-batcher (C4) in front of `gdata` so *every* path benefits, not just the one that already batches.
+
+| Source | Batching opportunity | Confidence |
+| --- | --- | --- |
+| E-Hentai | `gdata` with up to 25 gallery pairs per request | **[Verified]** in code (25-cap already present) |
+| MangaDex | Filter by multiple IDs in one request (`ids[]`) and `includes[]` already used | **[Unverified]**: confirm the per-request ID limit in current docs |
+| DLsite | `product.json` may accept multiple `workno` values | **[Unverified]**: test whether comma-separated worknos are supported before relying on it |
+| MangaUpdates | Series lookups by ID are per-series; use cache and `Retry-After` handling rather than batching | **[Unverified]** |
+| nHentai | Per-gallery API; no batching assumed | **[Unverified]** |
+
+**Expected effect.** For E-Hentai in particular, the request count for N galleries drops from N to ⌈N/25⌉. By the delay arithmetic in §2.4, that turns minutes of waiting into seconds. Measure with the real service before quoting a speedup.
+
+**Acceptance criteria.** Resolving 100 known gallery IDs issues ≤ 4 `gdata` requests (verified via telemetry rows in `source_calls`).
+
+**Effort / Risk.** S for E-Hentai; others pending verification.
+
+---
+
+## C6. Progressive, anchor-first, deadline-aware resolution
+
+**Problem / Evidence.** `MasterClient` awaits `Promise.allSettled` for pass 1, then again for pass 2 **[Verified]** (`MasterClient.ts:558, 634`). A single slow source (12 s timeout) delays *every* result for that work item, including ones already complete.
+
+**Proposal.** Keep the two-pass anchor design (it is good) but make it **streaming and deadline-aware**:
+
+1. **Emit as you go.** As each source returns, emit a `source_result` event; the UI renders a partial canonical record immediately and fills in fields as sources arrive. The NDJSON stream you already have for artist discovery is the pattern to extend.
+2. **Soft deadlines.** After T (say 3 s) mark remaining sources `pending` and let the user proceed; late results merge in and update the display. A hard deadline (the existing 12 s) still aborts.
+3. **Smarter anchor selection.** If the input contains an RJ code or a DLsite URL, query DLsite *first* alone (it is the highest-priority source for most fields), then fan out the others in parallel using the anchor's Japanese title for Pass 2 immediately, skipping the wasted Pass-1 blind query for sources that benefit from the enriched query.
+4. **Skip hopeless calls.** If the circuit for a source is open (**C3**), do not queue; record `skipped: circuit-open` in provenance.
+5. **Interactive vs background priority** (**C3**) so a single user lookup is never stuck behind a batch.
+
+**Design notes.**
+- The provenance model (`sourcerResponses[]` with status `matched|unmatched|rejected|skipped|error`) already supports this; add `pending` and `late`.
+- Field synthesis must be a *pure function over current results* so it can re-run on every arriving result and stay deterministic (it already is: `synthesizeCanonicalMetadataFromResults`).
+
+**Acceptance criteria.** Time-to-first-render for a single-work resolve is bounded by the fastest source, not the slowest. Final result is identical to the non-streaming run (golden test).
+
+**Effort / Risk.** M. Risk: UI flicker/field churn as late results change winners. Mitigate with "settled" badges and animate only on user-visible changes.
+
+---
+
+## C7. Validate every external payload (parse, don't hope)
+
+**Problem / Evidence.** No schema validation library is present **[Verified]**. Sourcers extract data with `cheerio` selectors and JSON field access; DLsite alone has ~36 selector/find calls. A site change yields `undefined` fields that flow into synthesis silently.
+
+**Proposal.** Introduce `zod` (or `valibot`) schemas at each sourcer's boundary:
+
+- Define a schema for each upstream payload (DLsite `product.json`, `gdata` entries, MangaDex responses, nHentai API v2).
+- Parse with **per-field fallbacks** (`.catch(undefined)`) so a changed optional field degrades gracefully, while a changed *required* field (ID, title) fails loudly.
+- Record `parseIssues[]` in the call telemetry; surface "DLsite: 14% of responses missing `release_date` this week" in the health page.
+- Export types from schemas (`z.infer`) so the fixtures (**A4**) and runtime agree by construction.
+
+**Acceptance criteria.** Replaying a "site redesign" fixture (missing/renamed fields) yields a degraded-but-valid result with a recorded parse issue, not an exception and not silent `undefined`.
+
+**Effort / Risk.** M. Risk: schemas that are too strict break on harmless variation. Default to lenient-with-telemetry; tighten with evidence.
+
+---
+
+## C8. Contract tests, canaries, and a source health panel
+
+**Problem.** Scraper rot is the dominant long-term failure mode for projects like this, and today it is invisible until a user notices bad metadata.
+
+**Proposal.**
+
+1. **Contract tests** from **A4** fixtures run in CI (offline, deterministic).
+2. **Canaries:** each `Source.health()` runs a cheap known-answer query (a stable work with known fields) on a schedule (e.g., every 6 h while the app is running, and on demand). Compare the parsed result to a stored expectation (title, a few tags, page count range).
+3. **Health states:** `healthy | degraded (fields missing) | rate-limited | down | breaking-change-suspected`.
+4. **UI:** a health strip in the status bar (colored dot per source) and a detailed panel with latency p50/p95, error rate, `429` rate, parse-issue rate, circuit state, and last canary diff.
+5. **Auto-actions:** when a source is `down` or `breaking-change-suspected`, automatically exclude it from "wait for all" logic and label affected fields in the UI as "source unavailable" rather than "not found" (very different meanings to a user deciding whether to publish).
+
+**Acceptance criteria.** Breaking a selector in a fixture flips the canary to `breaking-change-suspected` and the panel shows which field regressed.
+
+**Effort / Risk.** M.
+
+---
+
+## C9. Prefer structured data over HTML scraping
+
+**Problem.** HTML selectors are the most fragile extraction method.
+
+**Proposal.** Establish a preference order *per field, per source*, and encode it:
+
+1. Documented or stable JSON API.
+2. Embedded structured data in the page (JSON-LD, `<script type="application/json">`, framework state blobs).
+3. HTML selectors, centralized in one `selectors.ts` per source with **ordered fallbacks** and a hit-counter so you can see which fallback is carrying production traffic.
+
+DLsite already uses a JSON endpoint (`api/=/product.json`) **[Verified]** — good; keep extending that pattern. For nHentai you already use the API v2 key path **[Verified]** via `.env.example`.
+
+**Acceptance criteria.** For each source, a table in the docs lists each field and which extraction tier supplies it.
+
+**Effort / Risk.** S–M.
+
+---
+
+## C10. Candidate new sources (to extend coverage and accuracy)
+
+> Add only after **C1** (plugin contract) and **C8** (contract tests) exist. Every item below is **[Unverified]** regarding API terms, availability, and rate limits. Check each site's terms of service and `robots.txt` before building.
+
+| Candidate | What it could add | Notes |
+| --- | --- | --- |
+| **AniList** (GraphQL) | Clean IDs, synonyms, genres for commercial manga; batching via GraphQL aliases | Good for MangaUpdates-adjacent coverage |
+| **MangaBaka** | MangaDot's own title-creation flow references `create-from-mangabaka` **[Verified]** in `.env.example`; matching MangaBaka IDs could make "create entry on MangaDot" more reliable | Confirm there is a public API |
+| **Kitsu / MyAnimeList (via Jikan)** | More alternate titles and IDs for cross-linking | Overlaps AniList; add only if recall gains are measured |
+| **OpenBD / NDL search (by ISBN)** | Authoritative Japanese bibliographic data for commercial tankōbon | Requires ISBN; useful for non-doujin works |
+| **Japanese doujin storefronts** (e.g., Melonbooks, Toranoana, FANZA doujin, BOOTH) | Release dates, event, circle, genre IDs, cover; second JP anchor besides DLsite | High scraping fragility and ToS risk; prefer if they expose JSON |
+
+**Decision rule.** Use A2's eval: add a source only if it measurably improves recall of correct links or field completeness without hurting precision.
+
+---
+
+## C11. Per-source policy, politeness, and kill switches
+
+**Proposal.**
+
+- A **Settings → Sources** page: enable/disable each source, override rate limits (within safe bounds), supply credentials (stored server-side only; keep today's rule that secrets never reach the browser bundle **[Verified]**).
+- A global **Polite mode** (default on): identifies the client with a descriptive `User-Agent` (today the code uses a spoofed browser UA **[Verified]** in `AcquisitionEngine`/`MangaDotClient`), respects `Retry-After`, caps concurrency, and refuses background refresh when the circuit is open.
+- **Respect `robots.txt`** where a source publishes one and the use is automated crawling (discovery across many pages); skip for single user-initiated lookups. Make this behavior explicit and configurable rather than implicit.
+- **Kill switch:** an environment variable and a UI toggle to disable a source instantly (useful if a site asks you to stop or blocks you).
+- **Terms-of-service reminder:** a one-time notice listing which sources are scraped HTML versus official APIs, so users make informed choices. This is a legal and ethical exposure that sits outside the code; the maintainer should decide the project's stance deliberately.
+
+**Acceptance criteria.** Disabling a source removes it from resolve, discovery, batch, and health without a restart.
+
+**Effort / Risk.** S–M.
+
+---

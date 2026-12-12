@@ -5,7 +5,7 @@ export type ThemeMode = 'dark' | 'light' | 'auto';
 export type DensityMode = 'compact' | 'default' | 'comfortable';
 export type RailSection = 'catalog' | 'compose' | 'resolve' | 'archives' | 'jobs' | 'system';
 export type DockTab = 'jobs' | 'activity' | 'problems';
-export type SystemPageKind = 'tests' | 'architecture' | 'settings';
+export type SystemPageKind = 'tests' | 'architecture' | 'quality' | 'settings';
 
 export interface WorkspaceTabParams {
   artistQuery?: string;

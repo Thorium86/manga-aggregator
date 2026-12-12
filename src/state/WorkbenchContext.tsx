@@ -822,6 +822,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const labelMap: Record<SystemPageKind, string> = {
         tests: 'Unit Tests',
         architecture: 'Architecture',
+        quality: 'Quality & Sources',
         settings: 'Settings',
       };
       return openOrFocusTab(

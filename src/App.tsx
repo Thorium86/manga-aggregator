@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ArchiveAndTagsView } from './components/ArchiveAndTagsView';
+import { QualityHealthView } from './components/QualityHealthView';
 import { TestRunnerView } from './components/TestRunnerView';
 import { CatalogTab } from './features/catalog/CatalogTab';
 import { ComposeTab } from './features/compose/ComposeTab';
@@ -65,6 +66,8 @@ const WorkspaceDocuments: React.FC = () => {
               <div className="flex-1 min-h-0 overflow-y-auto p-4">
                 {tab.params?.systemPage === 'tests' ? (
                   <TestRunnerView />
+                ) : tab.params?.systemPage === 'quality' ? (
+                  <QualityHealthView />
                 ) : tab.params?.systemPage === 'settings' ? (
                   <div className="max-w-xl mx-auto p-6 rounded-md border border-line bg-panel text-center space-y-3">
                     <p className="text-[14px] font-semibold text-fg">Workbench Settings</p>
@@ -92,13 +95,62 @@ const WorkspaceDocuments: React.FC = () => {
   );
 };
 
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class WorkbenchErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="h-screen w-screen flex items-center justify-center bg-app text-fg p-6">
+          <div className="max-w-lg w-full rounded-md border border-line bg-panel p-5 space-y-3">
+            <h1 className="text-[15px] font-semibold text-fg">Workbench encountered an error</h1>
+            <p className="text-[12px] text-fg-muted break-words">
+              {this.state.error.message || 'An unexpected rendering error occurred.'}
+            </p>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ error: null })}
+                className="h-8 px-3 rounded bg-accent text-accent-fg text-[12px] font-medium hover:bg-accent-hover cursor-pointer"
+              >
+                Try recovering
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="h-8 px-3 rounded border border-line bg-raised text-fg text-[12px] font-medium hover:bg-hover cursor-pointer"
+              >
+                Reload page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   return (
-    <WorkbenchProvider>
-      <AppShell>
-        <WorkspaceDocuments />
-      </AppShell>
-    </WorkbenchProvider>
+    <WorkbenchErrorBoundary>
+      <WorkbenchProvider>
+        <AppShell>
+          <WorkspaceDocuments />
+        </AppShell>
+      </WorkbenchProvider>
+    </WorkbenchErrorBoundary>
   );
 }
 

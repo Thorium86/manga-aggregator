@@ -23,6 +23,8 @@ import {
   sanitizeTitleText,
 } from '../modules/normalizers/TextSanitizer.ts';
 import type { Edition } from '../modules/compiler/types.ts';
+import type { SourceRegistry } from '../sources/registry.ts';
+import type { HubDatabase } from '../modules/db/HubDatabase.ts';
 
 const CJK_REGEX = /[\u3040-\u30ff\u4e00-\u9faf]/;
 
@@ -43,6 +45,8 @@ export interface MasterProcessOptions {
   /** Optional creator hints when the raw query string has no [Circle (Artist)] prefix. */
   artistHint?: string;
   circleHint?: string;
+  /** Optional soft deadline (ms) for secondary non-anchor sourcers. */
+  softDeadlineMs?: number;
 }
 
 export class MasterClient {
@@ -50,9 +54,19 @@ export class MasterClient {
   private sourcers: ISourcerModule[] = [];
   private inspector = new ArchiveInspector();
   private translator?: ITranslatorModule;
+  private sourceRegistry?: SourceRegistry;
+  private telemetryDb?: HubDatabase;
 
   constructor(parser: IParserModule) {
     this.parser = parser;
+  }
+
+  public setSourceRegistry(registry: SourceRegistry): void {
+    this.sourceRegistry = registry;
+  }
+
+  public setTelemetryDb(db: HubDatabase): void {
+    this.telemetryDb = db;
   }
 
   public setParser(parser: IParserModule): void {
@@ -95,7 +109,11 @@ export class MasterClient {
         ? new Set(options.enabledSources.map((s) => s.trim().toLowerCase()))
         : undefined;
 
-    const { results, errors, responses } = await this.executeSourcers(parsedQuery, enabledSet);
+    const { results, errors, responses } = await this.executeSourcers(
+      parsedQuery,
+      enabledSet,
+      options?.softDeadlineMs
+    );
     const metadata = this.synthesizeWithContext(
       parsedQuery,
       results,
@@ -490,7 +508,8 @@ export class MasterClient {
 
   private async executeSourcers(
     parsedQuery: ParsedQuery,
-    enabledSources?: Set<string>
+    enabledSources?: Set<string>,
+    softDeadlineMs?: number
   ): Promise<{
     results: SourcerResult[];
     errors: Array<{ source: string; message: string }>;
@@ -499,9 +518,42 @@ export class MasterClient {
     const errors: Array<{ source: string; message: string }> = [];
     const recordMap = new Map<string, SourcerExecutionRecord>();
 
+    const isAllowedByPolicy = (name: string): boolean => {
+      if (enabledSources && !enabledSources.has(name.toLowerCase())) return false;
+      if (this.sourceRegistry && !this.sourceRegistry.isEnabled(name)) return false;
+      if (this.sourceRegistry && this.sourceRegistry.isSourceCircuitOpen(name)) return false;
+      return true;
+    };
+
+    const resolveWithOptionalDeadline = async (
+      sourcer: ISourcerModule,
+      query: ParsedQuery
+    ): Promise<SourcerResult | null> => {
+      if (!softDeadlineMs || softDeadlineMs <= 0 || this.hasExplicitDirectId(sourcer.name, query)) {
+        return sourcer.resolve(query);
+      }
+      return new Promise<SourcerResult | null>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Soft deadline exceeded (${softDeadlineMs}ms)`));
+        }, softDeadlineMs);
+        sourcer
+          .resolve(query)
+          .then(
+            (r) => {
+              clearTimeout(timer);
+              resolve(r);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
+      });
+    };
+
     // Pass 1: Concurrent execution of all enabled sourcers
     const pass1Executions = this.sourcers.map(async (sourcer) => {
-      if (enabledSources && !enabledSources.has(sourcer.name.toLowerCase())) {
+      if (!isAllowedByPolicy(sourcer.name)) {
         recordMap.set(sourcer.name, {
           sourceName: sourcer.name,
           priority: sourcer.priority,
@@ -523,8 +575,17 @@ export class MasterClient {
 
       const startedAt = performance.now();
       try {
-        const result = await sourcer.resolve(parsedQuery);
+        const result = await resolveWithOptionalDeadline(sourcer, parsedQuery);
         const durationMs = Math.round(performance.now() - startedAt);
+        this.telemetryDb?.recordSourceCall({
+          source: sourcer.name,
+          host: this.sourceRegistry?.getPlugin(sourcer.name)?.hosts[0] ?? sourcer.name,
+          operation: 'resolve',
+          status: result ? 200 : 404,
+          ok: true,
+          cacheHit: durationMs <= 5,
+          durationMs,
+        });
         if (result) {
           recordMap.set(sourcer.name, {
             sourceName: sourcer.name,
@@ -544,6 +605,16 @@ export class MasterClient {
       } catch (err) {
         const durationMs = Math.round(performance.now() - startedAt);
         const message = err instanceof Error ? err.message : String(err);
+        this.telemetryDb?.recordSourceCall({
+          source: sourcer.name,
+          host: this.sourceRegistry?.getPlugin(sourcer.name)?.hosts[0] ?? sourcer.name,
+          operation: 'resolve',
+          status: /429|rate.?limit/i.test(message) ? 429 : 500,
+          ok: false,
+          cacheHit: false,
+          durationMs,
+          errorCode: err instanceof Error ? err.name : 'Error',
+        });
         errors.push({ source: sourcer.name, message });
         recordMap.set(sourcer.name, {
           sourceName: sourcer.name,

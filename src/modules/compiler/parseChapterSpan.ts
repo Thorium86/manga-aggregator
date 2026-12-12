@@ -177,7 +177,7 @@ export function parseChapterSpan(rawTitle: string): ChapterSpan {
 
   // 0a. Official Compilation / Omnibus / Complete Edition -> eligible for Ch. 00
   const compilationKeywordMatch = working.match(
-    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(complete\s*(?:edition|collection|version|works)|complete|compilation|omnibus|anthology|full\s*edition|all\s*chapters|総集編(?:\s*\d+(?:\s*[-~〜～]\s*\d+)?)?|総集本|完全版|合本版?|合冊版?|まとめ本?)(?:[\]】)）])?$/i
+    /(?:[\s　\-–—:：~〜]+|(?<=[\u3040-\u30ff\u4e00-\u9faf])|[\s　]*[\[【(（])(complete\s*(?:edition|collection|version|works)|complete|compilation|omnibus|anthology|full\s*edition|all\s*chapters|soushuu?hen|soshuhen|総集編(?:\s*\d+(?:\s*[-~〜～]\s*\d+)?)?|総集本|完全版|合本版?|合冊版?|まとめ本?)(?:[\]】)）])?$/i
   );
   if (compilationKeywordMatch && compilationKeywordMatch.index !== undefined) {
     const base = working.slice(0, compilationKeywordMatch.index);

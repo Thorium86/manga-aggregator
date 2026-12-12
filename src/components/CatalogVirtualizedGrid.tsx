@@ -20,8 +20,21 @@ function resolveGridColumns(widthPx: number): number {
   return 2;
 }
 
+function findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  let node = el?.parentElement ?? null;
+  while (node) {
+    const style = window.getComputedStyle(node);
+    const overflowY = style.overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
 /**
- * Zero-dependency responsive virtualized card grid using window scroll + ResizeObserver.
+ * Zero-dependency responsive virtualized card grid using scroll container / window scroll + ResizeObserver.
  * Keeps large artist catalogs (100-500+ works) smooth by mounting only visible rows + overscan.
  */
 export function CatalogVirtualizedGrid<T>({
@@ -34,6 +47,7 @@ export function CatalogVirtualizedGrid<T>({
   className = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5',
 }: CatalogVirtualizedGridProps<T>) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const scrollParentRef = useRef<HTMLElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 64) : 1280
   );
@@ -44,6 +58,9 @@ export function CatalogVirtualizedGrid<T>({
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !shouldVirtualize) return;
+
+    const scrollParent = findScrollParent(el);
+    scrollParentRef.current = scrollParent;
 
     const updateWidth = () => {
       const next = el.clientWidth;
@@ -66,11 +83,13 @@ export function CatalogVirtualizedGrid<T>({
       });
     };
 
+    scrollParent?.addEventListener('scroll', onScrollOrResize, { passive: true });
     window.addEventListener('scroll', onScrollOrResize, { passive: true });
     window.addEventListener('resize', onScrollOrResize, { passive: true });
 
     return () => {
       ro?.disconnect();
+      scrollParent?.removeEventListener('scroll', onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize);
       window.removeEventListener('resize', onScrollOrResize);
       if (rafId) window.cancelAnimationFrame(rafId);
@@ -88,9 +107,15 @@ export function CatalogVirtualizedGrid<T>({
       return { startRow: 0, endRow: totalRows, topPad: 0, bottomPad: 0 };
     }
     const el = containerRef.current;
-    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
+    const scrollParent = scrollParentRef.current;
+    const viewportHeight = scrollParent
+      ? scrollParent.clientHeight || window.innerHeight
+      : typeof window !== 'undefined'
+        ? window.innerHeight
+        : 900;
+    const parentTop = scrollParent ? scrollParent.getBoundingClientRect().top : 0;
     const containerTop = el ? el.getBoundingClientRect().top : 0;
-    const scrolledPastTop = Math.max(0, -containerTop);
+    const scrolledPastTop = Math.max(0, parentTop - containerTop);
 
     const visibleStartRow = Math.floor(scrolledPastTop / estimatedRowHeight);
     const visibleRowCount = Math.ceil(viewportHeight / estimatedRowHeight) + 1;

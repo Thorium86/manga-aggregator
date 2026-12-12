@@ -404,6 +404,14 @@ export const SidePanel: React.FC = () => {
           <div className="space-y-1">
             <button
               type="button"
+              onClick={() => openSystemTab('quality')}
+              className="w-full flex items-center gap-2 px-2.5 py-2 rounded text-[12px] text-fg hover:bg-hover cursor-pointer"
+            >
+              <Activity className="w-4 h-4 text-fg-muted" />
+              <span>Quality &amp; Source Health</span>
+            </button>
+            <button
+              type="button"
               onClick={() => openSystemTab('architecture')}
               className="w-full flex items-center gap-2 px-2.5 py-2 rounded text-[12px] text-fg hover:bg-hover cursor-pointer"
             >

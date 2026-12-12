@@ -1,15 +1,18 @@
 import http from 'node:http';
 import https from 'node:https';
+import { safeLookup } from './ssrfGuard.ts';
 
 /**
  * Shared HTTP/HTTPS Keep-Alive agents reused across all sourcer Axios instances
  * to avoid repeated TCP/TLS handshakes on multi-page discovery and product fetches.
+ * Uses `safeLookup` to prevent DNS-rebinding SSRF to loopback/private/link-local IPs.
  */
 export const sharedHttpAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 30_000,
   maxSockets: 16,
   maxFreeSockets: 8,
+  lookup: safeLookup as http.AgentOptions['lookup'],
 });
 
 export const sharedHttpsAgent = new https.Agent({
@@ -17,6 +20,7 @@ export const sharedHttpsAgent = new https.Agent({
   keepAliveMsecs: 30_000,
   maxSockets: 16,
   maxFreeSockets: 8,
+  lookup: safeLookup as https.AgentOptions['lookup'],
 });
 
 interface HostSlotState {
